@@ -91,6 +91,6 @@ npm run bench
 npm run test:live:pty -- codex agy claude
 ```
 
-The terminal suite uses disposable Git repositories, private Unix sockets, Python 3, and an isolated tmux server. The benchmark drives the compiled client through a 112×36 PTY and measures input through the completed frame with the requested content. It reports p99, maximum latency, and the count of samples under 16 ms. CI requires p99 under 16 ms on Linux, Apple Silicon, and Intel macOS, with a strict maximum under 16 ms on Linux and Apple Silicon. Local runs use the strict maximum by default.
+The terminal suite uses disposable Git repositories, private Unix sockets, Python 3, and an isolated tmux server. The benchmark drives the compiled client through a 112×36 PTY and measures input through the completed frame with the requested content. It reports p99, maximum latency, and the count of samples under 16 ms. CI requires p99 under 16 ms on Linux, Apple Silicon, and Intel macOS. Linux CI and the default local benchmark enforce the maximum under 16 ms.
 
 The live smoke test launches installed interactive CLIs and exercises redraw and resize without submitting model prompts. The headless adapter smoke test is available as `npm run test:live -- codex agy`.

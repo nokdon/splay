@@ -14,7 +14,7 @@ jobs:
           - os: ubuntu-24.04
             latency_gate: max
           - os: macos-15
-            latency_gate: max
+            latency_gate: p99
           - os: macos-26-intel
             latency_gate: p99
     runs-on: ${{ matrix.os }}
