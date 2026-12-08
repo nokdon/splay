@@ -8,7 +8,8 @@ import { agentNames, installedAgents, resolveAgents } from "./agents/config";
 import { runAgent, type AdapterRequest, type AdapterResult } from "./agents/run";
 import { carryOver, makeAgentFiles, Transcript } from "./agents/transcript";
 import { Store, type JournalEntry } from "./store";
-import type { AgentEnvironment, AgentName, AgentSession, AgentTurn, ApplyPreview, ApplyResult, Approval, Branch, ExportResult, LiveTurn, PatchSource, RaceEntry, Repository, Snapshot, Turn, ViewState, Workspace } from "./types";
+import { WorktreeWatch } from "./worktree-watch";
+import type { AgentEnvironment, AgentName, AgentSession, AgentTurn, ApplyPreview, ApplyResult, Approval, Branch, ExportResult, LiveTurn, PaneProgram, PatchSource, RaceEntry, Repository, Snapshot, Turn, ViewState, Workspace } from "./types";
 import { errorMessage } from "./types";
 
 interface Run {
@@ -45,15 +46,18 @@ export class Engine {
   private readonly runs = new Map<string, Run>();
   private readonly agentRuns = new Map<string, AgentJob>();
   private readonly sessionLocks = new Set<string>();
+  private readonly interactive = new Set<string>();
+  private readonly watches?: WorktreeWatch;
   private queue: Promise<unknown> = Promise.resolve();
   private revision = 0;
   private closing = false;
 
-  constructor(state: string, private readonly onChange: (revision: number) => void = () => {}) {
+  constructor(state: string, private readonly onChange: (revision: number) => void = () => {}, watchWorktrees = false) {
     this.store = new Store(join(state, "splay.sqlite"));
     this.scratch = join(state, "scratch");
     this.patches = join(state, "patches");
     this.logs = join(state, "logs");
+    if (watchWorktrees) this.watches = new WorktreeWatch(id => this.capture(id, false));
   }
 
   async recover(): Promise<void> {
@@ -66,6 +70,7 @@ export class Engine {
       if (branch.status === "running" || branch.status === "approval") {
         this.store.putBranch({ ...branch, status: "error", live: undefined });
       }
+      if (branch.path) this.watches?.add(branch.id, branch.path);
     }
   }
 
@@ -131,8 +136,8 @@ export class Engine {
     }
   }
 
-  snapshot(): Snapshot {
-    return this.store.snapshot(this.revision);
+  snapshot(metadata = false): Snapshot {
+    return this.store.snapshot(this.revision, metadata);
   }
 
   saveView(view: ViewState): void {
@@ -172,22 +177,32 @@ export class Engine {
           this.store.finish(entry.id);
         });
         this.changed();
+        this.watches?.add(branch.id, branch.path!);
         return workspace;
       });
     });
   }
 
-  fork(turnId: string, fromBranchId: string): Promise<Branch> {
+  fork(turnId: string, fromBranchId: string, requestedName?: string): Promise<Branch> {
     return this.mutate(async () => {
       const turn = required(this.store.turn(turnId), "Turn");
       const workspace = required(this.store.workspace(turn.workspaceId), "Workspace");
       const from = required(this.store.branch(fromBranchId), "Branch");
       if (from.workspaceId !== workspace.id) throw new Error("Branch and turn are from different workspaces");
+      const names = this.store.branchNames(workspace.id);
+      const requested = requestedName?.trim();
+      if (requested && (requested.length > 64 || /[\x00-\x1f\x7f-\x9f]/.test(requested) || names.has(requested))) {
+        throw new Error("Use a unique branch name of up to 64 characters");
+      }
+      let sequence = 1;
+      while (names.has(`fork-${sequence}`)) sequence++;
+      const baseline = required(this.store.turn(workspace.rootTurnId), "Task baseline");
       const id = randomUUID();
       const branch: Branch = {
         id, workspaceId: workspace.id, fromBranchId: this.store.forkContinuation(turnId) ?? fromBranchId,
-        forkTurnId: turnId, tipId: turnId, name: `fork ${id.slice(0, 6)}`,
+        forkTurnId: turnId, tipId: turnId, name: requested || `fork-${sequence}`,
         path: join(workspace.pool, id), status: "done",
+        changes: await git.diffStat(workspace, baseline.oid, turn.oid),
       };
       const entry: JournalEntry = { id: randomUUID(), mode: "create", repo: workspace, path: branch.path! };
       return this.withJournal(entry, async () => {
@@ -198,6 +213,7 @@ export class Engine {
           this.store.finish(entry.id);
         });
         this.changed();
+        this.watches?.add(branch.id, branch.path!);
         return branch;
       });
     });
@@ -213,18 +229,74 @@ export class Engine {
     });
   }
 
-  private recordCheckpoint(branch: Branch, label: string, agent?: { metadata: AgentTurn; logPath: string }): Promise<Turn> {
+  capture(branchId: string, manual = true): Promise<Turn> {
+    return this.mutate(() => this.captureEdits(branchId, manual));
+  }
+
+  private async captureEdits(branchId: string, manual = false): Promise<Turn> {
+    const branch = required(this.store.branch(branchId), "Branch");
+    const tip = required(this.store.turn(branch.tipId), "Branch tip");
+    if (!branch.path) throw new Error("This branch has no worktree");
+    // The existing one-shot adapters own their turn boundary.
+    if (this.runs.has(branchId) || this.agentRuns.has(branchId)) {
+      if (manual) throw new Error("Wait for the current run before recording a checkpoint");
+      return tip;
+    }
+    const workspace = required(this.store.workspace(branch.workspaceId), "Workspace");
+    const [tree, previous] = await Promise.all([
+      git.workingTree(branch.path, this.scratch),
+      git.treeOf(workspace, tip.oid),
+    ]);
+    if (tree !== previous) return this.recordCheckpoint(branch, manual ? "Manual checkpoint" : "Worktree edits", undefined, tree);
+    if (!branch.changes) {
+      const baseline = required(this.store.turn(workspace.rootTurnId), "Task baseline");
+      this.store.putBranch({ ...branch, changes: await git.diffStat(workspace, baseline.oid, tip.oid) });
+      this.changed();
+    }
+    return tip;
+  }
+
+  startPane<T>(branchId: string, start: (branch: Branch, workspace: Workspace) => Promise<{ program: PaneProgram; pane: T }>): Promise<T> {
+    return this.mutate(async () => {
+      const branch = required(this.store.branch(branchId), "Branch");
+      if (!branch.path) throw new Error("This branch has no worktree");
+      if (this.runs.has(branchId) || this.agentRuns.has(branchId) || this.interactive.has(branchId)) {
+        throw new Error("This branch already has a running process");
+      }
+      const workspace = required(this.store.workspace(branch.workspaceId), "Workspace");
+      const { pane, program } = await start(branch, workspace);
+      this.interactive.add(branchId);
+      if (branch.program !== program) {
+        this.store.putBranch({ ...branch, program });
+        this.changed();
+      }
+      return pane;
+    });
+  }
+
+  endPane(branchId: string): void {
+    this.interactive.delete(branchId);
+  }
+
+  private recordCheckpoint(
+    branch: Branch, label: string, agent?: { metadata: AgentTurn; logPath: string }, tree?: string,
+  ): Promise<Turn> {
     if (!branch.path) throw new Error("This branch has no worktree");
     const directory = branch.path;
     const parent = required(this.store.turn(branch.tipId), "Parent turn");
     const workspace = required(this.store.workspace(branch.workspaceId), "Workspace");
+    const baseline = required(this.store.turn(workspace.rootTurnId), "Task baseline");
     const turnId = randomUUID();
     const ref = git.turnRef(workspace.id, turnId);
     const entry: JournalEntry = { id: randomUUID(), mode: "create", repo: workspace, ref };
     return this.withJournal(entry, async () => {
-      const oid = await git.checkpoint(directory, this.scratch, parent.oid);
+      const oid = tree ? await git.commitTree(directory, tree, parent.oid)
+        : await git.checkpoint(directory, this.scratch, parent.oid);
       await git.pin(workspace, ref, oid);
-      const { path: diffPath } = await this.cachePatch(workspace, parent.oid, oid);
+      const [{ path: diffPath }, changes] = await Promise.all([
+        this.cachePatch(workspace, parent.oid, oid),
+        git.diffStat(workspace, baseline.oid, oid),
+      ]);
       const turn: Turn = {
         id: turnId, workspaceId: workspace.id, branchId: branch.id, parentId: parent.id, oid,
         depth: parent.depth + 1, label: label.trim() || `Checkpoint ${parent.depth + 1}`,
@@ -232,7 +304,7 @@ export class Engine {
       };
       this.store.transaction(() => {
         this.store.putTurn(turn);
-        this.store.putBranch({ ...branch, tipId: turn.id, live: undefined,
+        this.store.putBranch({ ...branch, tipId: turn.id, changes, live: undefined,
           status: agent?.metadata.outcome === "failed" ? "error" : "done" });
         if (agent?.metadata.session) this.store.putSessionAnchor(agent.metadata.session, turn.id);
         this.store.finish(entry.id);
@@ -269,7 +341,9 @@ export class Engine {
       if (!prompt.trim()) throw new Error("Enter a prompt before starting an agent");
       const branch = required(this.store.branch(branchId), "Branch");
       if (!branch.path) throw new Error("This branch has no worktree");
-      if (this.runs.has(branchId) || this.agentRuns.has(branchId)) throw new Error("This branch already has an active run");
+      if (this.runs.has(branchId) || this.agentRuns.has(branchId) || this.interactive.has(branchId)) {
+        throw new Error("This branch already has an active run");
+      }
       const workspace = required(this.store.workspace(branch.workspaceId), "Workspace");
       const parent = required(this.store.turn(branch.tipId), "Branch tip");
       const id = randomUUID();
@@ -402,6 +476,17 @@ export class Engine {
     return this.cachePatch(required(this.store.workspace(to.workspaceId), "Workspace"), from.oid, to.oid);
   }
 
+  compareLive(fromId: string, toId: string): Promise<PatchSource> {
+    return this.mutate(async () => {
+      const from = required(this.store.branch(fromId), "Base branch");
+      const to = required(this.store.branch(toId), "Target branch");
+      if (from.workspaceId !== to.workspaceId) throw new Error("Compare branches in the same workspace");
+      const base = await this.captureEdits(fromId);
+      const target = await this.captureEdits(toId);
+      return this.compare(base.id, target.id);
+    });
+  }
+
   private async cachePatch(repo: Repository, from: string | null, oid: string): Promise<PatchSource> {
     const name = createHash("sha256").update(repo.root).update("\0")
       .update(from ?? "").update("\0").update(oid).digest("hex");
@@ -424,7 +509,7 @@ export class Engine {
   async deleteBranch(branchId: string): Promise<void> {
     if (this.agentRuns.has(branchId)) await this.cancel(branchId);
     return this.mutate(async () => {
-      if (this.agentRuns.has(branchId)) throw new Error("A new run started on this branch");
+      if (this.agentRuns.has(branchId) || this.interactive.has(branchId)) throw new Error("A process is still open on this branch");
       const branch = required(this.store.branch(branchId), "Branch");
       if (!branch.path) return;
       await this.stopRun(branchId);
@@ -439,7 +524,10 @@ export class Engine {
     };
     this.store.begin(entry);
     const pruned = await this.reconcile(entry);
-    if (pruned) this.changed();
+    if (pruned) {
+      await this.watches?.remove(branch.id);
+      this.changed();
+    }
     return pruned;
   }
 
@@ -453,8 +541,9 @@ export class Engine {
     return { branch, workspace, baseline, tip };
   }
 
-  previewApply(branchId: string): Promise<ApplyPreview> {
+  previewApply(branchId: string, live = false): Promise<ApplyPreview> {
     return this.mutate(async () => {
+      if (live) await this.captureEdits(branchId);
       const { workspace, baseline, tip } = this.winner(branchId);
       return { turnId: tip.id, source: workspace.root,
         ...await git.previewApply(workspace, baseline.oid, tip.oid, this.scratch) };
@@ -462,7 +551,7 @@ export class Engine {
   }
 
   private async pruneWinner(branch: Branch, workspace: Workspace, tip: Turn): Promise<{ pruned: boolean; warning?: string }> {
-    if (!branch.path) return { pruned: false };
+    if (!branch.path || this.interactive.has(branch.id)) return { pruned: false };
     try {
       if (!await this.prune(branch, workspace, await git.treeOf(workspace, tip.oid))) {
         return { pruned: false, warning: "The managed worktree still contains unrecorded edits." };
@@ -473,8 +562,9 @@ export class Engine {
     }
   }
 
-  apply(branchId: string, expected: string): Promise<ApplyResult> {
+  apply(branchId: string, expected: string, live = false): Promise<ApplyResult> {
     return this.mutate(async () => {
+      if (live) await this.captureEdits(branchId);
       const { branch, workspace, baseline, tip } = this.winner(branchId, expected);
       const paths = await git.applyChanges(workspace, baseline.oid, tip.oid, this.scratch);
       if (!paths.length) return { paths, pruned: false };
@@ -482,8 +572,9 @@ export class Engine {
     });
   }
 
-  exportBranch(branchId: string, expected: string, name: string): Promise<ExportResult> {
+  exportBranch(branchId: string, expected: string, name: string, live = false): Promise<ExportResult> {
     return this.mutate(async () => {
+      if (live) await this.captureEdits(branchId);
       const { branch, workspace, baseline, tip } = this.winner(branchId, expected);
       const exported = await git.exportChanges(workspace, baseline.oid, tip.oid, this.scratch, name);
       return { ...exported, ...await this.pruneWinner(branch, workspace, tip) };
@@ -495,7 +586,9 @@ export class Engine {
     return this.mutate(async () => {
       const branch = required(this.store.branch(branchId), "Branch");
       if (!branch.path) throw new Error("This branch has no worktree");
-      if (this.runs.has(branchId) || this.agentRuns.has(branchId)) throw new Error("This branch is already running");
+      if (this.runs.has(branchId) || this.agentRuns.has(branchId) || this.interactive.has(branchId)) {
+        throw new Error("This branch is already running");
+      }
       const turn = required(this.store.turn(branch.tipId), "Turn");
       const logPath = join(this.logs, `${randomUUID()}.log`);
       const log = await open(logPath, "wx", 0o600);
@@ -557,6 +650,7 @@ export class Engine {
 
   async close(): Promise<void> {
     this.closing = true;
+    await this.watches?.close();
     await this.queue;
     const jobs = [...this.agentRuns.values()];
     for (const job of jobs) this.abortJob(job);

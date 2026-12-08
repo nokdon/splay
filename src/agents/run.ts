@@ -1,6 +1,6 @@
 import type { AgentEvent, AgentName, AgentSession, AgentTransport, AgentTurn, Approval } from "../types";
 import { AcpUnavailable, runAcp } from "./acp";
-import { inheritedTrust } from "./config";
+import { codexTrustArgs } from "./config";
 import { PrintEvents } from "./events";
 import { AgentProcess, type AgentFiles } from "./process";
 
@@ -43,7 +43,7 @@ async function printMode(options: AdapterRequest, allowNative: boolean): Promise
   let stdin: string | undefined;
   if (options.agent === "codex") {
     args = ["exec", "--json", "--color", "never", "-C", options.cwd, "-s", "workspace-write"];
-    if (await inheritedTrust(options.sourceRoot, options.pool, options.cwd)) args.push("--trust");
+    args.push(...await codexTrustArgs(options.sourceRoot, options.pool, options.cwd));
     if (native) args.push(native.mode, native.session.id);
     args.push("-");
     stdin = prompt;

@@ -2,8 +2,8 @@
 import { createHash } from "node:crypto";
 import { chmod, lstat, unlink } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
-import { readAgentEnvironment } from "./agents/config";
-import { errorMessage, type ViewState, type AgentName, type AgentEnvironment } from "./types";
+import { currentAgentEnvironment, readAgentEnvironment } from "./agents/config";
+import { errorMessage, type ViewState, type AgentName, type AgentEnvironment, type PaneSize } from "./types";
 import { runtime, prepareRuntime } from "./runtime";
 import { listenFrames, sendFrame, type Call } from "./wire";
 import type { Engine } from "./engine";
@@ -21,6 +21,17 @@ function listen(server: Server, path: string): Promise<void> {
 function text(value: unknown): string {
   if (typeof value !== "string" || value.length > 4096) throw new Error("Invalid text argument");
   return value;
+}
+
+function integer(value: unknown, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    throw new Error("Invalid terminal coordinates");
+  }
+  return value;
+}
+
+function dimensions(parameters: Record<string, unknown>): PaneSize {
+  return { cols: integer(parameters.cols, 2, 512), rows: integer(parameters.rows, 1, 200) };
 }
 
 async function main(): Promise<void> {
@@ -45,6 +56,10 @@ async function main(): Promise<void> {
   const { Engine: LocalEngine } = await import("./engine.js");
   const engine: Engine = new LocalEngine(paths.state, revision => {
     for (const client of clients) sendFrame(client, { revision });
+  }, true);
+  const { Panes, readPaneStart } = await import("./panes.js");
+  const panes = new Panes(engine, paneInfo => {
+    for (const client of clients) sendFrame(client, { paneInfo });
   });
   let closing = false;
   const close = async (reply?: { socket: Socket; id: number }) => {
@@ -52,6 +67,7 @@ async function main(): Promise<void> {
     closing = true;
     server.close();
     try {
+      await panes.close();
       await engine.close();
       if (reply) sendFrame(reply.socket, { id: reply.id, result: null });
     } catch (error) {
@@ -66,7 +82,10 @@ async function main(): Promise<void> {
   const server = createServer(socket => {
     clients.add(socket);
     socket.on("error", () => {});
-    socket.once("close", () => clients.delete(socket));
+    socket.once("close", () => {
+      clients.delete(socket);
+      panes.focus(socket, null);
+    });
     listenFrames(socket, message => {
       const call = message as Call;
       if (!call || !Number.isSafeInteger(call.id) || typeof call.method !== "string") {
@@ -84,15 +103,18 @@ async function main(): Promise<void> {
       let result: unknown = null;
       switch (call.method) {
         case "attach":
-          agentEnvironments.set(socket, readAgentEnvironment(parameters.environment));
+          if (parameters.environment !== undefined || !agentEnvironments.has(socket)) {
+            agentEnvironments.set(socket, readAgentEnvironment(parameters.environment));
+          }
           result = await engine.attach(text(parameters.directory),
             parameters.name === undefined ? undefined : text(parameters.name));
           break;
         case "snapshot":
-          result = engine.snapshot();
+          result = engine.snapshot(parameters.metadata === true);
           break;
         case "fork":
-          result = await engine.fork(text(parameters.turnId), text(parameters.branchId));
+          result = await engine.fork(text(parameters.turnId), text(parameters.branchId),
+            parameters.name === undefined ? undefined : text(parameters.name));
           break;
         case "checkpoint":
           result = await engine.checkpoint(text(parameters.branchId), text(parameters.label));
@@ -103,19 +125,52 @@ async function main(): Promise<void> {
         case "compare":
           result = await engine.compare(text(parameters.from), text(parameters.to));
           break;
+        case "compareLive":
+          result = await engine.compareLive(text(parameters.from), text(parameters.to));
+          break;
+        case "capture":
+          result = await engine.capture(text(parameters.branchId));
+          break;
         case "view":
           if (!call.params || typeof call.params !== "object") throw new Error("Invalid view state");
           engine.saveView(call.params as ViewState);
           break;
-        case "delete":
-          await engine.deleteBranch(text(parameters.branchId));
+        case "delete": {
+          const branchId = text(parameters.branchId);
+          await panes.remove(branchId);
+          await engine.deleteBranch(branchId);
           break;
+        }
         case "cancel":
           await engine.cancel(text(parameters.branchId));
           break;
         case "agents":
           result = await engine.agents(agentEnvironments.get(socket));
           break;
+        case "panes":
+          result = panes.list();
+          break;
+        case "paneOpen":
+          result = await panes.open(readPaneStart(parameters, dimensions(parameters), text(parameters.branchId)),
+            agentEnvironments.get(socket) ?? currentAgentEnvironment());
+          break;
+        case "paneFocus":
+          panes.focus(socket, call.params === null ? null : { branchId: text(parameters.branchId), ...dimensions(parameters) });
+          break;
+        case "paneInput": {
+          const { data } = parameters;
+          if (typeof data !== "string" || data.length > 128 * 1024) throw new Error("Invalid terminal input");
+          panes.input(socket, text(parameters.branchId), data, parameters.paste === true);
+          break;
+        }
+        case "paneMouse": {
+          const event = parameters.event as Record<string, unknown> | undefined;
+          if (!event || typeof event.released !== "boolean") throw new Error("Invalid mouse event");
+          panes.mouse(socket, text(parameters.branchId), {
+            x: integer(event.x, 1, 512), y: integer(event.y, 1, 200), button: integer(event.button, 0, 255), released: event.released,
+          });
+          break;
+        }
         case "prompt":
           if (typeof parameters.prompt !== "string" || parameters.prompt.length > 24000) {
             throw new Error("Agent prompts may contain up to 24,000 characters");
@@ -135,13 +190,13 @@ async function main(): Promise<void> {
           engine.approve(text(parameters.branchId), text(parameters.id), parameters.allow);
           break;
         case "previewApply":
-          result = await engine.previewApply(text(parameters.branchId));
+          result = await engine.previewApply(text(parameters.branchId), parameters.live === true);
           break;
         case "apply":
-          result = await engine.apply(text(parameters.branchId), text(parameters.turnId));
+          result = await engine.apply(text(parameters.branchId), text(parameters.turnId), parameters.live === true);
           break;
         case "export":
-          result = await engine.exportBranch(text(parameters.branchId), text(parameters.turnId), text(parameters.name));
+          result = await engine.exportBranch(text(parameters.branchId), text(parameters.turnId), text(parameters.name), parameters.live === true);
           break;
         case "fixture": {
           const job = process.env.SPLAY_FIXTURE_JOB;

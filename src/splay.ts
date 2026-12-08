@@ -3,7 +3,7 @@ import { parseArgs } from "node:util";
 import { currentAgentEnvironment } from "./agents/config";
 import { Client, connectOrStart } from "./wire";
 import { runtime } from "./runtime";
-import { errorMessage } from "./types";
+import { errorMessage, type PaneProgram } from "./types";
 
 async function main(): Promise<void> {
   const { values, positionals } = parseArgs({
@@ -11,23 +11,25 @@ async function main(): Promise<void> {
     options: {
       help: { type: "boolean", short: "h" },
       task: { type: "string" },
+      agent: { type: "string" },
       worktree: { type: "boolean" },
       shutdown: { type: "boolean" },
     },
   });
   if (values.help) {
-    process.stdout.write(`Usage: splay [--task NAME] [REPOSITORY]
+    process.stdout.write(`Usage: splay [--task NAME] [--agent codex|agy|claude|shell] [REPOSITORY]
        splay --worktree [--task NAME] [REPOSITORY]
        splay --shutdown
 
-Open the Splay terminal UI. REPOSITORY defaults to the current directory.
-Type a prompt and press Enter. Type / to open commands or press Ctrl+P
-to switch tasks. Use Alt+Up/Down for turns and Alt+Left/Right for branches.
-Esc cancels an active turn. Ctrl+C or /quit detaches.
+Open or reattach to interactive worktree terminals. The current directory
+is used when no repository is given.
+Ctrl+B opens the Splay menu, including Detach. Ctrl+G opens Diffs.
+Ctrl+Left/Right or Alt+Left/Right switches between worktrees.
 `);
     return;
   }
   if (positionals.length > 1) throw new Error("Pass at most one repository path");
+  if (values.agent && !["codex", "agy", "claude", "shell"].includes(values.agent)) throw new Error("Unknown pane program");
   if (values.shutdown) {
     const daemon = await Client.connect(runtime().socket);
     try { await daemon.call("shutdown", null); } finally { daemon.close(); }
@@ -40,7 +42,7 @@ Esc cancels an active turn. Ctrl+C or /quit detaches.
   try {
     const environment = currentAgentEnvironment();
     const workspace = await daemon.call("attach", { directory: positionals[0] ?? environment.cwd, name: values.task, environment });
-    const snapshot = await daemon.call("snapshot", null);
+    const snapshot = await daemon.call("snapshot", { metadata: true });
     if (values.worktree) {
       const selected = snapshot.view?.positions[workspace.id]?.branchId;
       const path = snapshot.branches.find(branch => branch.id === selected)?.path ??
@@ -51,7 +53,7 @@ Esc cancels an active turn. Ctrl+C or /quit detaches.
       return;
     }
     const { runTui } = await import("./tui.js");
-    await runTui(daemon, snapshot, workspace.id);
+    await runTui(daemon, snapshot, workspace.id, values.agent as PaneProgram | undefined);
   } finally {
     daemon.close();
   }

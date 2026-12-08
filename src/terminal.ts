@@ -2,49 +2,20 @@ import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { StringDecoder } from "node:string_decoder";
 import type { Readable } from "node:stream";
-import type { Span } from "./page-worker";
+import { paneStyle } from "./cells";
+import type { CellRun, PaneCursor, PaneMouse } from "./types";
 
-interface TerminalKit {
-  Terminal: { create(options: { generic: string }): KitTerminal };
-  ScreenBuffer: new (options: { dst: KitTerminal; width: number; height: number }) => ScreenBuffer;
-}
-
-interface KitTerminal {
-  width: number;
-  height: number;
-  raw: (chunk: string) => boolean;
-  onStdin: (chunk: Buffer) => void;
-  grabInput(options: { mouse: "button" } | false): void;
-  on(event: "key", listener: (key: string, matches: string[], data: { isCharacter: boolean }) => void): void;
-  on(event: "mouse", listener: (key: string, data: { alt?: boolean }) => void): void;
-}
-
-interface ScreenBuffer {
-  cx: number;
-  fill(options: { attr: CellStyle; region?: { x: number; y: number; width: number; height: number } }): void;
-  put(options: { x?: number; y?: number; attr: CellStyle; wrap: boolean }, text: string): void;
-  draw(options: { delta: boolean }): void;
-}
-
-interface CellStyle {
-  color: number;
-  bgColor: number;
-  bold?: boolean;
-}
-
-export interface ScreenRow {
-  spans: Span[];
-  bgColor?: number;
-  pad?: number;
-}
-
-const canvas = 234;
-export const syncQuery = "\x1b[?2026$p";
-const syncBegin = "\x1b[?2026h";
-const syncEnd = "\x1b[?2026l";
-const reset = syncEnd + "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l" +
-  "\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l";
+const esc = "\x1b";
+export const syncQuery = esc + "[?2026$p";
+const syncBegin = esc + "[?2026h";
+const syncEnd = esc + "[?2026l";
+const reset = syncEnd + esc + "[?1000l" + esc + "[?1002l" + esc + "[?1003l" + esc + "[?1004l" +
+  esc + "[?1006l" + esc + "[?2004l" + esc + "[0 q" + esc + "[0m" + esc + "[?25h" + esc + "[?1049l";
 const recovery = 'printf 1 >&4\nIFS= read -r unused || :\nprintf "%s" "$2"\nstty "$1" <&3';
+const mousePattern = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/;
+const controls = /[\x00-\x1f\x7f-\x9f]/;
+const pureAscii = /^[\x20-\x7e]*$/;
+const pasteEnd = esc + "[201~";
 
 async function guardTTY(): Promise<ChildProcess> {
   const saved = execFileSync("stty", ["-g"], { stdio: [0, "pipe", "ignore"], encoding: "utf8" }).trim();
@@ -60,154 +31,162 @@ async function guardTTY(): Promise<ChildProcess> {
   return guard;
 }
 
+function move(x: number, y: number): string {
+  return `\x1b[${y + 1};${x + 1}H`;
+}
+
 export class TerminalScreen {
-  private readonly kit: TerminalKit;
-  private readonly terminal: KitTerminal;
   private guard?: ChildProcess;
-  private screen?: ScreenBuffer;
   private width = 0;
   private height = 0;
   private synchronized = false;
   private readonly decoder = new StringDecoder("utf8");
-  private keyBuffer = "";
+  private buffered = "";
   private paste: string | null = null;
   private escapeTimer?: NodeJS.Timeout;
   private open = false;
+  private previous: CellRun[][] = [];
+  private cursor?: PaneCursor | null;
+  private motion = false;
 
   constructor(
-    private readonly onKey: (key: string, character: boolean, pasted?: string) => void,
-    onWheel: (delta: -1 | 1, alt: boolean) => void,
-    onResize: () => void,
-  ) {
-    this.kit = require("terminal-kit") as TerminalKit;
-    this.terminal = this.kit.Terminal.create({ generic: process.env.TERM || "xterm" });
-    const parse = this.terminal.onStdin;
-    this.terminal.onStdin = chunk => this.input(this.decoder.write(chunk), parse);
-    this.terminal.on("key", (key, _matches, data) => onKey(key, !!data.isCharacter));
-    this.terminal.on("mouse", (event, data) => {
-      if (event === "MOUSE_WHEEL_UP") onWheel(-1, data.alt === true);
-      if (event === "MOUSE_WHEEL_DOWN") onWheel(1, data.alt === true);
-    });
-    process.stdout.on("resize", onResize);
-  }
+    private readonly onKey: (data: string, paste?: boolean) => void,
+    private readonly onMouse: (event: PaneMouse) => void,
+    private readonly onResize: () => void,
+  ) {}
 
-  private input(chunk: string, parse: (value: Buffer) => void): void {
+  private readonly receive = (chunk: Buffer) => this.input(this.decoder.write(chunk));
+
+  private input(chunk: string): void {
     clearTimeout(this.escapeTimer);
-    this.keyBuffer += chunk;
-    while (this.keyBuffer.length) {
+    this.buffered += chunk;
+    while (this.buffered.length) {
       if (this.paste !== null) {
-        const close = this.keyBuffer.indexOf("\x1b[201~");
-        if (close === -1) {
-          const keep = Math.max(0, this.keyBuffer.length - 5);
-          this.paste = (this.paste + this.keyBuffer.slice(0, keep)).slice(0, 24000);
-          this.keyBuffer = this.keyBuffer.slice(keep);
-          break;
-        }
-        const text = (this.paste + this.keyBuffer.slice(0, close)).slice(0, 24000)
-          .replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+        const end = this.buffered.indexOf(pasteEnd);
+        const length = end < 0 ? Math.max(0, this.buffered.length - (pasteEnd.length - 1)) : end;
+        this.paste = (this.paste + this.buffered.slice(0, length)).slice(0, 128 * 1024);
+        this.buffered = this.buffered.slice(length);
+        if (end < 0) return;
+        this.buffered = this.buffered.slice(pasteEnd.length);
+        const value = this.paste;
         this.paste = null;
-        this.keyBuffer = this.keyBuffer.slice(close + 6);
-        this.onKey("PASTE", false, text);
+        this.onKey(value, true);
         continue;
       }
-      if (this.keyBuffer[0] !== "\x1b") {
-        const nextEscape = this.keyBuffer.indexOf("\x1b");
-        const count = nextEscape < 0 ? this.keyBuffer.length : nextEscape;
-        parse(Buffer.from(this.keyBuffer.slice(0, count)));
-        this.keyBuffer = this.keyBuffer.slice(count);
-        continue;
-      }
-      const key = this.keyBuffer.startsWith("\x1b[")
-        ? /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(this.keyBuffer)?.[0]
-        : this.keyBuffer.startsWith("\x1bO")
-          ? /^\x1bO[ -~]/.exec(this.keyBuffer)?.[0]
-          : /^\x1b[^\x1b]/u.exec(this.keyBuffer)?.[0];
-      if (!key) {
-        if (this.keyBuffer.startsWith("\x1b\x1b")) {
-          parse(Buffer.from("\x1b"));
-          this.keyBuffer = this.keyBuffer.slice(1);
+
+      let token: string | undefined;
+      if (this.buffered.startsWith(esc)) {
+        const doubleEscapeArrow = /^\x1b\x1b(?:\[|O)([CD])/.exec(this.buffered);
+        if (doubleEscapeArrow) {
+          this.buffered = this.buffered.slice(doubleEscapeArrow[0].length);
+          this.onKey(esc + "[1;3" + doubleEscapeArrow[1]);
           continue;
         }
-        this.escapeTimer = setTimeout(() => {
-          if (this.keyBuffer === "\x1b") parse(Buffer.from(this.keyBuffer));
-          this.keyBuffer = "";
-        }, 25);
-        if (this.keyBuffer.length > 512) this.keyBuffer = "";
-        break;
+        if (this.buffered.startsWith(esc + "[")) token = /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(this.buffered)?.[0];
+        else if (this.buffered.startsWith(esc + "O")) token = /^\x1bO[ -~]/.exec(this.buffered)?.[0];
+        else if (this.buffered.startsWith(esc + esc)) token = esc;
+        else token = /^\x1b[^\x1b]/u.exec(this.buffered)?.[0];
+        if (!token) {
+          this.escapeTimer = setTimeout(() => {
+            const remaining = this.buffered;
+            this.buffered = "";
+            this.onKey(remaining);
+          }, 22);
+          return;
+        }
+      } else {
+        const control = this.buffered.search(controls);
+        token = this.buffered.slice(0, control < 0 ? this.buffered.length : Math.max(1, control));
       }
-      const mode = /^\x1b\[\?2026;([0-4])\$y$/.exec(key);
-      if (key === "\x1b[200~") this.paste = "";
-      else if (key === "\x1b[13;2u" || key === "\x1b[27;2;13~") this.onKey("SHIFT_ENTER", false);
-      else if (mode) this.synchronized = mode[1] === "1" || mode[1] === "2";
-      else parse(Buffer.from(key));
-      this.keyBuffer = this.keyBuffer.slice(key.length);
+      this.buffered = this.buffered.slice(token.length);
+
+      const mode = /^\x1b\[\?2026;([0-4])\$y$/.exec(token);
+      const mouse = mousePattern.exec(token);
+      if (mode) {
+        this.synchronized = mode[1] === "1" || mode[1] === "2";
+      } else if (token === esc + "[200~") {
+        this.paste = "";
+      } else if (mouse) {
+        this.onMouse({ button: Number(mouse[1]), x: Number(mouse[2]), y: Number(mouse[3]), released: mouse[4] === "m" });
+      } else {
+        this.onKey(token);
+      }
     }
   }
 
   async enter(): Promise<void> {
     this.guard = await guardTTY();
     this.open = true;
-    process.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?2004h");
-    this.terminal.grabInput({ mouse: "button" });
-    process.stdout.write(syncQuery);
+    process.stdin.setRawMode(true);
+    process.stdin.on("data", this.receive);
+    process.stdout.on("resize", this.onResize);
+    process.stdout.write(esc + "[?1049h" + esc + "[?25l" + esc + "[?1002h" + esc + "[?1004h" +
+      esc + "[?1006h" + esc + "[?2004h" + syncQuery);
   }
 
   dimensions(): { width: number; height: number } {
     return { width: process.stdout.columns || 80, height: process.stdout.rows || 24 };
   }
 
-  copy(text: string): void {
-    const bytes = Buffer.from(text);
-    if (bytes.length > 75000) throw new Error("This content is too large for terminal clipboard transfer");
-    if (!bytes.length) throw new Error("There is no content to copy");
-    process.stdout.write(`\x1b]52;c;${bytes.toString("base64")}\x07`);
-  }
-
-  paint(rows: ScreenRow[]): void {
+  paint(rows: CellRun[][], cursor: PaneCursor | null = null, motion = false): void {
     if (!this.open || process.stdout.writableNeedDrain) return;
     const { width, height } = this.dimensions();
-    this.terminal.width = width;
-    this.terminal.height = height;
-    if (!this.screen || width !== this.width || height !== this.height) {
-      this.screen = new this.kit.ScreenBuffer({ dst: this.terminal, width, height });
+    let output = "";
+    if (width !== this.width || height !== this.height) {
       this.width = width;
       this.height = height;
+      this.previous = [];
+      output = esc + "[0m" + esc + "[2J";
     }
-    this.screen.fill({ attr: { color: 252, bgColor: canvas } });
-    for (let y = 0; y < Math.min(rows.length, height); y++) {
+
+    for (let y = 0; y < rows.length; y++) {
       const row = rows[y];
-      const bgColor = row.bgColor ?? canvas;
-      if (bgColor !== canvas) {
-        this.screen.fill({ attr: { color: 252, bgColor }, region: { x: 0, y, width, height: 1 } });
+      const previous = this.previous[y];
+      if (row === previous) continue;
+      let x = 0;
+      let oldX = 0;
+      let oldIndex = 0;
+      for (const [text, length, sgr = paneStyle] of row) {
+        if (length < 1) continue;
+        while (previous && oldIndex < previous.length && oldX + previous[oldIndex][1] <= x) oldX += previous[oldIndex++][1];
+        const old = oldX === x ? previous?.[oldIndex] : undefined;
+        if (old?.[1] === length && old[2] === sgr && old[0] === text) {
+          x += length;
+          continue;
+        }
+        let start = 0;
+        let end = text.length;
+        if (old?.[1] === length && old[2] === sgr && pureAscii.test(old[0]) && pureAscii.test(text)) {
+          while (start < end && text[start] === old[0][start]) start++;
+          while (end > start && text[end - 1] === old[0][end - 1]) end--;
+        }
+        if (start < end) {
+          const content = text.slice(start, end).replace(/[\x00-\x1f\x7f-\x9f]/g, "");
+          output += move(x + start, y) + `\x1b[0;${sgr}m` + content;
+        }
+        x += length;
       }
-      let x = Math.min(row.pad ?? 2, Math.max(0, width - 1));
-      for (const span of row.spans) {
-        if (x >= width) break;
-        this.screen.put({
-          x, y, wrap: false, attr: { color: span.color ?? 252, bgColor: span.bgColor ?? bgColor, bold: span.bold },
-        }, span.text.replace(/[\x00-\x1f\x7f-\x9f]/g, ""));
-        x = this.screen.cx;
-      }
     }
-    const chunks: string[] = [];
-    const raw = this.terminal.raw;
-    this.terminal.raw = chunk => { chunks.push(chunk); return true; };
-    try {
-      this.screen.draw({ delta: true });
-    } finally {
-      this.terminal.raw = raw;
+    this.previous = rows;
+    if (motion !== this.motion) {
+      output += motion ? esc + "[?1003h" : esc + "[?1003l" + esc + "[?1002h";
+      this.motion = motion;
     }
-    if (chunks.length) {
-      const delta = chunks.join("");
-      process.stdout.write(this.synchronized ? syncBegin + delta + syncEnd : delta);
+    if (output || cursor?.x !== this.cursor?.x || cursor?.y !== this.cursor?.y || cursor?.shape !== this.cursor?.shape) {
+      if (cursor) output += move(cursor.x, cursor.y) + `\x1b[${cursor.shape} q` + esc + "[?25h";
+      output = esc + "[?25l" + output;
+      process.stdout.write(this.synchronized ? syncBegin + output + syncEnd : output);
     }
+    this.cursor = cursor;
   }
 
   async leave(): Promise<void> {
     if (!this.open) return;
     this.open = false;
     clearTimeout(this.escapeTimer);
-    this.terminal.grabInput(false);
+    process.stdin.off("data", this.receive);
+    process.stdin.pause();
+    process.stdout.off("resize", this.onResize);
     const closed = once(this.guard!, "close");
     this.guard!.stdin!.end();
     await closed;

@@ -2,7 +2,7 @@
   "name": "splay",
   "version": "0.1.0",
   "private": true,
-  "description": "A terminal cockpit for Git worktrees and coding-agent turns",
+  "description": "A terminal multiplexer for coding agents and Git worktrees",
   "engines": {
     "node": ">=22.13"
   },
@@ -16,11 +16,16 @@
     "test": "node --test --test-concurrency=1 test/*.test.cjs",
     "test:tty": "python3 test/pty.py",
     "test:live": "node test/live-agents.cjs",
+    "test:live:pty": "python3 test/pty.py --live",
     "bench": "python3 test/pty.py --benchmark"
   },
   "dependencies": {
+    "@xterm/addon-unicode11": "0.9.0",
+    "@xterm/headless": "6.0.0",
+    "chokidar": "5.0.0",
+    "node-pty": "1.1.0",
     "prismjs": "1.30.0",
-    "smol-toml": "1.6.1",
+    "smol-toml": "1.9.1",
     "terminal-kit": "3.1.4"
   },
   "devDependencies": {

@@ -1,644 +1,822 @@
-import { readFile, stat } from "node:fs/promises";
-import { basename } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
+import { blanks, cells, defaultBg, defaultFg, fit, paneStyle, sliceCells } from "./cells";
 import { Composer } from "./composer";
 import { Navigation } from "./navigation";
-import { diffDocument, Pager, type Document } from "./pager";
-import { TerminalScreen, type ScreenRow } from "./terminal";
+import { diffDocument, fileDocument, Pager, type Document } from "./pager";
+import { TerminalScreen } from "./terminal";
 import { cellWidth, ellipsis, safeText } from "./text";
-import { Conversation, contentRows, paintContent, shades, type DisplayMode } from "./tui-content";
-import { errorMessage, type AgentName, type ApplyPreview, type Branch, type Snapshot } from "./types";
+import { errorMessage, type ApplyPreview, type Branch, type CellRun, type PaneFrame, type PaneInfo,
+  type PaneMouse, type PaneProgram, type PaneSize, type Snapshot, type Turn } from "./types";
 import type { Client } from "./wire";
 
-const commands = [
-  ["agent", "Choose the coding agent"], ["fork", "Fork this checkpoint into a worktree"],
-  ["race", "Run one prompt across sibling worktrees"], ["diff", "Compare against a sibling branch"],
-  ["code", "Toggle code-only checkpoint browsing"], ["apply", "Preview and apply the branch changes"],
-  ["export", "Export the changes as a Git branch"], ["tasks", "Switch repositories or tasks"],
-  ["tree", "Toggle the checkpoint graph"], ["copy", "Copy a reply or diff to the clipboard"],
-  ["log", "Toggle the full tool log"], ["checkpoint", "Record manual worktree edits"],
-  ["delete", "Remove the managed worktree"], ["help", "Show keyboard shortcuts"],
-  ["quit", "Detach from Splay"],
-] as const;
-type CommandName = typeof commands[number][0];
-type Picker = { kind: "agent" | "tasks" | "copy" | "race"; index: number; query: Composer; agents?: Set<AgentName>; prompt?: string };
-type Intent = { kind: "prompt" }
-  | { kind: "export"; branchId: string; turnId: string }
-  | { kind: "checkpoint"; branchId: string }
-  | { kind: "race"; branchId: string; turnId: string; agents: AgentName[] };
-type Review = { kind: "apply"; branchId: string; preview: ApplyPreview }
-  | { kind: "delete"; branchId: string; name: string };
-type Choice = { id: string; title: string; detail?: string };
+const mutedFg = "38;2;164;148;134";
+const warmFg = "38;2;247;190;142";
+const mintFg = "38;2;164;186;142";
+const sidebarBg = "48;2;34;31;29";
+const topBg = "48;2;38;33;30";
+const panelBg = "48;2;48;41;36";
+const warmBg = "48;2;69;50;39";
+const hair = "38;2;81;65;55";
+const sidebarStyle = defaultFg + ";" + sidebarBg;
+const barStyle = mutedFg + ";" + topBg;
+const selected = warmFg + ";" + warmBg + ";1";
+const panelStyle = defaultFg + ";" + panelBg;
+const mutedPanel = mutedFg + ";" + panelBg;
+const muted = mutedFg + ";" + defaultBg;
+const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 0 });
+const navMarker = "\x1b";
 
-const marks = { done: "○", running: "●", approval: "!", error: "×", removed: "·" };
-const branchColors = { done: 250, running: 117, approval: 221, error: 203, removed: 245 };
-
-function row(text: string, color?: number, bgColor?: number): ScreenRow {
-  return { spans: [{ text, color }], bgColor };
+interface Hit {
+  x: number;
+  y: number;
+  width: number;
+  action: () => void;
 }
 
-function fuzzyScore(text: string, query: string): number {
-  const haystack = text.toLowerCase();
-  const needle = query.trim().toLowerCase();
-  const direct = haystack.indexOf(needle);
-  if (!needle || direct >= 0) return direct;
-  let at = 0;
-  let score = haystack.length;
-  for (const char of needle) {
-    const found = haystack.indexOf(char, at);
-    if (found < 0) return Infinity;
-    score += found - at;
-    at = found + 1;
+interface Choice { label: string; detail?: string; run: () => void }
+interface Menu {
+  kind: "menu";
+  title: string;
+  choices: () => Choice[];
+  selected: number;
+  hint?: string;
+  filter?: Composer;
+  toggle?: (index: number) => void;
+  accept?: () => void;
+}
+interface Field {
+  kind: "field";
+  title: string;
+  hint: string;
+  editor: Composer;
+  submit: (value: string) => void;
+  multiline?: boolean;
+}
+interface Review { kind: "apply" | "export"; branch: Branch; preview: ApplyPreview }
+interface DrawerDocument { document: Document; title: string; offset: number; review?: Review }
+interface Frame extends Omit<PaneFrame, "lines"> { screen: CellRun[][] }
+
+function editorKey(data: string): string {
+  const keys: Record<string, string> = {
+    "\r": "ENTER", "\n": "ENTER", "\x7f": "BACKSPACE", "\x08": "BACKSPACE",
+    "\x01": "CTRL_A", "\x05": "CTRL_E",
+    "\x1b[A": "UP", "\x1b[B": "DOWN", "\x1b[C": "RIGHT", "\x1b[D": "LEFT",
+    "\x1bOA": "UP", "\x1bOB": "DOWN", "\x1bOC": "RIGHT", "\x1bOD": "LEFT",
+    "\x1b[H": "HOME", "\x1b[F": "END", "\x1b[3~": "DELETE",
+    "\x1b\r": "SHIFT_ENTER", "\x1b[13;2u": "SHIFT_ENTER", "\x1b[27;2;13~": "SHIFT_ENTER",
+    "\x1b[5~": "PAGE_UP", "\x1b[6~": "PAGE_DOWN",
+  };
+  return keys[data] ?? data;
+}
+
+function visibleWindow(total: number, active: number, count: number): number {
+  return Math.max(0, Math.min(total - count, active - Math.floor(count / 2)));
+}
+
+function spaceLabel(root: string, name: string): string {
+  const repo = basename(root) || root;
+  return safeText(name === "main" ? repo : `${repo} · ${name}`);
+}
+
+function fuzzy(text: string, input: string): boolean {
+  const name = text.toLowerCase();
+  let next = 0;
+  for (const char of input.trim().toLowerCase()) {
+    const found = name.indexOf(char, next);
+    if (found < 0) return false;
+    next = found + 1;
   }
-  return score;
+  return true;
 }
 
-export async function runTui(client: Client, snapshot: Snapshot, workspaceId: string): Promise<void> {
+export async function runTui(client: Client, snapshot: Snapshot, workspaceId: string, prefer?: PaneProgram): Promise<void> {
+  const initial = await client.call("panes", null).catch(error => {
+    if (errorMessage(error) === "Unknown daemon command") {
+      throw new Error("The running daemon predates PTY support. Detach from any active work first, then run splay --shutdown and relaunch.");
+    }
+    throw error;
+  });
   const nav = new Navigation(snapshot, workspaceId);
-  const composer = new Composer();
-  const conversation = new Conversation();
-  const agentChoices = new Map<string, AgentName>();
-  const offsets = new Map<string, number>();
-  let agents: AgentName[] = [];
-  let discovering = true;
-  let revision = snapshot.revision;
-  let mode: DisplayMode = "conversation";
-  let picker: Picker | undefined;
-  let slashIndex = 0;
-  let review: Review | undefined;
-  let intent: Intent = { kind: "prompt" };
-  let tree = false;
-  let help = false;
-  let quitting = false;
-  let notice = "";
-  let busy = false;
-  let frame: NodeJS.Immediate | undefined;
-  let refresh: NodeJS.Timeout | undefined;
-  let persist: NodeJS.Timeout | undefined;
-  let visibleRows = 1;
-  let lastTotal: number | undefined;
-  let lastContentKey = "";
-  let lastTop = 0;
+  const infos = new Map(initial.map(info => [info.branchId, info]));
+  const frames = new Map<string, Frame>();
+  const opening = new Set<string>();
+  const failed = new Map<string, string>();
+  let queued: { branchId: string; keys: { data: string; paste?: boolean }[]; size: number } | undefined;
+  let focus: { branchId: string } & PaneSize | undefined;
+  let sidebar = snapshot.view?.sidebar !== false;
+  let drawer = false;
+  let overlay: Menu | Field | undefined;
+  let alternate: DrawerDocument | undefined;
+  let brief = "";
+  let noticeTimer: NodeJS.Timeout | undefined;
+  let viewTimer: NodeJS.Timeout | undefined;
+  let redraw: NodeJS.Immediate | undefined;
+  let stopped = false;
+  let exitError: unknown;
+  let treeAt = 0;
+  let treeSize = 0;
+  let hit: Hit[] = [];
+  let loading = false;
+  let dirty = false;
+  let pending = false;
   let finish!: () => void;
   const done = new Promise<void>(resolve => { finish = resolve; });
-  const pager = new Pager(client, error => {
-    if (error) notice = error;
-    schedule();
-  });
-  const terminal = new TerminalScreen(handleKey, (delta, alt) => {
-    if (picker || review || help) return;
-    if (alt) navigate(() => nav.z(delta));
-    else scroll(delta);
-  }, schedule);
+  const terminal = new TerminalScreen(handleKey, handleMouse, () => { syncFocus(); schedule(); });
+  const pager = new Pager(client, error => { if (error) notice(error); else schedule(); });
 
-  function agentFor(branch: Branch): AgentName | undefined {
-    return agentChoices.get(branch.id) ?? branch.live?.agent ?? nav.checkpoint(branch.tipId)?.agent?.agent;
-  }
-
-  function selectedAgent(): AgentName | undefined {
-    const selected = agentFor(nav.branch);
-    return selected && agents.includes(selected) ? selected : agents[0];
-  }
-
-  function discover(): void {
-    discovering = true;
-    void client.call("agents", null).then(result => { agents = result; }, error => {
-      notice = errorMessage(error);
-    }).finally(() => {
-      if (notice === "Checking local agents…") notice = "";
-      discovering = false;
-      schedule();
-    });
-  }
-
-  function save(): Promise<null> {
-    return client.call("view", nav.state);
-  }
-
-  function changed(): void {
-    clearTimeout(persist);
-    persist = setTimeout(() => { void save().catch(() => {}); }, 160);
-    schedule();
-  }
-
-  function navigate(action: () => void): void {
-    action();
-    notice = "";
-    lastTop = nav.offset;
-    lastContentKey = nav.turn.id;
-    lastTotal = undefined;
-    changed();
-  }
-
-  function scroll(delta: number): void {
-    const maximum = Math.max(0, (lastTotal ?? lastTop + visibleRows) - visibleRows);
-    const next = Math.max(0, Math.min(lastTop + delta, maximum));
-    if (lastContentKey === nav.turn.id) nav.scroll(next);
-    else offsets.set(lastContentKey, next);
-    lastTop = next;
-    changed();
+  function geometry() {
+    const { width, height } = terminal.dimensions();
+    const left = sidebar && width >= 51 ? 25 : 0;
+    return { width, height, left, cols: Math.min(512, width - left), rows: Math.min(200, Math.max(1, height - 1)) };
   }
 
   function schedule(): void {
-    if (frame || quitting) return;
-    frame = setImmediate(() => {
-      frame = undefined;
-      try { draw(); } catch (error) { quit(error); }
+    if (!redraw && !stopped) redraw = setImmediate(() => {
+      redraw = undefined;
+      draw();
     });
   }
 
-  function slashChoices(): Choice[] {
-    if (intent.kind !== "prompt" || !/^\/[a-z-]*$/i.test(composer.text)) return [];
-    const filter = composer.text.slice(1).toLowerCase();
-    return commands.filter(([name]) => name.startsWith(filter))
-      .map(([id, detail]) => ({ id, title: `/${id}`, detail }));
+  function notice(text: string): void {
+    brief = safeText(text);
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => { brief = ""; schedule(); }, 4200).unref();
+    schedule();
   }
 
-  function pickerChoices(active: Picker): Choice[] {
-    if (active.kind === "agent") return agents.map(agent => ({ id: agent, title: agent,
-      detail: agent === selectedAgent() ? "current" : "" }));
-    if (active.kind === "race") return agents.map(agent => ({
-      id: agent, title: `${active.agents?.has(agent) ? "●" : "○"}  ${agent}`,
-    }));
-    if (active.kind === "copy") return [{ id: "reply", title: "Agent reply" }, { id: "diff", title: "Checkpoint diff" }];
-    return nav.tasks().map(workspace => {
-      const title = `${basename(workspace.root)} / ${workspace.name}`;
-      return { id: workspace.id, title, detail: workspace.root, score: fuzzyScore(title + " " + workspace.root, active.query.text) };
-    }).filter(item => item.score < Infinity).sort((a, b) => a.score - b.score);
+  function saveSoon(): void {
+    clearTimeout(viewTimer);
+    viewTimer = setTimeout(() => { void client.call("view", nav.state).catch(() => {}); }, 140).unref();
   }
 
-  function menuRows(width: number, height: number): ScreenRow[] {
-    const choices = picker ? pickerChoices(picker) : slashChoices();
-    if (!picker && !choices.length) return [];
-    if (height < 5) return [];
-    const index = Math.max(0, Math.min((picker?.index ?? slashIndex), choices.length - 1));
-    const count = Math.max(1, Math.min(height - 6, 6, choices.length));
-    const title = picker?.kind === "tasks" ? `Tasks  ${picker.query.visible(width - 12, 1)[0]}`
-      : picker?.kind === "agent" ? "Select an agent"
-      : picker?.kind === "race" ? "Choose agents  ·  Space toggles  ·  Enter confirms"
-      : picker?.kind === "copy" ? "Copy to clipboard" : "Commands";
-    const rows = [row(ellipsis(title, width - 4), 117, shades.menu)];
-    const first = Math.max(0, index - count + 1);
-    if (!choices.length) rows.push(row("No matches", 248, shades.menu));
-    for (const [offset, item] of choices.slice(first, first + count).entries()) {
-      const selected = first + offset === index;
-      rows.push(row(ellipsis(`${selected ? "› " : "  "}${item.title}${item.detail ? `    ${item.detail}` : ""}`, width - 4),
-        selected ? 255 : 250, selected ? shades.selected : shades.menu));
-    }
-    return rows;
+  function command(action: () => Promise<unknown>): void {
+    if (pending) return;
+    pending = true;
+    void action().catch(error => notice(errorMessage(error))).finally(() => {
+      pending = false;
+      schedule();
+    });
   }
 
-  function approvalBranch(): Branch | undefined {
-    return nav.branch.live?.approval ? nav.branch : nav.rail().find(branch => !!branch.live?.approval);
+  function document(): Document {
+    return alternate?.document ?? diffDocument(nav.turn);
   }
 
-  function spatialHeader(width: number): ScreenRow[] {
-    const room = Math.max(1, width - 4);
-    const rail = nav.rail();
-    const current = Math.max(0, rail.findIndex(branch => branch.id === nav.branch.id));
-    const repo = ellipsis(`${safeText(basename(nav.workspace.root))} / ${safeText(nav.workspace.name)}`, Math.floor(room * 0.35));
-    const spans: ScreenRow["spans"] = [{ text: repo + "  ", color: 255, bold: true }];
-    let remaining = room - cellWidth(repo) - 2;
-    const pills = rail.length ? rail.slice(Math.max(0, current - (width >= 85 ? 1 : 0)), current + 3) : [nav.branch];
-    for (const branch of pills) {
-      const agent = branch.id === nav.branch.id ? selectedAgent() : agentFor(branch);
-      if (branch.id !== nav.branch.id && remaining < 20) continue;
-      // Leave space for the active branch even when an adjacent branch has a long name.
-      const slot = Math.min(branch.id === nav.branch.id ? remaining : Math.floor(remaining / 2), 34);
-      if (slot < 4) continue;
-      const text = " " + ellipsis(`${marks[branch.status]} ${safeText(branch.name)}${agent ? ` (${agent})` : ""}`, slot - 2) + " ";
-      spans.push({ text, color: branch.id === nav.branch.id ? 255 : branchColors[branch.status],
-        bgColor: branch.id === nav.branch.id ? shades.selected : undefined, bold: branch.id === nav.branch.id });
-      remaining -= cellWidth(text);
-    }
-    const ancestors = [];
-    let parent = nav.previous();
-    for (let index = 0; parent && index < (width >= 78 ? 2 : 1); index++) {
-      ancestors.unshift(parent);
-      parent = nav.previous(parent);
-    }
-    const crumb = ancestors.map(turn => ({
-      text: ellipsis(`Z${turn.depth} ${safeText(turn.label)}`, Math.min(24, Math.floor(room / 4))) + "  ›  ",
-      color: 245,
-    }));
-    const activeRoom = Math.max(1, room - crumb.reduce((sum, item) => sum + cellWidth(item.text), 0));
-    return [
-      { spans, bgColor: shades.bar },
-      { spans: [...crumb, { text: ellipsis(`[Z${nav.turn.depth} ${safeText(nav.turn.label)}]`, activeRoom),
-        color: 117, bold: true }] },
-    ];
+  function afterNav(): void {
+    brief = "";
+    overlay = undefined;
+    alternate = undefined;
+    saveSoon();
+    syncFocus();
+    schedule();
   }
 
-  function treeRows(width: number): ScreenRow[] {
-    if (!tree) return [];
-    const all = nav.workspaceBranches();
-    const names = new Map(all.map(branch => [branch.id, branch.name]));
-    const visible = [nav.branch, ...all.filter(branch => branch.id !== nav.branch.id)];
-    return [row("Checkpoint graph", 117, shades.menu), ...visible.slice(0, 4).map(branch => {
-      const from = names.get(branch.fromBranchId ?? "");
-      const entry = from ? `${from} Z${nav.checkpoint(branch.forkTurnId)?.depth ?? "?"} → ${branch.name}` : branch.name;
-      return row(ellipsis(`${marks[branch.status]}  ${entry}  ·  Z${nav.checkpoint(branch.tipId)?.depth ?? "?"}`, width - 4),
-        branchColors[branch.status], shades.menu);
-    })];
+  function switchBranch(id: string): void {
+    if (id === nav.branch.id) return;
+    nav.selectBranch(id, true);
+    afterNav();
   }
 
-  function helpRows(): ScreenRow[] {
-    return [
-      row("Splay shortcuts", 117, shades.menu),
-      row("Enter  send   ·   Shift+Enter / Alt+Enter  newline   ·   Esc  cancel", 252, shades.menu),
-      row("PgUp / PgDn   ·   Ctrl+U / Ctrl+D   ·   wheel  read this turn", 252, shades.menu),
-      row("Alt+↑↓ / Ctrl+↑↓  turns   ·   Alt+←→ / Ctrl+←→  sibling branches", 252, shades.menu),
-      row("Ctrl+P  tasks   ·   /  commands   ·   Ctrl+C  detach", 252, shades.menu),
-      row("At the bottom with an empty composer, Ctrl+D detaches.", 248, shades.menu),
-      row("Esc to close help", 248, shades.menu),
-    ];
+  function switchSpace(id: string): void {
+    nav.selectWorkspace(id);
+    afterNav();
   }
 
-  function promptRows(width: number, height: number): ScreenRow[] {
-    const agent = selectedAgent();
-    const placeholder = intent.kind === "export" ? "Name the Git branch"
-      : intent.kind === "checkpoint" ? "Label this checkpoint"
-      : intent.kind === "race" ? `Ask ${intent.agents.join(" + ")}…`
-      : agent ? `Ask ${agent}…` : discovering ? "Finding local agents…" : "Choose an agent with /agent";
-    if (!composer.text) return [row(`› ${placeholder}`, 250, shades.composer)];
-    return composer.visible(width - 6, Math.max(1, Math.min(4, height - 5)))
-      .map((text, index) => row((index === 0 ? "› " : "  ") + text, 255, shades.composer));
+  function toggleDrawer(): void {
+    overlay = undefined;
+    drawer = !drawer;
+    alternate = undefined;
+    syncFocus();
+    schedule();
   }
 
-  function reviewRows(count: number): ScreenRow[] {
-    if (!review) return [];
-    if (review.kind === "delete") return [row(`Remove the ${review.name} worktree?`, 221)];
-    const { preview } = review;
-    const conflicts = new Set(preview.conflicts);
-    const paths = preview.paths.slice(0, Math.max(0, count - 2));
-    const rows = [row(`Apply to ${preview.source}`, 117)];
-    rows.push(...paths.map(path => row((conflicts.has(path) ? "! " : "  ") + path, conflicts.has(path) ? 203 : 252)));
-    if (paths.length < preview.paths.length) rows.push(row(`… ${preview.paths.length - paths.length} more paths`, 248));
-    return rows;
+  function setOverlay(next?: Menu | Field): void {
+    overlay = next;
+    syncFocus();
+    schedule();
   }
 
-  function draw(): void {
-    const { width, height } = terminal.dimensions();
-    const { turn, branch } = nav;
-    const head = height >= 3 ? spatialHeader(width).slice(0, height >= 5 ? 2 : 1) : [];
-    const composerRows = promptRows(width, height);
-    const approval = approvalBranch();
-    const permission = approval?.live?.approval;
-    const controls = [];
-    if (review && height >= 6) controls.push(row(review.kind === "delete" ? "y Remove  ·  n Back"
-      : review.preview.conflicts.length ? `${review.preview.conflicts.length} conflicting paths  ·  Esc back`
-        : `Apply ${review.preview.paths.length} paths?  y Apply  ·  n Back`, 221, shades.menu));
-    else controls.push(...menuRows(width, height));
-    if (permission && height >= 7) {
-      const prefix = composer.text ? "Alt+" : "";
-      controls.push(row(ellipsis(
-        `[${approval.name} · ${approval.live!.agent}] ${permission.title}  ·  ${permission.canAllow ? `${prefix}1 Allow  ` : ""}${prefix}2 Deny  ${prefix}3 Jump`,
-        width - 4), 221, shades.menu));
-    }
-    const headerExtras = tree && height >= 12 ? treeRows(width).slice(0, Math.max(0, height - head.length - controls.length - composerRows.length - 4)) : [];
-    const available = height - head.length - controls.length - composerRows.length - headerExtras.length - 1;
-    const bodyCount = Math.max(0, available);
-    visibleRows = Math.max(1, bodyCount);
-    const sibling = mode === "compare" ? nav.sibling(-1) ?? nav.sibling(1) : undefined;
-    const content = conversation.content(turn, branch, mode, width - 4, sibling);
-    const total = contentRows(content, pager);
-    const saved = content.key === turn.id ? nav.offset : offsets.get(content.key);
-    const top = saved ?? (content.live ? Math.max(0, (total ?? bodyCount) - bodyCount) : 0);
-    lastTop = top;
-    lastTotal = total;
-    lastContentKey = content.key;
-    let body = review ? reviewRows(bodyCount) : help ? helpRows()
-      : paintContent(content, pager, top, bodyCount);
-    if (!body.length && bodyCount) {
-      const agent = selectedAgent();
-      const empty = mode === "conversation" && !turn.agent && !content.live
-        ? (agent && turn.id === branch.tipId
-          ? `› Ask ${agent} below, or use /fork to explore another branch.`
-          : "Use /fork to explore from this checkpoint.")
-        : mode === "log" ? "No tool output for this turn" : mode === "conversation" ? "" : "No file changes";
-      body = [row(empty, 248)];
-    }
-    while (body.length < bodyCount) body.push(row(""));
-    const identity = `${selectedAgent() ?? (discovering ? "detecting agents" : "no agent")} · ${safeText(branch.name)} · Z${turn.depth} · Y ${top + 1}/${total ?? "…"}`;
-    const hints = notice || (width >= 100 ? "Alt+↑↓ turns · Alt+←→ branches · /fork · /race · /agent · /apply"
-      : width >= 70 ? "Alt+↑↓ Z · Alt+←→ X · /fork /race /agent /apply" : "/ commands");
-    const status = row(ellipsis(identity + "   " + hints, width - 4), 248, shades.bar);
-    terminal.paint(height === 1 ? composerRows.slice(-1)
-      : [...head, ...headerExtras, ...body.slice(0, bodyCount), ...controls, ...composerRows, status].slice(-height));
+  function sendInput(branchId: string, data: string, paste?: boolean): void {
+    void client.call("paneInput", { branchId, data, paste }).catch(error => notice(errorMessage(error)));
+  }
 
-    const before = nav.previous();
-    const after = nav.next();
-    const neighbors = [before, after, nav.sibling(-1)?.turn, nav.sibling(1)?.turn,
-      before && nav.previous(before), after && nav.next(after)];
-    for (const neighbor of neighbors) {
-      if (neighbor && neighbor.id !== turn.id) {
-        pager.request(diffDocument(neighbor), nav.state.offsets[neighbor.id] ?? 0, visibleRows);
+  async function openPane(branchId: string, program?: PaneProgram, prompt?: string): Promise<void> {
+    if (opening.has(branchId)) return;
+    opening.add(branchId);
+    failed.delete(branchId);
+    schedule();
+    try {
+      const { cols, rows } = geometry();
+      const info = await client.call("paneOpen", { branchId, program, prompt, cols: Math.max(2, cols), rows });
+      infos.set(branchId, info);
+      if (queued?.branchId === branchId) {
+        if (focus?.branchId === branchId) for (const key of queued.keys) sendInput(branchId, key.data, key.paste);
+        queued = undefined;
       }
+    } catch (error) {
+      failed.set(branchId, errorMessage(error));
+      if (queued?.branchId === branchId) queued = undefined;
+      throw error;
+    } finally {
+      opening.delete(branchId);
+      schedule();
     }
+  }
+
+  function syncFocus(): void {
+    if (stopped) return;
+    if (drawer || overlay || !nav.branch.path) {
+      if (focus) {
+        focus = undefined;
+        void client.call("paneFocus", null).catch(error => notice(errorMessage(error)));
+      }
+      return;
+    }
+    const { cols, rows } = geometry();
+    const next = { branchId: nav.branch.id, cols: Math.max(2, cols), rows };
+    if (focus?.branchId !== next.branchId || focus.cols !== next.cols || focus.rows !== next.rows) {
+      focus = next;
+      void client.call("paneFocus", next).catch(error => notice(errorMessage(error)));
+    }
+    if (!infos.has(next.branchId) && !opening.has(next.branchId) && !failed.has(next.branchId)) {
+      const program = prefer;
+      prefer = undefined;
+      void openPane(next.branchId, program).catch(error => notice(errorMessage(error)));
+    }
+    prefer = undefined;
   }
 
   async function reload(): Promise<void> {
-    const before = nav.branch;
-    const atTip = nav.turn.id === before.tipId;
-    const current = await client.call("snapshot", null);
-    if (current.revision < revision) return;
-    revision = current.revision;
-    nav.load(current);
-    if (atTip && before.live && nav.branch.id === before.id && !nav.branch.live && nav.branch.tipId !== before.tipId) {
-      nav.selectBranch(before.id, true);
-    }
-    schedule();
-  }
-
-  function command(action: () => Promise<void | string>): void {
-    if (busy) return;
-    busy = true;
-    notice = "Working…";
-    schedule();
-    void action().then(message => { notice = message || ""; }, error => { notice = errorMessage(error); })
-      .finally(() => { busy = false; changed(); });
-  }
-
-  function openPicker(kind: Picker["kind"], prompt?: string): void {
-    picker = { kind, index: 0, query: new Composer(), prompt,
-      agents: kind === "race" ? new Set(agents.slice(0, 2)) : undefined };
-    if ((kind === "agent" || kind === "race") && !agents.length && !discovering) discover();
-    schedule();
-  }
-
-  function submitPrompt(value: string): void {
-    const agent = selectedAgent();
-    if (!agent) {
-      notice = discovering ? "Checking local agents…" : "Choose an installed agent with /agent";
-      schedule();
-      return;
-    }
-    const { branch, turn } = nav;
-    if (!branch.path || turn.id !== branch.tipId) {
-      notice = "Use /fork to prompt from this checkpoint";
-      schedule();
-      return;
-    }
-    if (branch.live && branch.status !== "error") {
-      notice = "A turn is running on this branch";
-      schedule();
-      return;
-    }
-    composer.replace("");
-    mode = "conversation";
-    command(async () => {
-      await client.call("prompt", { branchId: branch.id, agent, prompt: value });
-      await reload();
-      if (nav.branch.id === branch.id && nav.turn.id === turn.id && nav.branch.tipId !== turn.id) {
-        nav.selectBranch(branch.id, true);
-      }
-    });
-  }
-
-  function copyDiff(document: Document): void {
-    command(async () => {
-      const { path } = await pager.source(document);
-      if ((await stat(path)).size > 75000) throw new Error("This diff is too large for terminal clipboard transfer");
-      terminal.copy(await readFile(path, "utf8"));
-      return "Sent diff to the clipboard";
-    });
-  }
-
-  function currentDiff(): Document {
-    const sibling = mode === "compare" ? nav.sibling(-1) ?? nav.sibling(1) : undefined;
-    return sibling
-      ? { kind: "compare", key: `compare:${sibling.turn.id}:${nav.turn.id}`, from: sibling.turn.id, to: nav.turn.id }
-      : diffDocument(nav.turn);
-  }
-
-  function replySource(): { path?: string; text?: string } {
-    if (nav.branch.live?.replyPath && nav.turn.id === nav.branch.tipId) return { path: nav.branch.live.replyPath };
-    return { path: nav.turn.agent?.replyPath, text: nav.turn.agent?.reply };
-  }
-
-  function submitIntent(value: string): void {
-    const action = intent;
-    if (action.kind === "prompt") {
-      submitPrompt(value);
-      return;
-    }
-    if (busy) return;
-    intent = { kind: "prompt" };
-    composer.replace("");
-    command(async () => {
-      if (action.kind === "export") {
-        const result = await client.call("export", { branchId: action.branchId, turnId: action.turnId, name: value });
-        await reload();
-        return `Exported ${result.ref}${result.warning ? `. ${result.warning}` : ""}`;
-      }
-      if (action.kind === "checkpoint") {
-        await client.call("checkpoint", { branchId: action.branchId, label: value });
-        await reload();
-        nav.selectBranch(action.branchId, true);
-        return;
-      }
-      mode = "conversation";
-      const results = await client.call("race", { ...action, prompt: value });
-      await reload();
-      const launched = results.filter(result => result.branch && !result.error);
-      if (nav.branch.id === action.branchId && nav.turn.id === action.turnId && launched[0]?.branch) {
-        nav.selectBranch(launched[0].branch.id, true);
-      }
-      const errors = results.filter(result => result.error).map(result => `${result.agent} ${result.error}`);
-      return `Started ${launched.length} sibling runs${errors.length ? ` · ${errors.join(" · ")}` : ""}`;
-    });
-  }
-
-  function choose(active: Picker, id: string): void {
-    if (active.kind === "race") {
-      const selected = [...active.agents ?? []];
-      if (selected.length < 2) {
-        notice = "Choose at least two agents";
+    if (loading) { dirty = true; return; }
+    loading = true;
+    try {
+      do {
+        dirty = false;
+        const fresh = await client.call("snapshot", { metadata: true });
+        const wasTip = nav.turn.id === nav.branch.tipId;
+        const id = nav.branch.id;
+        nav.load(fresh);
+        if (wasTip && nav.branch.id === id && nav.turn.id !== nav.branch.tipId) nav.selectBranch(id, true);
+        syncFocus();
         schedule();
-        return;
-      }
-      picker = undefined;
-      intent = { kind: "race", branchId: nav.branch.id, turnId: nav.turn.id, agents: selected };
-      if (active.prompt) submitIntent(active.prompt);
-    } else {
-      picker = undefined;
-      if (active.kind === "agent") agentChoices.set(nav.branch.id, id as AgentName);
-      if (active.kind === "tasks") navigate(() => nav.selectWorkspace(id));
-      if (active.kind === "copy") {
-        if (id === "reply") {
-          const { path, text } = replySource();
-          command(async () => {
-            if (path && (await stat(path)).size > 75000) throw new Error("This reply is too large for terminal clipboard transfer");
-            terminal.copy(path ? await readFile(path, "utf8") : text ?? "");
-            return "Sent reply to the clipboard";
-          });
-        } else {
-          copyDiff(currentDiff());
-        }
-      }
+      } while (dirty);
+    } finally {
+      loading = false;
+    }
+  }
+
+  function activeTab(): Branch[] {
+    const siblings = nav.rail();
+    return siblings.length > 1 ? siblings : nav.workspaceBranches().filter(branch => !!branch.path);
+  }
+
+  function stepBranch(delta: -1 | 1): void {
+    if (nav.sibling(delta)) {
+      nav.x(delta);
+      afterNav();
+      return;
+    }
+    const tabs = activeTab();
+    const branch = tabs[tabs.findIndex(item => item.id === nav.branch.id) + delta];
+    if (branch) switchBranch(branch.id);
+  }
+
+  function stepCheckpoint(delta: -1 | 1): void {
+    nav.z(delta);
+    alternate = undefined;
+    saveSoon();
+    schedule();
+  }
+
+  function scrollDiff(change: number): void {
+    const doc = document();
+    const end = pager.total(doc);
+    const current = alternate?.offset ?? nav.offset;
+    const useful = Math.max(1, geometry().height - 4);
+    const next = Math.max(0, Math.min(end === undefined ? current : Math.max(0, end - useful), current + change));
+    if (alternate) alternate.offset = next;
+    else {
+      nav.scroll(next);
+      saveSoon();
     }
     schedule();
   }
 
-  function slash(name: CommandName, argument = ""): void {
-    if (busy && ["fork", "apply", "export", "race", "delete", "checkpoint"].includes(name)) return;
-    composer.replace("");
-    slashIndex = 0;
-    const { branch, turn } = nav;
-    switch (name) {
-      case "agent": openPicker("agent"); break;
-      case "tasks": openPicker("tasks"); break;
-      case "race": openPicker("race", argument); break;
-      case "tree": tree = !tree; break;
-      case "help": help = !help; break;
-      case "code": mode = mode === "code" ? "conversation" : "code"; break;
-      case "diff": mode = mode === "compare" ? "conversation" : "compare"; break;
-      case "log": mode = mode === "log" ? "conversation" : "log"; break;
-      case "quit": quit(); break;
-      case "copy":
-        if (replySource().path || replySource().text) openPicker("copy");
-        else copyDiff(currentDiff());
-        break;
-      case "fork":
-        command(async () => {
-          const fork = await client.call("fork", { turnId: turn.id, branchId: branch.id });
-          await reload();
-          nav.selectBranch(fork.id);
-        });
-        break;
-      case "apply":
-        command(async () => {
-          const preview = await client.call("previewApply", { branchId: branch.id });
-          if (!preview.paths.length) return "There are no branch changes to apply";
-          review = { kind: "apply", branchId: branch.id, preview };
-        });
-        break;
-      case "export":
-        intent = { kind: "export", branchId: branch.id, turnId: branch.tipId };
-        if (argument) submitIntent(argument);
-        break;
-      case "checkpoint":
-        intent = { kind: "checkpoint", branchId: branch.id };
-        if (argument) submitIntent(argument);
-        break;
-      case "delete":
-        if (branch.path) review = { kind: "delete", branchId: branch.id, name: branch.name };
-        break;
-    }
-    schedule();
+  function addHit(x: number, y: number, width: number, action: () => void): void {
+    if (width > 0) hit.push({ x, y, width, action });
   }
 
-  function confirm(key: string): void {
-    const current = review!;
-    if (key === "ESCAPE" || key === "n") {
-      review = undefined;
-      schedule();
-    } else if (key === "y" && (current.kind === "delete" || !current.preview.conflicts.length)) {
-      review = undefined;
-      command(async () => {
-        if (current.kind === "delete") {
-          await client.call("delete", { branchId: current.branchId });
-          await reload();
-          return "Removed the managed worktree";
+  function activity(branch: Branch): { icon: string; style: string; label: string } {
+    const state = infos.get(branch.id)?.activity;
+    const attention = state === "attention" || (!state && ["approval", "error"].includes(branch.status));
+    const working = state === "working" || (!state && branch.status === "running");
+    return { icon: attention ? "!" : working ? "●" : "○", style: attention ? warmFg : working ? mintFg : mutedFg,
+      label: infos.get(branch.id)?.program ?? branch.program ?? branch.live?.agent ?? "" };
+  }
+
+  function stat(branch: Branch): string {
+    return `+${compact.format(branch.changes?.added ?? 0)} -${compact.format(branch.changes?.deleted ?? 0)}`;
+  }
+
+  function sidebarRows(height: number, width: number): CellRun[][] {
+    if (!width) return Array.from({ length: height }, () => []);
+    const inner = width - 1;
+    const spaces = nav.tasks();
+    const branches = nav.workspaceBranches().filter(branch => branch.path);
+    const rows = Array.from({ length: height }, () => [blanks(inner, sidebarStyle)]);
+    const spacesHeight = Math.min(Math.max(1, spaces.length), Math.max(1, Math.floor((height - 4) * .45)));
+    const divide = spacesHeight + 1;
+    const section = (y: number, label: string) => {
+      if (y < height) rows[y] = fit([cells("  " + label, mutedFg + ";" + sidebarBg, inner)], inner, sidebarStyle);
+    };
+    section(0, "spaces");
+    const start = visibleWindow(spaces.length, spaces.findIndex(space => space.id === nav.workspace.id), spacesHeight);
+    for (const [i, space] of spaces.slice(start, start + spacesHeight).entries()) {
+      const y = i + 1;
+      if (y >= height - 1) break;
+      const style = space.id === nav.workspace.id ? selected : sidebarStyle;
+      rows[y] = fit([cells("  " + ellipsis(spaceLabel(space.root, space.name), inner - 3), style)], inner, style);
+      addHit(0, y, inner, () => switchSpace(space.id));
+    }
+    if (divide < height) rows[divide] = [cells("─".repeat(inner), hair + ";" + sidebarBg)];
+    section(divide + 1, "branches");
+    const available = Math.max(0, height - divide - 3);
+    const from = visibleWindow(branches.length, branches.findIndex(branch => branch.id === nav.branch.id), available);
+    for (const [i, branch] of branches.slice(from, from + available).entries()) {
+      const y = divide + 2 + i;
+      const active = branch.id === nav.branch.id;
+      const style = active ? selected : sidebarStyle;
+      const status = activity(branch);
+      const diff = stat(branch);
+      const left = ` ${status.icon} `;
+      const limit = Math.max(1, inner - cellWidth(left) - diff.length - 2);
+      const label = status.label ? " · " + status.label : "";
+      const branchName = ellipsis(safeText(branch.name), Math.max(1, limit - label.length)) + label;
+      const gap = Math.max(1, inner - cellWidth(left + branchName) - diff.length - 1);
+      const statusStyle = status.style + ";" + (active ? warmBg : sidebarBg);
+      rows[y] = fit([cells(left, statusStyle), cells(branchName, style), blanks(gap, style),
+        cells(diff + " ", mutedFg + ";" + (active ? warmBg : sidebarBg))], inner, style);
+      addHit(0, y, inner, () => switchBranch(branch.id));
+    }
+    if (height > 2) {
+      rows[height - 1] = fit([cells(" [+ new/fork] ", warmFg + ";" + sidebarBg), cells("[menu]", sidebarStyle)], inner, sidebarStyle);
+      addHit(0, height - 1, 14, () => chooseProgram("fork"));
+      addHit(14, height - 1, inner - 14, actionMenu);
+    }
+    return rows.map(row => [...row, cells("│", hair + ";" + sidebarBg)]);
+  }
+
+  function topRow(width: number, left: number): CellRun[] {
+    const tip = nav.checkpoint(nav.branch.tipId);
+    const files = nav.branch.changes?.files ?? 0;
+    const suffix = width >= 48 ? `Z${tip?.depth ?? 0} · ${files} ${files === 1 ? "file" : "files"} · ${stat(nav.branch)}  [Diffs] `
+      : `Z${tip?.depth ?? 0} [Diffs] `;
+    const badge = cells(suffix, warmFg + ";" + topBg, Math.max(0, width - 2));
+    const list = activeTab();
+    const active = Math.max(0, list.findIndex(branch => branch.id === nav.branch.id));
+    const available = Math.max(0, width - badge[1] - 3);
+    const branchTab = (branch: Branch) => ` ${activity(branch).icon} ${safeText(branch.name)} `;
+    let from = active;
+    let used = list[active] ? Math.min(available, cellWidth(branchTab(list[active]))) : 0;
+    while (from > 0 && used + cellWidth(branchTab(list[from - 1])) <= available) used += cellWidth(branchTab(list[--from]));
+    const out: CellRun[] = [];
+    let x = 0;
+    for (const branch of list.slice(from)) {
+      if (x + 2 >= available) break;
+      const tab = cells(ellipsis(branchTab(branch), available - x), branch.id === nav.branch.id ? selected : barStyle);
+      out.push(tab);
+      addHit(left + x, 0, tab[1], () => switchBranch(branch.id));
+      x += tab[1];
+    }
+    const add = cells(" + ", barStyle, width - badge[1] - x);
+    addHit(left + x, 0, add[1], () => chooseProgram("fork"));
+    out.push(add);
+    x += add[1];
+    out.push(blanks(Math.max(0, width - x - badge[1]), barStyle), badge);
+    addHit(left + width - badge[1], 0, badge[1], toggleDrawer);
+    return out;
+  }
+
+  function drawerRows(count: number, width: number, left: number): CellRun[][] {
+    const trail = nav.trail();
+    const doc = document();
+    const total = pager.total(doc);
+    const offset = alternate?.offset ?? nav.offset;
+    const chosen = trail.findIndex(turn => turn.id === nav.turn.id);
+    treeSize = width >= 49 ? Math.min(24, Math.floor(width / 3)) : 0;
+    treeAt = left;
+    const room = width - treeSize;
+    const review = alternate?.review;
+    const title = alternate?.title ?? `Z${nav.turn.depth}  ${safeText(nav.turn.label)}`;
+    const controls = review
+      ? review.preview.conflicts.length && review.kind === "apply"
+        ? "Resolve conflicts in the source checkout  ·  Esc close"
+        : review.kind === "apply" ? "Enter apply  ·  PgUp/PgDn scroll  ·  Esc close" : "Enter name branch  ·  Esc close"
+      : "d compare  ·  m apply  ·  e export  ·  c checkpoint  ·  f fork  ·  Esc close";
+    const conflict = review?.kind === "apply" && review.preview.conflicts.length ? review.preview.conflicts : undefined;
+    const headers = review ? 2 : 1;
+    const rows = Math.max(0, count - headers - 1);
+    if (!conflict) pager.request(doc, offset, rows + 8);
+    const start = visibleWindow(trail.length, chosen, count - 2);
+    return Array.from({ length: count }, (_, y) => {
+      let main: CellRun[];
+      if (y === 0) main = [cells(" " + ellipsis(title, room - 1), warmFg + ";" + topBg)];
+      else if (y === count - 1) main = [cells(" " + ellipsis(brief || controls, room - 1), barStyle)];
+      else if (review && y === 1) {
+        main = [cells(" " + ellipsis(conflict ? `${conflict.length} conflicting paths`
+          : `${review.preview.paths.length} paths · ${review.preview.source}`, room - 1), muted)];
+      } else {
+        const at = offset + y - headers;
+        if (conflict) main = at < conflict.length ? [cells(" " + safeText(conflict[at]), warmFg + ";" + defaultBg)] : [];
+        else {
+          const line = pager.line(doc, at);
+          main = line ? [blanks(1), ...line.map(span => cells(span.text,
+            span.color === undefined ? paneStyle : `38;5;${span.color};${defaultBg}${span.bold ? ";1" : ""}`))] : [];
+          if (at === 0 && total === 0 && !review) main = [cells(" No changes in this checkpoint", muted)];
+          if (at === 0 && total === undefined) main = [cells(" Loading diff…", muted)];
         }
-        const result = await client.call("apply", { branchId: current.branchId, turnId: current.preview.turnId });
-        await reload();
-        return `Applied ${result.paths.length} paths${result.warning ? ` · ${result.warning}` : ""}`;
+      }
+      const filled = fit(main, room, y === 0 || y === count - 1 ? barStyle : paneStyle);
+      if (!treeSize) return filled;
+      const turn = y > 0 && y < count - 1 ? trail[start + y - 1] : undefined;
+      const style = turn?.id === nav.turn.id ? selected : sidebarStyle;
+      const text = y === 0 ? " checkpoints" : turn ? ` Z${turn.depth}  ${safeText(turn.label)}` : "";
+      if (turn) addHit(left, y + 1, treeSize - 1, () => {
+        nav.selectCheckpoint(turn);
+        alternate = undefined;
+        saveSoon();
+        schedule();
       });
+      return [...fit([cells(ellipsis(text, treeSize - 1), style)], treeSize - 1, style),
+        cells("│", hair + ";" + sidebarBg), ...filled];
+    });
+  }
+
+  function overlayRows(body: CellRun[][], width: number, left: number): void {
+    const popup = overlay;
+    if (!popup || !body.length) return;
+    const panelWidth = Math.min(width, 59);
+    const x = Math.floor((width - panelWidth) / 2);
+    const inner = Math.max(1, panelWidth - 4);
+    const choices = popup.kind === "menu" ? popup.choices() : [];
+    const filter = popup.kind === "menu" ? popup.filter : undefined;
+    const count = Math.max(0, Math.min(choices.length, body.length - (filter ? 4 : 3)));
+    const rows: CellRun[][] = [[cells("  " + ellipsis(popup.title, inner), warmFg + ";" + panelBg + ";1")]];
+    if (popup.kind === "menu") {
+      if (filter) rows.push([cells("  " + (filter.text ? filter.visible(inner, 1)[0] : "Type to filter"), mutedPanel)]);
+      const first = visibleWindow(choices.length, popup.selected, count);
+      for (let i = first; i < first + count; i++) {
+        const choice = choices[i];
+        const style = i === popup.selected ? selected : panelStyle;
+        const detail = choice.detail ? "  " + safeText(choice.detail) : "";
+        rows.push(fit([cells("  " + ellipsis(choice.label + detail, inner), style)], panelWidth, style));
+      }
+    } else {
+      const lines = popup.editor.visible(inner, Math.max(1, Math.min(5, body.length - 2)));
+      for (const line of lines) rows.push([cells("  " + ellipsis(line, inner), panelStyle)]);
+    }
+    rows.push([cells("  " + ellipsis(popup.hint ?? "↑↓ choose  ·  Enter select  ·  Esc close", inner), mutedPanel)]);
+    const top = Math.floor((body.length - Math.min(rows.length, body.length)) / 2);
+    const firstItem = filter ? 2 : 1;
+    const firstChoice = popup.kind === "menu" ? visibleWindow(choices.length, popup.selected, count) : 0;
+    // The popup owns input throughout the pane until dismissed.
+    hit = [];
+    for (const [y, row] of rows.slice(0, body.length).entries()) {
+      const line = body[top + y];
+      body[top + y] = [...sliceCells(line, 0, x), ...fit(row, panelWidth, panelStyle), ...sliceCells(line, x + panelWidth, width)];
+      const index = firstChoice + y - firstItem;
+      if (popup.kind === "menu" && y >= firstItem && y < firstItem + count) {
+        addHit(left + x, top + y + 1, panelWidth, () => {
+          popup.selected = index;
+          if (popup.toggle) popup.toggle(index);
+          else choices[index].run();
+          schedule();
+        });
+      }
     }
   }
 
-  function handleKey(key: string, character: boolean, pasted?: string): void {
-    if (key === "CTRL_C") { quit(); return; }
-    if (help) {
-      if (key === "ESCAPE" || key === "?") { help = false; schedule(); }
-      return;
+  function draw(): void {
+    const { width, height, left } = geometry();
+    const paneWidth = width - left;
+    hit = [];
+    const side = sidebarRows(height, left);
+    const top = topRow(paneWidth, left);
+    const frame = frames.get(nav.branch.id);
+    const info = infos.get(nav.branch.id);
+    treeSize = 0;
+    let body = drawer ? drawerRows(height - 1, paneWidth, left)
+      : Array.from({ length: height - 1 }, (_, y) => fit(frame?.screen[y] ?? [], paneWidth));
+    if (!drawer && !frame && height > 1) {
+      const message = failed.get(nav.branch.id) ?? (nav.branch.path
+        ? `Opening ${info?.program ?? nav.branch.program ?? "terminal"}…` : "Use + to fork a new worktree");
+      body[0] = fit([cells(" " + ellipsis(message, paneWidth - 1), muted)], paneWidth);
     }
-    if (review) { confirm(key); return; }
-    if (picker) {
-      const choices = pickerChoices(picker);
-      if (key === "ESCAPE") picker = undefined;
-      else if (key === "UP" || key === "DOWN") {
-        picker.index = Math.max(0, Math.min(choices.length - 1, picker.index + (key === "DOWN" ? 1 : -1)));
-      } else if ((key === "ENTER" || key === "KP_ENTER") && choices[picker.index]) {
-        choose(picker, choices[picker.index].id);
-      } else if (picker.kind === "race" && key === " " && choices[picker.index]) {
-        const agent = choices[picker.index].id as AgentName;
-        if (picker.agents?.has(agent)) picker.agents.delete(agent);
-        else picker.agents?.add(agent);
-      } else if (picker.kind === "tasks" && picker.query.edit(key, character, pasted)) picker.index = 0;
-      schedule();
-      return;
+    if (!drawer && body.length && (brief || info?.activity === "exited")) {
+      const text = brief || `${info?.program} exited (${info?.exitCode ?? 0})  ·  Ctrl+B to reopen`;
+      body[body.length - 1] = fit([cells(" " + ellipsis(text, paneWidth - 1), barStyle)], paneWidth, barStyle);
     }
-    if (key === "CTRL_P") { openPicker("tasks"); return; }
-    if (key === "F1") { help = true; schedule(); return; }
-    if (key === "CTRL_HOME" || key === "CTRL_END") { scroll(key === "CTRL_HOME" ? -Infinity : Infinity); return; }
-    if (key === "ESCAPE") {
-      if (intent.kind !== "prompt" || composer.text.startsWith("/")) {
-        intent = { kind: "prompt" };
-        composer.replace("");
-        schedule();
-      } else if (nav.branch.status === "running" || nav.branch.status === "approval") {
-        const branchId = nav.branch.id;
-        command(async () => { await client.call("cancel", { branchId }); await reload(); });
-      }
-      return;
-    }
-    if (key === "PAGE_UP" || key === "CTRL_U" || key === "PAGE_DOWN" || key === "CTRL_D") {
-      const upward = key === "PAGE_UP" || key === "CTRL_U";
-      if (key === "CTRL_D" && !composer.text && lastTotal !== undefined && lastTop + visibleRows >= lastTotal) quit();
-      else scroll((upward ? -1 : 1) * (key.startsWith("PAGE") ? visibleRows : Math.ceil(visibleRows / 2)));
-      return;
-    }
-    switch (key) {
-      case "ALT_UP": case "CTRL_UP": navigate(() => nav.z(-1)); return;
-      case "ALT_DOWN": case "CTRL_DOWN": navigate(() => nav.z(1)); return;
-      case "ALT_LEFT": case "CTRL_LEFT": navigate(() => nav.x(-1)); return;
-      case "ALT_RIGHT": case "CTRL_RIGHT": navigate(() => nav.x(1)); return;
-    }
-    const waiting = approvalBranch();
-    const permission = waiting?.live?.approval;
-    const approvalKey = key.replace(/^ALT_/, "");
-    if (permission && waiting && (!composer.text || key.startsWith("ALT_")) && ["1", "2", "3"].includes(approvalKey)) {
-      if (approvalKey === "3") navigate(() => nav.selectBranch(waiting.id, true));
-      else if (approvalKey === "2" || permission.canAllow) {
+    overlayRows(body, paneWidth, left);
+    const cursor = !drawer && !overlay && frame?.cursor && frame.cursor.x < paneWidth && frame.cursor.y < height - 1
+      ? { x: left + frame.cursor.x, y: frame.cursor.y + 1, shape: frame.cursor.shape } : null;
+    terminal.paint(side.map((row, y) => [...row, ...(y === 0 ? top : body[y - 1])]),
+      cursor, !drawer && !overlay && !!frame?.mouseMotion);
+  }
+
+  function showField(title: string, hint: string, submit: (value: string) => void, seed = "", multiline = false): void {
+    const editor = new Composer();
+    editor.replace(seed);
+    setOverlay({ kind: "field", title, hint, editor, submit, multiline });
+  }
+
+  function showChoices(title: string, choices: Choice[], extra: Partial<Menu> = {}): void {
+    setOverlay({ kind: "menu", title, choices: () => choices, selected: 0, ...extra });
+  }
+
+  function actionMenu(): void {
+    if (overlay?.kind === "menu" && overlay.title === "Splay") { setOverlay(); return; }
+    const canOpen = !infos.has(nav.branch.id) || infos.get(nav.branch.id)?.activity === "exited";
+    const actions: Choice[] = [
+      { label: "Fork Worktree", run: () => chooseProgram("fork") },
+      { label: "New Agent Tab", run: () => chooseProgram("new") },
+      { label: "Parallel Race Worktrees", run: chooseRace },
+      { label: "Diffs and Checkpoints", run: () => { if (!drawer) toggleDrawer(); else setOverlay(); } },
+      { label: "Apply to Main", run: () => startReview("apply") },
+      { label: "Export Branch", run: () => startReview("export") },
+      { label: "Switch Space or Repo", run: chooseSpace },
+      { label: sidebar ? "Hide Sidebar" : "Show Sidebar", run: () => {
+        sidebar = !sidebar;
+        nav.state.sidebar = sidebar;
+        setOverlay();
+        saveSoon();
+      } },
+      { label: "Detach", detail: "q", run: () => quit() },
+      { label: "Shutdown Daemon", run: confirmShutdown },
+    ];
+    if (canOpen && nav.branch.path) actions.splice(2, 0, { label: "Open Program Here", run: () => chooseProgram("restart") });
+    showChoices("Splay", actions);
+  }
+
+  function confirmShutdown(): void {
+    showChoices("Shut down Splay and stop its running panes?", [
+      { label: "Keep running", run: () => setOverlay() },
+      { label: "Shut down", run: () => command(async () => {
+        // Save before asking the daemon to close our connection.
+        await client.call("view", nav.state);
+        client.onClose = () => quit();
+        await client.call("shutdown", null);
+        quit();
+      }) },
+    ]);
+  }
+
+  function programs(): Promise<PaneProgram[]> {
+    return client.call("agents", null).then(names => [...names, "shell"]);
+  }
+
+  function forkPoint(live: boolean): { branchId: string; turnId: string; live: boolean } {
+    return { branchId: nav.branch.id, turnId: nav.turn.id, live: !!nav.branch.path && (live || !drawer || nav.turn.id === nav.branch.tipId) };
+  }
+
+  async function checkpointFor(point: ReturnType<typeof forkPoint>): Promise<string> {
+    return point.live ? (await client.call("capture", { branchId: point.branchId })).id : point.turnId;
+  }
+
+  function chooseProgram(mode: "fork" | "new" | "restart", name?: string): void {
+    const point = forkPoint(mode === "new");
+    command(async () => {
+      const available = await programs();
+      showChoices(mode === "restart" ? "Open Program Here" : `Start ${mode === "new" ? "a new tab" : `a fork at Z${nav.turn.depth}`}`, [
+        ...available.map(program => ({ label: program, detail: program === "shell" ? "$SHELL" : undefined, run: () => {
+          if (mode === "restart") {
+            failed.delete(point.branchId);
+            // Start the chosen process before refocusing this branch.
+            command(async () => { await openPane(point.branchId, program); setOverlay(); });
+          } else {
+            command(async () => {
+              const turnId = await checkpointFor(point);
+              const branch = await client.call("fork", { branchId: point.branchId, turnId, name });
+              try { await openPane(branch.id, program); }
+              finally { await showBranch(branch.id); }
+            });
+          }
+        } })),
+        ...(mode === "fork" && !name ? [{ label: "Name the worktree…", run: () => showField("Worktree name", "Enter continue  ·  Esc cancel",
+          value => { if (value) chooseProgram(mode, value); }) }] : []),
+      ]);
+    });
+  }
+
+  async function showBranch(id: string): Promise<void> {
+    nav.load(await client.call("snapshot", { metadata: true }));
+    drawer = false;
+    nav.selectBranch(id, true);
+    afterNav();
+  }
+
+  function chooseRace(): void {
+    const point = forkPoint(false);
+    command(async () => {
+      const available = (await programs()).filter(program => program !== "shell");
+      const picked = new Set<PaneProgram>();
+      if (available.length < 2) { notice("Install at least two coding agents to start a race"); return; }
+      showChoices("Parallel Race Worktrees", [], {
+        choices: () => available.map(program => ({ label: `${picked.has(program) ? "●" : "○"}  ${program}`, run: () => {} })),
+        hint: "Space or click select  ·  Enter continue  ·  Esc close",
+        toggle: index => { const name = available[index]; if (picked.has(name)) picked.delete(name); else picked.add(name); },
+        accept: () => {
+          if (picked.size < 2) { notice("Select at least two agents"); return; }
+          showField("Initial prompt for the race", "Enter start  ·  Alt+Enter newline  ·  Leave blank for open panes", prompt => {
+            command(async () => {
+              const turnId = await checkpointFor(point);
+              const branches = await Promise.allSettled([...picked].map(async program => {
+                const branch = await client.call("fork", { branchId: point.branchId, turnId });
+                await openPane(branch.id, program, prompt);
+                return branch;
+              }));
+              const started = branches.flatMap(result => result.status === "fulfilled" ? [result.value] : []);
+              if (started.length) await showBranch(started[0].id);
+              if (started.length !== branches.length) notice(`Started ${started.length} of ${branches.length} race panes`);
+            });
+          }, "", true);
+        },
+      });
+    });
+  }
+
+  function chooseSpace(): void {
+    const filter = new Composer();
+    showChoices("Switch Space or Repo", [], {
+      filter,
+      choices: () => [...nav.tasks().filter(space => fuzzy(spaceLabel(space.root, space.name) + " " + space.root, filter.text))
+        .map(space => ({ label: spaceLabel(space.root, space.name), run: () => switchSpace(space.id) })),
+      { label: "Attach a repository…", run: () => showField("Repository path", "Enter attach  ·  Esc cancel", value => {
+        if (!value) return;
+        const directory = value === "~" ? homedir() : value.startsWith("~/") ? join(homedir(), value.slice(2)) : value;
         command(async () => {
-          await client.call("permission", { branchId: waiting.id, id: permission.id, allow: approvalKey === "1" });
-          await reload();
+          const workspace = await client.call("attach", { directory });
+          nav.load(await client.call("snapshot", { metadata: true }));
+          switchSpace(workspace.id);
         });
+      }) }],
+    });
+  }
+
+  function compare(): void {
+    const current = nav.branch;
+    const peers = nav.workspaceBranches().filter(branch => branch.path && branch.id !== current.id);
+    if (!peers.length) { notice("Create a sibling worktree to compare"); return; }
+    showChoices("Compare worktree with", peers.map(peer => ({ label: safeText(peer.name), run: () => command(async () => {
+      const source = await client.call("compareLive", { from: peer.id, to: current.id });
+      alternate = { document: fileDocument(source.path, "diff"), title: `${peer.name} → ${current.name}`, offset: 0 };
+      setOverlay();
+    }) })));
+  }
+
+  function startReview(kind: Review["kind"]): void {
+    const branch = nav.branch;
+    if (!branch.path) { notice("This branch has no worktree"); setOverlay(); return; }
+    command(async () => {
+      const preview = await client.call("previewApply", { branchId: branch.id, live: true });
+      const base = nav.workspace.rootTurnId;
+      drawer = true;
+      alternate = {
+        document: { kind: "compare", key: `review:${base}:${preview.turnId}`, from: base, to: preview.turnId },
+        title: kind === "apply" ? `Apply ${branch.name} to main` : `Export ${branch.name}`,
+        offset: 0,
+        review: { kind, branch, preview },
+      };
+      setOverlay();
+    });
+  }
+
+  function submitReview(review: Review): void {
+    const { branch, preview } = review;
+    if (!preview.paths.length) { notice("There are no changes to apply or export"); return; }
+    if (review.kind === "apply") {
+      if (preview.conflicts.length) return;
+      command(async () => {
+        const result = await client.call("apply", { branchId: branch.id, turnId: preview.turnId, live: true });
+        alternate = undefined;
+        notice(result.warning ?? `Applied ${result.paths.length} paths to ${basename(preview.source)}`);
+      });
+    } else {
+      const label = branch.name.replace(/[^a-zA-Z0-9_-]+/g, "-") || "worktree";
+      showField("Export as Git branch", "Enter export  ·  Esc cancel", name => {
+        if (!name) return;
+        command(async () => {
+          const result = await client.call("export", { branchId: branch.id, turnId: preview.turnId, name, live: true });
+          alternate = undefined;
+          setOverlay();
+          notice(result.warning ?? `Exported ${result.ref.replace(/^refs\/heads\//, "")}`);
+        });
+      }, `splay/${label}`);
+    }
+  }
+
+  function handleOverlay(data: string, paste?: boolean): void {
+    const active = overlay!;
+    const key = paste ? "PASTE" : editorKey(data);
+    if (!paste && (key === navMarker || key === "\x03")) { setOverlay(); return; }
+    const character = !paste && /^[^\x00-\x1f\x7f-\x9f]+$/u.test(data);
+    if (active.kind === "field") {
+      if (key === "ENTER") active.submit(active.editor.text.trim());
+      else if (key !== "SHIFT_ENTER" || active.multiline) {
+        const content = paste ? data.replace(/\r\n?/g, "\n").split("\n").map(safeText).join(active.multiline ? "\n" : " ") : undefined;
+        active.editor.edit(key, character, content);
+      }
+    } else {
+      const choices = active.choices();
+      if (key === "ENTER") {
+        if (active.accept) active.accept();
+        else choices[active.selected]?.run();
+      } else if (key === "UP" || key === "DOWN" || (!active.filter && ["j", "k"].includes(key))) {
+        const step = key === "UP" || key === "k" ? -1 : 1;
+        active.selected = Math.max(0, Math.min(choices.length - 1, active.selected + step));
+      } else if (key === " " && active.toggle) active.toggle(active.selected);
+      else if (key === "q" && active.title === "Splay") quit();
+      else if (active.filter?.edit(key, character, paste ? safeText(data) : undefined)) active.selected = 0;
+    }
+    schedule();
+  }
+
+  function handleKey(data: string, paste?: boolean): void {
+    if (stopped) return;
+    if (!paste) {
+      if (/^(?:\x02|\x1b\[(?:98;5u|27;5;98~))$/.test(data)) { actionMenu(); return; }
+      if (/^(?:\x07|\x1b\[(?:103;5u|27;5;103~))$/.test(data)) { toggleDrawer(); return; }
+      const arrow = /^\x1b\[(?:1;[35]|)[CD]$/.exec(data);
+      if (arrow && data.length > 3) { stepBranch(data.endsWith("D") ? -1 : 1); return; }
+    }
+    if (overlay) { handleOverlay(data, paste); return; }
+    if (drawer) {
+      if (paste) return;
+      const key = editorKey(data);
+      if (key === navMarker) toggleDrawer();
+      else if (key === "UP" || key === "k") stepCheckpoint(-1);
+      else if (key === "DOWN" || key === "j") stepCheckpoint(1);
+      else if (key === "PAGE_UP" || key === "\x15") scrollDiff(-Math.max(1, geometry().rows - 4));
+      else if (key === "PAGE_DOWN" || key === "\x04") scrollDiff(Math.max(1, geometry().rows - 4));
+      else if (key === "f") chooseProgram("fork");
+      else if (key === "d") compare();
+      else if (key === "m") startReview("apply");
+      else if (key === "e") startReview("export");
+      else if (key === "ENTER" && alternate?.review) submitReview(alternate.review);
+      else if (key === "c") command(async () => {
+        const turn = await client.call("capture", { branchId: nav.branch.id });
+        await reload();
+        nav.selectCheckpoint(turn);
+        alternate = undefined;
+        notice(`Z${turn.depth} · ${turn.label}`);
+      });
+      else if (key === "l" && nav.turn.logPath) {
+        alternate = { document: fileDocument(nav.turn.logPath, "log"), title: `Z${nav.turn.depth} · Log`, offset: 0 };
+        schedule();
       }
       return;
     }
-    const choices = slashChoices();
-    if (choices.length && (key === "UP" || key === "DOWN")) {
-      slashIndex = Math.max(0, Math.min(choices.length - 1, slashIndex + (key === "DOWN" ? 1 : -1)));
-      schedule();
-      return;
+    const id = focus?.branchId;
+    if (!id) return;
+    if (opening.has(id) && !infos.has(id)) {
+      if (queued?.branchId !== id) queued = { branchId: id, keys: [], size: 0 };
+      if (queued.size + data.length <= 128 * 1024) {
+        queued.keys.push({ data, paste });
+        queued.size += data.length;
+      }
+    } else if (infos.get(id)?.activity === "exited" && data === "\r") chooseProgram("restart");
+    else sendInput(id, data, paste);
+  }
+
+  function handleMouse(event: PaneMouse): void {
+    const { left } = geometry();
+    const x = event.x - 1;
+    const y = event.y - 1;
+    const wheel = (event.button & 64) !== 0;
+    const motion = (event.button & 32) !== 0;
+    if (!event.released && !wheel && !motion && (event.button & 3) === 0) {
+      const target = hit.find(item => item.y === y && x >= item.x && x < item.x + item.width);
+      if (target) { target.action(); return; }
     }
-    if (key === "ENTER" || key === "KP_ENTER") {
-      const text = composer.text.trim();
-      if (!text || busy) return;
-      if (intent.kind !== "prompt") { submitIntent(text); return; }
-      const parsed = /^\/([a-z-]+)(?:\s+([\s\S]*))?$/i.exec(text);
-      if (choices.length) slash(choices[Math.min(slashIndex, choices.length - 1)].id as CommandName);
-      else if (parsed && commands.some(([name]) => name === parsed[1].toLowerCase())) {
-        slash(parsed[1].toLowerCase() as CommandName, parsed[2]);
-      } else submitPrompt(text);
-      return;
-    }
-    if (composer.edit(key, character, pasted)) {
-      slashIndex = 0;
-      schedule();
+    const delta = (event.button & 1) ? 1 : -1;
+    if (overlay) {
+      if (wheel && overlay.kind === "menu") {
+        overlay.selected = Math.max(0, Math.min(overlay.choices().length - 1, overlay.selected + delta));
+        schedule();
+      }
+    } else if (drawer && wheel && x >= left && y >= 1) {
+      if (x < treeAt + treeSize) stepCheckpoint(delta);
+      else scrollDiff(delta * 3);
+    } else if (!drawer && focus && x >= left && y >= 1 && x - left < focus.cols && y <= focus.rows) {
+      void client.call("paneMouse", { branchId: focus.branchId,
+        event: { ...event, x: x - left + 1, y } }).catch(error => notice(errorMessage(error)));
     }
   }
 
   function quit(error?: unknown): void {
-    if (quitting) return;
-    quitting = true;
-    if (error) {
-      process.exitCode = 1;
-      notice = errorMessage(error);
-    }
+    if (stopped) return;
+    stopped = true;
+    exitError = error;
     finish();
   }
 
@@ -652,36 +830,42 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   process.once("uncaughtException", crash);
   process.stdout.on("drain", schedule);
   client.onClose = () => quit(new Error("Splay daemon disconnected"));
-  client.onChange = () => {
-    if (refresh || quitting) return;
-    refresh = setTimeout(() => {
-      refresh = undefined;
-      void reload().catch(quit);
-    }, 24);
+  client.onChange = () => { if (!stopped) void reload().catch(error => notice(errorMessage(error))); };
+  client.onPaneInfo = info => {
+    infos.set(info.branchId, info);
+    schedule();
   };
-  const followLog = setInterval(() => {
-    if (nav.turn.id === nav.branch.tipId && (nav.branch.status === "running" || nav.branch.status === "approval")) schedule();
-  }, 34);
+  client.onPaneFrame = frame => {
+    const previous = frames.get(frame.branchId);
+    const screen = frame.full ? Array<CellRun[]>(frame.rows).fill([]) : previous?.screen;
+    if (!screen) return;
+    for (const [row, cells] of frame.lines) screen[row] = cells;
+    frames.delete(frame.branchId);
+    frames.set(frame.branchId, { ...frame, screen });
+    if (frames.size > 24) frames.delete(frames.keys().next().value!);
+    if (nav.branch.id === frame.branchId && !drawer) schedule();
+  };
+
   try {
     await terminal.enter();
-    discover();
+    syncFocus();
     schedule();
     await done;
+    if (exitError) throw exitError;
   } finally {
-    clearInterval(followLog);
-    clearTimeout(refresh);
-    clearTimeout(persist);
-    if (frame) clearImmediate(frame);
+    clearTimeout(viewTimer);
+    clearTimeout(noticeTimer);
+    clearImmediate(redraw);
+    process.removeListener("SIGINT", interrupt);
+    process.removeListener("SIGTERM", terminate);
+    process.removeListener("SIGHUP", hangup);
+    process.removeListener("uncaughtException", crash);
+    process.stdout.off("drain", schedule);
+    client.onPaneFrame = undefined;
+    client.onPaneInfo = undefined;
     client.onChange = undefined;
-    client.onClose = undefined;
     pager.close();
     await terminal.leave();
-    await Promise.race([save().catch(() => {}), delay(180, undefined, { ref: false })]);
-    process.off("SIGINT", interrupt);
-    process.off("SIGTERM", terminate);
-    process.off("SIGHUP", hangup);
-    process.off("uncaughtException", crash);
-    process.stdout.off("drain", schedule);
-    if (process.exitCode === 1 && notice) process.stderr.write(`splay: ${notice}\n`);
+    await client.call("view", nav.state).catch(() => {});
   }
 }

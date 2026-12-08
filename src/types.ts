@@ -14,6 +14,7 @@ export interface Workspace extends Repository {
 export type BranchStatus = "done" | "running" | "approval" | "error" | "removed";
 
 export type AgentName = "claude" | "codex" | "agy";
+export type PaneProgram = AgentName | "shell";
 export type AgentTransport = "jsonl" | "acp";
 
 export interface AgentEnvironment {
@@ -24,6 +25,50 @@ export interface AgentEnvironment {
   npmPrefix?: string;
   pnpmHome?: string;
   voltaHome?: string;
+  shell?: string;
+  codexHome?: string;
+}
+
+export interface DiffStat {
+  added: number;
+  deleted: number;
+  files: number;
+}
+
+export interface PaneSize {
+  cols: number;
+  rows: number;
+}
+
+export interface PaneInfo {
+  branchId: string;
+  program: PaneProgram;
+  activity: "working" | "idle" | "attention" | "exited";
+  exitCode?: number;
+}
+
+// Each run has an explicit cell width and optional synthesized SGR parameters.
+export type CellRun = [text: string, width: number, sgr?: string];
+export interface PaneCursor { x: number; y: number; shape: number }
+export interface PaneFrame extends PaneSize {
+  branchId: string;
+  full?: true;
+  lines: [row: number, cells: CellRun[]][];
+  cursor: PaneCursor | null;
+  mouseMotion: boolean;
+}
+
+export interface PaneMouse {
+  x: number;
+  y: number;
+  button: number;
+  released: boolean;
+}
+
+export interface PaneStart extends PaneSize {
+  branchId: string;
+  program?: PaneProgram;
+  prompt?: string;
 }
 
 export interface AgentSession {
@@ -85,6 +130,8 @@ export interface Branch {
   path: string | null;
   status: BranchStatus;
   live?: LiveTurn;
+  program?: PaneProgram;
+  changes?: DiffStat;
 }
 
 export interface Turn {
@@ -112,6 +159,7 @@ export interface ViewState {
   positions: Record<string, Position>;
   offsets: Record<string, number>;
   lastChild: Record<string, string>;
+  sidebar?: boolean;
 }
 
 export interface Snapshot {
@@ -124,8 +172,7 @@ export interface Snapshot {
 
 export interface PatchSource {
   path: string;
-  kind: "diff" | "log" | "conversation";
-  width?: number;
+  kind: "diff" | "log";
 }
 
 export interface RaceEntry {
@@ -156,8 +203,8 @@ export interface ExportResult {
 
 export interface RequestMap {
   attach: { params: { directory: string; name?: string; environment?: AgentEnvironment }; result: Workspace };
-  snapshot: { params: null; result: Snapshot };
-  fork: { params: { turnId: string; branchId: string }; result: Branch };
+  snapshot: { params: null | { metadata: true }; result: Snapshot };
+  fork: { params: { turnId: string; branchId: string; name?: string }; result: Branch };
   checkpoint: { params: { branchId: string; label: string }; result: Turn };
   patch: { params: { turnId: string }; result: PatchSource };
   compare: { params: { from: string; to: string }; result: PatchSource };
@@ -169,10 +216,17 @@ export interface RequestMap {
   prompt: { params: { branchId: string; agent: AgentName; prompt: string }; result: LiveTurn };
   race: { params: { branchId: string; turnId: string; agents: AgentName[]; prompt: string }; result: RaceEntry[] };
   permission: { params: { branchId: string; id: string; allow: boolean }; result: null };
-  previewApply: { params: { branchId: string }; result: ApplyPreview };
-  apply: { params: { branchId: string; turnId: string }; result: ApplyResult };
-  export: { params: { branchId: string; turnId: string; name: string }; result: ExportResult };
+  previewApply: { params: { branchId: string; live?: boolean }; result: ApplyPreview };
+  apply: { params: { branchId: string; turnId: string; live?: boolean }; result: ApplyResult };
+  export: { params: { branchId: string; turnId: string; name: string; live?: boolean }; result: ExportResult };
   fixture: { params: { branchId: string; lines: number; delay: number }; result: null };
+  panes: { params: null; result: PaneInfo[] };
+  paneOpen: { params: PaneStart; result: PaneInfo };
+  paneFocus: { params: ({ branchId: string } & PaneSize) | null; result: null };
+  paneInput: { params: { branchId: string; data: string; paste?: boolean }; result: null };
+  paneMouse: { params: { branchId: string; event: PaneMouse }; result: null };
+  capture: { params: { branchId: string }; result: Turn };
+  compareLive: { params: { from: string; to: string }; result: PatchSource };
 }
 
 export function errorMessage(error: unknown): string {

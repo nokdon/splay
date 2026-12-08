@@ -70,6 +70,12 @@ export class Store {
     return decode(this.db.prepare("SELECT data FROM branches WHERE id = ?").get(id));
   }
 
+  branchNames(workspaceId: string): Set<string> {
+    const rows = this.db.prepare(`SELECT json_extract(data, '$.name') AS name FROM branches
+      WHERE json_extract(data, '$.workspaceId') = ? AND json_extract(data, '$.path') IS NOT NULL`).all(workspaceId);
+    return new Set(rows.map(row => String(row.name)));
+  }
+
   forkContinuation(turnId: string): string | undefined {
     const row = this.db.prepare("SELECT from_branch FROM branches WHERE fork_turn = ? AND from_branch IS NOT NULL LIMIT 1")
       .get(turnId);
@@ -119,12 +125,15 @@ export class Store {
       ON CONFLICT(id) DO UPDATE SET data = excluded.data`).run(JSON.stringify(view));
   }
 
-  snapshot(revision: number): Snapshot {
+  snapshot(revision: number, metadata = false): Snapshot {
+    const turns = this.db.prepare(metadata
+      ? "SELECT json_remove(data, '$.agent') AS data FROM turns ORDER BY rowid"
+      : "SELECT data FROM turns ORDER BY rowid");
     return {
       revision,
       workspaces: this.db.prepare("SELECT data FROM workspaces ORDER BY rowid").all().map(row => decode<Workspace>(row)!),
       branches: this.db.prepare("SELECT data FROM branches ORDER BY rowid").all().map(row => decode<Branch>(row)!),
-      turns: this.db.prepare("SELECT data FROM turns ORDER BY rowid").all().map(row => decode<Turn>(row)!),
+      turns: turns.all().map(row => decode<Turn>(row)!),
       view: decode<ViewState>(this.db.prepare("SELECT data FROM view_state WHERE id = 1").get()) ?? null,
     };
   }

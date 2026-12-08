@@ -134,6 +134,19 @@ export class Navigation {
     return turn.parentId ? this.turns.get(turn.parentId) : undefined;
   }
 
+  trail(): Turn[] {
+    const trail: Turn[] = [];
+    for (let turn = this.turns.get(this.branch.tipId); turn; turn = this.previous(turn)) trail.push(turn);
+    return trail.reverse();
+  }
+
+  selectCheckpoint(turn: Turn): void {
+    if (this.atDepth(this.branch, turn.depth).id !== turn.id) return;
+    this.position.turnId = turn.id;
+    this.position.depth = turn.depth;
+    this.position.forkTurnId = this.family(this.branch.id, turn.depth, this.position.forkTurnId);
+  }
+
   next(turn = this.turn): Turn | undefined {
     if (this.turns.get(this.branch.tipId)!.depth <= turn.depth) return undefined;
     const alongBranch = this.atDepth(this.branch, turn.depth + 1);

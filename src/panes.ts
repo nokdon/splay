@@ -1,0 +1,208 @@
+import { access } from "node:fs/promises";
+import { constants } from "node:fs";
+import type { Socket } from "node:net";
+import { agentNames, codexTrustArgs, resolveAgents } from "./agents/config";
+import type { Engine } from "./engine";
+import { Pane, type PaneScreen } from "./pane";
+import type { AgentEnvironment, PaneFrame, PaneInfo, PaneMouse, PaneSize, PaneStart } from "./types";
+import { sendFrame } from "./wire";
+
+interface Subscription extends PaneSize {
+  branchId: string;
+  full: boolean;
+  screen?: PaneScreen;
+  waitingForDrain?: boolean;
+}
+
+export class Panes {
+  private readonly panes = new Map<string, Pane>();
+  private readonly starting = new Map<string, Promise<PaneInfo>>();
+  private readonly subscriptions = new Map<Socket, Subscription>();
+  private readonly timers = new Map<string, NodeJS.Timeout>();
+  private readonly lastPaint = new Map<string, number>();
+  private closing = false;
+
+  constructor(private readonly engine: Engine, private readonly status: (info: PaneInfo) => void) {}
+
+  list(): PaneInfo[] {
+    return [...this.panes.values()].map(pane => pane.info);
+  }
+
+  open(request: PaneStart, client: AgentEnvironment): Promise<PaneInfo> {
+    if (this.closing) return Promise.reject(new Error("Splay is shutting down"));
+    const { branchId } = request;
+    const existing = this.panes.get(branchId);
+    if (existing && existing.info.activity !== "exited") return Promise.resolve(existing.info);
+    const pending = this.starting.get(branchId);
+    if (pending) return pending;
+    const starting = this.engine.startPane(branchId, async (branch, workspace) => {
+      const preferred = request.program ?? branch.program ?? "codex";
+      const { binaries, path } = await resolveAgents(client, preferred === "shell" ? [] : [preferred]);
+      const program = preferred !== "shell" && !binaries[preferred] && !request.program && !branch.program
+        ? "shell" : preferred;
+      const shell = client.shell || process.env.SHELL || "/bin/sh";
+      const executable = program === "shell" ? shell : binaries[program];
+      if (!executable) throw new Error(`${program} was not found on the attaching shell's PATH`);
+      await access(executable, constants.X_OK);
+      const cwd = branch.path!;
+      const environment: NodeJS.ProcessEnv = {
+        ...process.env, PATH: path, SHELL: shell, TERM: "xterm-256color", COLORTERM: "truecolor",
+      };
+      if (client.codexHome) environment.CODEX_HOME = client.codexHome;
+      for (const key of ["TMUX", "TMUX_PANE", "STY", "LINES", "COLUMNS", "TERM_PROGRAM", "GIT_INDEX_FILE",
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) {
+        delete environment[key];
+      }
+      const args: string[] = [];
+      if (program === "codex") {
+        args.push("-s", "workspace-write", ...await codexTrustArgs(workspace.root, workspace.pool, cwd, environment.CODEX_HOME));
+      }
+      if (program === "shell") args.push("-i");
+      else if (request.prompt) {
+        if (program === "agy") args.push(`--prompt-interactive=${request.prompt}`);
+        else args.push("--", request.prompt);
+      }
+      const size = this.controller(branchId) ?? request;
+      const pane = new Pane(branchId, program, { cols: size.cols, rows: size.rows, cwd, environment, args, executable },
+        () => this.schedule(branchId), () => this.publishInfo(branchId), () => {
+          this.engine.endPane(branchId);
+          if (!this.closing) void this.engine.capture(branchId, false).catch(() => {});
+        });
+      existing?.dispose();
+      this.panes.set(branchId, pane);
+      for (const subscription of this.subscriptions.values()) {
+        if (subscription.branchId === branchId) subscription.full = true;
+      }
+      pane.setFocus(!!this.controller(branchId));
+      this.publishInfo(branchId);
+      this.schedule(branchId);
+      return { program, pane: pane.info };
+    }).finally(() => this.starting.delete(branchId));
+    this.starting.set(branchId, starting);
+    return starting;
+  }
+
+  private publishInfo(id: string): void {
+    const pane = this.panes.get(id);
+    if (pane) this.status(pane.info);
+  }
+
+  private controller(id: string): Subscription | undefined {
+    let controlling: Subscription | undefined;
+    for (const subscription of this.subscriptions.values()) {
+      if (subscription.branchId === id) controlling = subscription;
+    }
+    return controlling;
+  }
+
+  focus(socket: Socket, request: ({ branchId: string } & PaneSize) | null): void {
+    const old = this.subscriptions.get(socket);
+    this.subscriptions.delete(socket);
+    const same = old && request?.branchId === old.branchId;
+    if (old && !same) {
+      const pane = this.panes.get(old.branchId);
+      const next = this.controller(old.branchId);
+      pane?.setFocus(!!next);
+      if (next) pane?.resize(next);
+    }
+    if (!request) return;
+    this.subscriptions.set(socket, same ? { ...old, ...request } : { ...request, full: true });
+    const pane = this.panes.get(request.branchId);
+    if (pane) {
+      pane.resize(request);
+      pane.setFocus(true);
+      this.schedule(request.branchId, !same);
+    }
+  }
+
+  private schedule(id: string, immediately = false): void {
+    if (!this.controller(id)) return;
+    if (this.timers.has(id)) {
+      if (!immediately) return;
+      clearTimeout(this.timers.get(id));
+      this.timers.delete(id);
+    }
+    const syncDelay = this.panes.get(id)?.syncDelay() ?? 0;
+    const remaining = immediately ? 0 : Math.max(0, 1000 / 60 - (performance.now() - (this.lastPaint.get(id) ?? 0)));
+    if (!remaining && !syncDelay) {
+      this.paint(id);
+      return;
+    }
+    this.timers.set(id, setTimeout(() => {
+      this.timers.delete(id);
+      this.paint(id);
+    }, Math.ceil(Math.max(remaining, syncDelay))).unref());
+  }
+
+  private paint(id: string): void {
+    const pane = this.panes.get(id);
+    if (!pane || !this.controller(id)) return;
+    this.lastPaint.set(id, performance.now());
+    let latest: PaneScreen | undefined;
+    for (const [socket, subscription] of this.subscriptions) {
+      if (subscription.branchId !== id || socket.destroyed) continue;
+      if (socket.writableNeedDrain) {
+        if (!subscription.waitingForDrain) {
+          subscription.waitingForDrain = true;
+          socket.once("drain", () => {
+            subscription.waitingForDrain = false;
+            this.schedule(id);
+          });
+        }
+        continue;
+      }
+      latest ??= pane.screen();
+      const last = subscription.screen;
+      const { cols, rows, cursor, mouseMotion } = latest;
+      const full = subscription.full || !last || cols !== last.cols || rows !== last.rows;
+      const lines: PaneFrame["lines"] = [];
+      latest.lines.forEach((line, y) => {
+        if (full || line !== last?.lines[y]) lines.push([y, line.runs]);
+      });
+      if (full || lines.length || mouseMotion !== last?.mouseMotion || cursor?.x !== last?.cursor?.x ||
+          cursor?.y !== last?.cursor?.y || cursor?.shape !== last?.cursor?.shape) {
+        const paneFrame: PaneFrame = { branchId: id, cols, rows, lines, cursor, mouseMotion, full: full ? true : undefined };
+        sendFrame(socket, { paneFrame });
+      }
+      subscription.screen = latest;
+      subscription.full = false;
+    }
+  }
+
+  input(socket: Socket, id: string, data: string, paste: boolean): void {
+    if (this.subscriptions.get(socket)?.branchId === id) this.panes.get(id)?.input(data, paste);
+  }
+
+  mouse(socket: Socket, id: string, event: PaneMouse): void {
+    if (this.subscriptions.get(socket)?.branchId === id) this.panes.get(id)?.mouse(event);
+  }
+
+  async remove(id: string): Promise<void> {
+    await this.starting.get(id)?.catch(() => {});
+    const pane = this.panes.get(id);
+    if (!pane) return;
+    await pane.stop();
+    clearTimeout(this.timers.get(id));
+    this.timers.delete(id);
+    this.lastPaint.delete(id);
+    this.panes.delete(id);
+    pane.dispose();
+  }
+
+  async close(): Promise<void> {
+    this.closing = true;
+    await Promise.allSettled(this.starting.values());
+    await Promise.all([...this.panes.keys()].map(id => this.remove(id)));
+  }
+}
+
+export function readPaneStart(parameters: Record<string, unknown>, size: PaneSize, branchId: string): PaneStart {
+  const { prompt, program } = parameters;
+  if (program !== undefined && program !== "shell" && !agentNames.some(name => name === program)) {
+    throw new Error("Unknown pane program");
+  }
+  if (prompt !== undefined && (typeof prompt !== "string" || prompt.length > 24000 || prompt.includes("\0") || program === "shell")) {
+    throw new Error("Invalid initial prompt");
+  }
+  return { ...size, branchId, prompt, program: program as PaneStart["program"] };
+}

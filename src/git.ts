@@ -4,7 +4,7 @@ import { constants, createWriteStream } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, opendir, readFile, readlink, realpath, rename, rm, rmdir } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
-import type { Repository } from "./types";
+import type { DiffStat, Repository } from "./types";
 
 const gitArgs = ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false"];
 
@@ -95,10 +95,35 @@ export async function workingTree(directory: string, scratchRoot: string): Promi
 
 export async function checkpoint(directory: string, scratchRoot: string, parent: string | null): Promise<string> {
   const tree = await workingTree(directory, scratchRoot);
+  return commitTree(directory, tree, parent);
+}
+
+export async function commitTree(directory: string, tree: string, parent: string | null): Promise<string> {
   return (await git(directory, [
     "-c", "user.name=Splay", "-c", "user.email=splay@localhost",
     "commit-tree", tree, ...(parent ? ["-p", parent] : []), "-m", "Splay checkpoint",
   ])).toString().trim();
+}
+
+export async function diffStat(repo: Repository, from: string, to: string): Promise<DiffStat> {
+  const output = (await git(repo.root, ["diff", "--numstat", "-z", "--no-renames", "--no-ext-diff",
+    "--no-textconv", from, to, "--"])).toString();
+  const stat: DiffStat = { added: 0, deleted: 0, files: 0 };
+  for (const entry of output.split("\0")) {
+    if (!entry) continue;
+    const [added, deleted] = entry.split("\t", 2);
+    stat.added += Number(added) || 0;
+    stat.deleted += Number(deleted) || 0;
+    stat.files++;
+  }
+  return stat;
+}
+
+export async function ignoredDirectories(directory: string): Promise<string[]> {
+  const entries = (await git(directory, [
+    "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory",
+  ])).toString().split("\0");
+  return entries.filter(path => path.endsWith("/")).map(path => join(directory, path.slice(0, -1)));
 }
 
 export async function treeOf(repo: Repository, oid: string): Promise<string> {

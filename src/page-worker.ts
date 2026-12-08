@@ -1,9 +1,9 @@
 import { createReadStream } from "node:fs";
-import { open, readFile, stat } from "node:fs/promises";
+import { open, stat } from "node:fs/promises";
 import { extname } from "node:path";
 import { parentPort } from "node:worker_threads";
 import type { PatchSource } from "./types";
-import { safeText, wrapLine } from "./text";
+import { safeText } from "./text";
 
 export interface Token {
   type: string;
@@ -14,7 +14,6 @@ export interface Span {
   text: string;
   color?: number;
   bold?: boolean;
-  bgColor?: number;
 }
 
 export interface Page {
@@ -31,7 +30,6 @@ interface Index {
 }
 
 const indexes = new Map<string, Index>();
-const conversations = new Map<string, { bytes: number; rows: { text: string; language?: string; code?: boolean }[] }>();
 const blockSize = 64;
 const maxLineBytes = 2048;
 const languages: Record<string, string> = {
@@ -48,7 +46,7 @@ const prism = require("prismjs") as {
 const load = require("prismjs/components/") as (name: string) => void;
 const colors: Record<string, number> = {
   keyword: 177, string: 222, comment: 244, number: 215, boolean: 215,
-  function: 117, "class-name": 159, property: 117, operator: 248,
+  function: 180, "class-name": 151, property: 180, operator: 248,
 };
 
 function tokens(value: Token | Token[] | string, output: Span[], color?: number): void {
@@ -102,9 +100,9 @@ function colorLine(line: string, language: string | undefined, diff: boolean): S
   const text = safeText(line);
   if (!diff) return [{ text }];
   if (text.startsWith("diff ") || text.startsWith("+++ ") || text.startsWith("--- ")) {
-    return [{ text, color: 110 }];
+    return [{ text, color: 180 }];
   }
-  if (text.startsWith("@@")) return [{ text, color: 81 }];
+  if (text.startsWith("@@")) return [{ text, color: 179 }];
   const marker = text[0];
   const color = marker === "+" ? 114 : marker === "-" ? 203 : undefined;
   if (!language || !marker || ![" ", "+", "-"].includes(marker)) return [{ text, color }];
@@ -118,67 +116,7 @@ function colorLine(line: string, language: string | undefined, diff: boolean): S
   }
 }
 
-function markdown(text: string): Span[] {
-  if (/^• (?:Edited|Ran|Tool failed|\[turn|Checkpoint failed)\b/.test(text)) return [{ text, color: 248 }];
-  const heading = /^#{1,6}\s+/.exec(text);
-  if (heading) return [{ text: text.slice(heading[0].length), color: 117, bold: true }];
-  const runs: Span[] = [];
-  let start = 0;
-  for (const match of text.matchAll(/`([^`]+)`|\*\*([^*]+)\*\*/g)) {
-    if (match.index > start) runs.push({ text: text.slice(start, match.index) });
-    runs.push(match[1] ? { text: match[1], color: 222 } : { text: match[2], bold: true });
-    start = match.index + match[0].length;
-  }
-  if (start < text.length) runs.push({ text: text.slice(start) });
-  return runs;
-}
-
-async function conversationPage(source: PatchSource, start: number): Promise<Page> {
-  const { size } = await stat(source.path);
-  const width = Math.max(12, source.width ?? 80);
-  const key = `${source.path}:${width}`;
-  let cached = conversations.get(key);
-  if (!cached || cached.bytes !== size) {
-    const input = (await readFile(source.path, "utf8")).trimEnd();
-    let code = false;
-    let language: string | undefined;
-    const rows: { text: string; language?: string; code?: boolean }[] = [];
-    for (const raw of input ? input.split("\n") : []) {
-      const text = safeText(raw);
-      const fence = /^\s*(?:• )?```\s*([\w-]*)\s*$/.exec(text);
-      if (fence) {
-        code = !code;
-        const name = fence[1].toLowerCase();
-        language = languages["." + name] ?? (/^[a-z][\w-]*$/.test(name) ? name : undefined);
-        if (code && name) rows.push({ text: name, code: true });
-        continue;
-      }
-      if (!rows.length && !text.trim()) continue;
-      for (const line of wrapLine(text, width)) rows.push({ text: line, code, language });
-    }
-    cached = { bytes: size, rows };
-    conversations.set(key, cached);
-    if (conversations.size > 12) conversations.delete(conversations.keys().next().value!);
-  }
-  const rows = cached.rows.slice(start, start + blockSize).map(row => {
-    if (!row.code) return markdown(row.text);
-    const spans: Span[] = [];
-    try {
-      if (row.language) {
-        if (!prism.languages[row.language]) load(row.language);
-        tokens(prism.tokenize(row.text, prism.languages[row.language]), spans, 250);
-        return spans;
-      }
-    } catch {
-      // Unknown or incomplete code fences still render as literal text.
-    }
-    return [{ text: row.text, color: 250 }];
-  });
-  return { start, total: cached.rows.length, rows, size };
-}
-
 async function page(source: PatchSource, start: number): Promise<Page> {
-  if (source.kind === "conversation") return conversationPage(source, start);
   const index = await indexFile(source);
   const { offsets, bytes } = index;
   const total = offsets.length - Number(offsets.at(-1) === bytes);

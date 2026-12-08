@@ -17,6 +17,8 @@ export function currentAgentEnvironment(): AgentEnvironment {
     npmPrefix: process.env.npm_config_prefix || process.env.NPM_CONFIG_PREFIX,
     pnpmHome: process.env.PNPM_HOME,
     voltaHome: process.env.VOLTA_HOME,
+    shell: process.env.SHELL,
+    codexHome: process.env.CODEX_HOME,
   };
 }
 
@@ -29,7 +31,7 @@ export function readAgentEnvironment(value: unknown): AgentEnvironment {
     throw new Error("Invalid client agent environment");
   }
   const result: AgentEnvironment = { path, cwd };
-  for (const key of ["nvmDir", "nvmBin", "npmPrefix", "pnpmHome", "voltaHome"] as const) {
+  for (const key of ["nvmDir", "nvmBin", "npmPrefix", "pnpmHome", "voltaHome", "shell", "codexHome"] as const) {
     const option = environment[key];
     if (typeof option === "string" && option.length <= 4096 && !option.includes("\0") && isAbsolute(option)) {
       result[key] = option;
@@ -133,4 +135,10 @@ export async function inheritedTrust(root: string, pool: string, cwd: string, co
     if (canonical === root && object(config).trust_level === "trusted") trusted = true;
   }
   return trusted;
+}
+
+export async function codexTrustArgs(root: string, pool: string, cwd: string, home?: string): Promise<string[]> {
+  if (!await inheritedTrust(root, pool, cwd, home && join(home, "config.toml"))) return [];
+  // An inline table keeps dotted components such as .git in the project path literal.
+  return ["-c", `projects={ ${JSON.stringify(cwd)} = { trust_level = "trusted" } }`];
 }

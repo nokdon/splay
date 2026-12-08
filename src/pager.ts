@@ -14,14 +14,14 @@ interface CachedPage {
 export type Document =
   | { kind: "diff"; key: string; turnId: string; path?: string }
   | { kind: "compare"; key: string; from: string; to: string }
-  | { kind: "log" | "conversation"; key: string; path: string; width?: number };
+  | { kind: "file"; key: string; path: string; format: PatchSource["kind"] };
 
 export function diffDocument(turn: Turn): Document {
   return { kind: "diff", key: turn.id, turnId: turn.id, path: turn.diffPath };
 }
 
-export function fileDocument(path: string, kind: "log" | "conversation", width?: number): Document {
-  return { kind, key: `${kind}:${path}:${width ?? ""}`, path, width };
+export function fileDocument(path: string, format: PatchSource["kind"]): Document {
+  return { kind: "file", key: `${format}:${path}`, path, format };
 }
 
 export class Pager {
@@ -63,7 +63,7 @@ export class Pager {
         ? (document.path && !this.failures.has(key)
           ? Promise.resolve<PatchSource>({ path: document.path, kind: "diff" })
           : this.client.call("patch", { turnId: document.turnId }))
-        : Promise.resolve<PatchSource>({ path: document.path, kind: document.kind, width: document.width });
+        : Promise.resolve<PatchSource>({ path: document.path, kind: document.format });
     this.descriptors.set(key, source);
     void source.catch(() => this.descriptors.delete(key));
     return source;

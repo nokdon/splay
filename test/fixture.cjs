@@ -58,6 +58,10 @@ async function seed(engine, directory, lengths, number) {
     for (const { ref, turn } of refs) engine.store.putTurn({ ...turn, oid: objects.get(ref) });
     for (const branch of branches) engine.store.putBranch(branch);
   });
+  for (const branch of branches) {
+    const tip = engine.store.turn(branch.tipId);
+    git(branch.path, ["reset", "--hard", tip.oid]);
+  }
   return { directory, workspaceId: workspace.id, mainId: main.id,
     tip: histories[0].at(-1).id, depths: lengths };
 }

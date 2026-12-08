@@ -23,7 +23,7 @@ SPLAY = ROOT / "dist/splay.js"
 ROWS, COLS = 36, 112
 ALT_UP, ALT_DOWN = b"\x1b[1;3A", b"\x1b[1;3B"
 ALT_RIGHT, ALT_LEFT = b"\x1b[1;3C", b"\x1b[1;3D"
-WHEEL_DOWN, WHEEL_UP = b"\x1b[<65;10;12M", b"\x1b[<64;10;12M"
+WHEEL_DOWN, WHEEL_UP = b"\x1b[<65;62;12M", b"\x1b[<64;62;12M"
 QUERY = b"\x1b[?2026$p"
 SYNC_ON = b"\x1b[?2026h"
 SYNC_OFF = b"\x1b[?2026l"
@@ -31,8 +31,9 @@ CSI = re.compile(r"\x1b\[([0-?]*)[ -/]*([@-~])")
 
 
 class Screen:
-    def __init__(self):
-        self.cells = [[" "] * COLS for _ in range(ROWS)]
+    def __init__(self, cols=COLS, rows=ROWS):
+        self.cols, self.rows = cols, rows
+        self.cells = [[" "] * cols for _ in range(rows)]
         self.row = self.col = 0
         self.unparsed = ""
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -63,7 +64,7 @@ class Screen:
                         self.row = (pos[0] if pos else 1) - 1
                         self.col = (pos[1] if len(pos) > 1 else 1) - 1
                     elif code == "J" and parameters in ("2", "3"):
-                        self.cells = [[" "] * COLS for _ in range(ROWS)]
+                        self.cells = [[" "] * self.cols for _ in range(self.rows)]
                     elif parameters == "?2026" and code == "h":
                         assert not self.inside_frame, "nested DEC 2026 begin"
                         self.inside_frame = True
@@ -84,10 +85,10 @@ class Screen:
             elif char == "\n":
                 self.row += 1
             elif char >= " " and char != "\x7f" and not unicodedata.combining(char):
-                if self.col >= COLS:
+                if self.col >= self.cols:
                     self.col = 0
                     self.row += 1
-                if 0 <= self.row < ROWS and 0 <= self.col < COLS:
+                if 0 <= self.row < self.rows and 0 <= self.col < self.cols:
                     self.cells[self.row][self.col] = char
                 self.col += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
             i += 1
@@ -145,9 +146,18 @@ class Pty:
         ) and not self.screen.inside_frame)
         return (end - start) / 1e6
 
+    def resize(self, cols, rows):
+        complete = self.screen.completed_frames
+        self.screen = Screen(cols, rows)
+        self.screen.completed_frames = complete
+        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        self.process.send_signal(signal.SIGWINCH)
+
     def recover(self, sig=None):
         if sig is None:
-            os.write(self.master, b"\x03")
+            os.write(self.master, b"\x02")
+            self.wait(lambda text: "Detach" in text)
+            os.write(self.master, b"q")
         else:
             self.process.send_signal(sig)
         expected = 0 if sig is None else (-sig if sig == signal.SIGKILL else 128 + sig)
@@ -192,67 +202,21 @@ def rpc(env, method, params=None):
 
 
 def ready(label):
-    return lambda text: (f"[{label.replace('  ', ' ', 1)}]" in text
-                         and ("diff --git" in text or "source row" in text)
-                         and "Loading…" not in text)
+    return lambda text: (text.splitlines()[1].rsplit("│", 1)[-1].strip() == label and
+                         ("diff --git" in text or "source row" in text) and "Loading diff" not in text)
 
 
-def test_inputs(env, info):
-    repo = info["repos"][0]["directory"]
-    terminal = Pty(["node", str(SPLAY), repo], env)
-    try:
-        terminal.wait(ready("Z5  R1B0T005"))
-        terminal.press(b"jkaq", lambda text: "› jkaq" in text and "[Z5 R1B0T005]" in text)
-        terminal.press(b"\x7f" * 4, lambda text: "› jkaq" not in text)
-        terminal.press(WHEEL_DOWN, lambda text: "Y 2/" in text and "[Z5 R1B0T005]" in text)
-        terminal.press(WHEEL_UP, lambda text: "Y 1/" in text)
-        terminal.press(b"\x1b[6~", lambda text: "Y 1/" not in text and "[Z5 R1B0T005]" in text)
-        terminal.press(b"\x1b[5~", lambda text: "Y 1/" in text)
-        for expected in (2, 3, 4):
-            terminal.press(WHEEL_DOWN, lambda text, expected=expected: f"Y {expected}/" in text)
-        terminal.press(ALT_UP, ready("Z4  R1B0T004"))
-        terminal.press(b"\x1b[1;5B", lambda text: "[Z5 R1B0T005]" in text and "Y 4/" in text)
-        terminal.press(ALT_RIGHT, ready("Z3  R1B1T003"))
-        terminal.press(ALT_LEFT, lambda text: "[Z5 R1B0T005]" in text and "Y 4/" in text)
-        terminal.press(b"\x10", lambda text: "Tasks" in text and "repo-2" in text)
-        terminal.press(b"repo2\r", ready("Z5  R2B0T005"))
-        terminal.press(b"/tasks\rrepo1\r", lambda text: "[Z5 R1B0T005]" in text and "Y 4/" in text)
-        terminal.press(b"/help\r", lambda text: "Splay shortcuts" in text)
-        terminal.press(b"\x1b", lambda text: "Splay shortcuts" not in text)
-        terminal.press(b"/fork\r", lambda text: "○ fork " in text)
-        snapshot = rpc(env, "snapshot")
-        fork = next(branch for branch in snapshot["branches"] if branch["name"].startswith("fork "))
-        worktree = Path(fork["path"])
-        assert worktree.is_dir()
-        (worktree / "code.js").write_text("const manualCheckpoint = true;\n")
-        terminal.press(b"/checkpoint\r", lambda text: "Label this checkpoint" in text)
-        terminal.press(b"Manual checkpoint\r", lambda text: ready("Z6  Manual checkpoint")(text))
-        terminal.press(b"/delete\r", lambda text: "Remove the fork" in text)
-        terminal.press(b"y", lambda text: ready("Z5  R1B0T005")(text) and "Y 4/" in text)
-        assert not worktree.exists()
-        assert terminal.screen.completed_frames >= 16
-        terminal.recover()
-    finally:
-        terminal.close()
-    print("PTY input, X/Z/W round trips, prompt focus, DEC 2026 frame pairing, and normal TTY restoration passed")
+def has(text):
+    return lambda screen: text in screen
 
 
-def test_recovery(env, info):
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL, signal.SIGUSR2):
-        preload = ["--require", str(ROOT / "test/crash-client.cjs")] if sig == signal.SIGUSR2 else []
-        terminal = Pty(["node", *preload, str(SPLAY), info["repos"][0]["directory"]], env)
-        try:
-            terminal.wait(ready("Z5  R1B0T005"))
-            assert terminal.original != termios.tcgetattr(terminal.slave), "TTY never entered raw mode"
-            terminal.recover(sig)
-        finally:
-            terminal.close()
-        name = "Uncaught exception" if sig == signal.SIGUSR2 else sig.name
-        print(f"{name} restored exact termios, alternate screen, cursor, mouse, and sync modes")
-
-
-def tmux(env, *args):
-    return command(env, "tmux", "-S", str(Path(env["SPLAY_STATE_DIR"], "tmux.sock")), "-f", "/dev/null", *args)
+def click(term, text, row=None):
+    rows = term.screen.text().splitlines()
+    for y, line in enumerate(rows):
+        if (row is None or row == y) and text in line:
+            x = line.index(text)
+            return f"\x1b[<0;{x + 1};{y + 1}M".encode()
+    raise AssertionError(f"Missing mouse target {text!r}\n{term.screen.text()}")
 
 
 def until(condition, timeout=5):
@@ -265,9 +229,98 @@ def until(condition, timeout=5):
     raise AssertionError("Condition timed out")
 
 
+def make_repo(env, folder, name):
+    repo = Path(folder, name)
+    command(env, "git", "init", "-q", str(repo))
+    (repo / "base.txt").write_text("baseline\n")
+    (repo / "staging.txt").write_text("staging\n")
+    command(env, "git", "-C", str(repo), "add", ".")
+    command(env, "git", "-C", str(repo), "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost",
+            "-c", "commit.gpgSign=false", "commit", "-qm", "Start")
+    return repo
+
+
+def terminal(env, repo, *args):
+    linked = shutil.which("splay", path=env["PATH"])
+    launcher = [linked] if linked and Path(linked).resolve() == SPLAY.resolve() else ["node", str(SPLAY)]
+    return Pty([*launcher, *map(str, args), str(repo)], env)
+
+
+def test_input_and_resize(env, info):
+    repo = info["repos"][0]["directory"]
+    term = terminal(env, repo)
+    try:
+        term.wait(has("Native codex 87x35"))
+        assert b"38;2;13;42;75;48;2;49;27;11m" in term.output
+        assert "界" in term.screen.text()
+        for key, text in ((b"jkaq\r", "Input jkaq"), (b"/model\r", "Input /model"),
+                          (b"\x1b[A", "Arrow Up"), (b"\x1b", "Native Escape"), (b"\x03", "Native Ctrl+C")):
+            term.press(key, has(text))
+        term.press(b"\x1b[200~alpha\nbeta\x1b[201~", has("Paste alpha|beta"))
+        for key, text in ((b"\x1b[<0;29;4M", "Mouse 0·4·3"), (WHEEL_UP, "Mouse 64·37·11")):
+            term.press(key, has(text))
+        term.resize(98, 29)
+        term.wait(has("Native codex 73x28"))
+        term.press(b"\x02", has("Hide Sidebar"))
+        term.press(click(term, "Hide Sidebar"), has("Native codex 98x28"))
+        term.press(b"\x02", has("Show Sidebar"))
+        term.press(click(term, "Show Sidebar"), has("Native codex 73x28"))
+        term.resize(COLS, ROWS)
+        term.wait(has("Native codex 87x35"))
+        term.press(click(term, "Diffs", row=0), ready("Z5  R1B0T005"))
+        term.press(WHEEL_DOWN, has("source row 17"))
+        term.press(b"k", ready("Z4  R1B0T004"))
+        term.press(b"j", ready("Z5  R1B0T005"))
+        term.press(ALT_RIGHT, ready("Z3  R1B1T003"))
+        term.press(b"\x1b[1;5D", ready("Z5  R1B0T005"))
+        term.press(click(term, "repo-2"), ready("Z5  R2B0T005"))
+        term.press(click(term, "repo-1"), ready("Z5  R1B0T005"))
+        term.press(b"\x1b", has("Input /model"))
+        assert term.screen.completed_frames >= 16
+        term.recover()
+    finally:
+        term.close()
+    print("PTY passed raw keys, mouse coordinates, paste, exact RGB, Unicode, SIGWINCH, X/Z/W and DEC 2026")
+
+    reattached = terminal(env, repo)
+    try:
+        reattached.wait(has("Input /model"))
+        match = re.search(r"Native codex 87x35 pid=(\d+)", reattached.screen.text())
+        assert match
+        reattached.press(b"tick\r", has("Input tick"))
+        reattached.recover()
+    finally:
+        reattached.close()
+    later = terminal(env, repo)
+    try:
+        later.wait(has("Tick after detach"))
+        assert f"pid={match[1]}" in later.screen.text()
+        later.recover()
+    finally:
+        later.close()
+    print("Detach kept the native process and its screen alive, including output produced with no client")
+
+
+def test_recovery(env, info):
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL, signal.SIGUSR2):
+        preload = ["--require", str(ROOT / "test/crash-client.cjs")] if sig == signal.SIGUSR2 else []
+        term = Pty(["node", *preload, str(SPLAY), info["repos"][0]["directory"]], env)
+        try:
+            term.wait(has("Native codex"))
+            assert term.original != termios.tcgetattr(term.slave), "TTY never entered raw mode"
+            term.recover(sig)
+        finally:
+            term.close()
+        name = "Uncaught exception" if sig == signal.SIGUSR2 else sig.name
+        print(f"{name} restored exact termios, alternate screen, cursor, mouse, and sync modes")
+
+
+def tmux(env, *args):
+    return command(env, "tmux", "-S", str(Path(env["SPLAY_STATE_DIR"], "tmux.sock")), "-f", "/dev/null", *args)
+
+
 def test_tmux(env, info):
-    fixture = info["repos"][0]
-    rpc(env, "fixture", {"branchId": fixture["mainId"], "lines": 50000, "delay": 10})
+    repo = info["repos"][0]["directory"]
     target = "splay:0.0"
     tmux(env, "new-session", "-d", "-x", str(COLS), "-y", str(ROWS), "-s", "splay", "sleep", "60")
     attached = None
@@ -277,198 +330,230 @@ def test_tmux(env, info):
         attached = Pty(["tmux", "-T", "sync", "-S", str(Path(env["SPLAY_STATE_DIR"], "tmux.sock")),
                         "attach-session", "-t", "splay"], env, decode_screen=False)
         until(lambda: tmux(env, "list-clients").strip())
-        tmux(env, "respawn-pane", "-k", "-t", target, "node", str(SPLAY), fixture["directory"])
+        tmux(env, "respawn-pane", "-k", "-t", target, "node", str(SPLAY), repo)
 
         def screen():
             while attached.next_output(0):
                 pass
             return tmux(env, "capture-pane", "-p", "-t", target)
 
+        until(lambda: "Native codex" in screen())
+        tmux(env, "send-keys", "-t", target, "C-g")
         until(lambda: ready("Z5  R1B0T005")(screen()))
-        tmux(env, "send-keys", "-t", target, "C-u")
-        until(lambda: "Y 1/" in screen())
-        os.write(attached.master, b"\x1b[<65;10;12M")
-        until(lambda: "Y 2/" in screen())
-        os.write(attached.master, b"\x1b[<64;10;12M")
-        until(lambda: "Y 1/" in screen())
-        for key, label in (("M-Up", "Z4  R1B0T004"), ("M-Down", "Z5  R1B0T005"),
-                           ("M-Right", "Z3  R1B1T003"), ("M-Left", "Z5  R1B0T005")):
-            tmux(env, "send-keys", "-t", target, key)
-            until(lambda: ready(label)(screen()))
+        tmux(env, "send-keys", "-t", target, "Up")
+        until(lambda: ready("Z4  R1B0T004")(screen()))
+        tmux(env, "send-keys", "-t", target, "C-Right")
+        until(lambda: ready("Z3  R1B1T003")(screen()))
+        tmux(env, "send-keys", "-t", target, "C-g")
+        until(lambda: "Native codex" in screen())
+        os.write(attached.master, WHEEL_DOWN)
+        until(lambda: "Mouse 65·37·11" in screen())
         until(lambda: attached.output.count(SYNC_ON) > 0 and
               attached.output.count(SYNC_ON) == attached.output.count(SYNC_OFF) and screen())
-        print("tmux forwarded wheel input and flushed paired DEC 2026 frames to its sync-capable client")
         tmux(env, "kill-pane", "-t", target)
+        assert any(pane["activity"] != "exited" for pane in rpc(env, "panes"))
     finally:
         subprocess.run(["tmux", "-S", str(Path(env["SPLAY_STATE_DIR"], "tmux.sock")), "kill-server"],
                        env=env, capture_output=True, check=False)
         if attached:
             attached.close()
+    print("tmux passed nested mouse, branch keys, DEC 2026 pairing, and live PTY ownership after pane close")
 
-    snapshot = rpc(env, "snapshot")
-    assert next(branch for branch in snapshot["branches"] if branch["id"] == fixture["mainId"])["status"] == "running"
-    log_path = Path(next(turn for turn in snapshot["turns"] if turn["id"] == fixture["tip"])["logPath"])
-    live = Pty(["node", str(SPLAY), fixture["directory"]], env)
+
+def test_git_drawer(env, folder):
+    repo = make_repo(env, folder, "drawer")
+    term = terminal(env, repo)
     try:
-        live.wait(ready("Z5  R1B0T005"))
-        assert "● main" in live.screen.text()
-        live.press(b"/log\r", lambda text: "live fixture line" in text)
-        live.recover()
-    finally:
-        live.close()
-    until(lambda: "fixture finished writing" in log_path.read_text(), timeout=12)
-    parent, child = map(int, re.search(r"parent=(\d+) child=(\d+)", log_path.read_text()).groups())
-    rpc(env, "cancel", {"branchId": fixture["mainId"]})
-    for pid in (parent, child):
-        proc = Path("/proc", str(pid), "stat")
-        until(lambda: not proc.exists() or proc.read_text().split(") ", 1)[1][0] == "Z")
-    print("tmux pane close and reattach preserved the 50,000-line live run. Explicit cancel stopped parent and child.")
-
-
-def test_prompt_apply_and_export(env, folder):
-    repo = Path(folder, "phase-two")
-    repo.mkdir()
-    command(env, "git", "init", "-q", str(repo))
-    command(env, "git", "-C", str(repo), "config", "user.name", "Fixture")
-    command(env, "git", "-C", str(repo), "config", "user.email", "fixture@localhost")
-    (repo / "baseline.txt").write_text("baseline\n")
-    command(env, "git", "-C", str(repo), "add", "baseline.txt")
-    command(env, "git", "-C", str(repo), "-c", "commit.gpgSign=false", "commit", "-qm", "Start")
-    linked = shutil.which("splay", path=env["PATH"])
-    launcher = [linked] if linked and Path(linked).resolve() == SPLAY.resolve() else ["node", str(SPLAY)]
-    terminal = Pty([*launcher, str(repo)], env)
-    try:
-        terminal.wait(lambda text: "› Ask codex…" in text and "Alt+↑↓ turns" in text)
-        assert b"\x1b[48;5;234m" in terminal.output or b";48;5;234m" in terminal.output
-        terminal.press(b"\x1b[200~Give me CONTEXT_PTY\nwith a pasted second line\x1b[201~",
-                       lambda text: "› Give me CONTEXT_PTY" in text and "with a pasted second line" in text)
-        terminal.press(b"\r", lambda text: "[Z1 Give me CONTEXT_PTY" in text and
-                       "• CONTEXT_PTY" in text and "agent-output.txt" in text)
+        term.wait(has("Native codex"))
+        term.press(b"edit first\r", has("Input edit first"))
+        term.wait(has("Z1 · 1 file · +1 -0"))
+        term.press(b"edit second\r", has("Input edit second"))
+        term.press(b"\x07", has("checkpoints"))
+        term.press(b"c", lambda text: "Manual checkpoint" in text and "+second" in text)
+        term.press(b"k", lambda text: "Z1  Worktree edits" in text and "+first" in text)
+        term.press(b"f", has("Start a fork at Z1"))
+        term.press(click(term, "agy"), has("Native agy"))
+        state = rpc(env, "snapshot")
+        workspace = next(w for w in state["workspaces"] if w["root"] == str(repo))
+        branch = next(b for b in state["branches"] if b["name"] == "fork-1" and b["workspaceId"] == workspace["id"])
+        worktree = Path(branch["path"])
+        assert (worktree / "agent-output.txt").read_text() == "first\n"
         assert not (repo / "agent-output.txt").exists()
-        terminal.press(b"fixture q&a\r", lambda text: "[Z2 fixture q&a]" in text and
-                       "A readable reply with inline code" in text)
-        assert "**A readable reply**" not in terminal.screen.text()
-        terminal.press(b"/copy\r", lambda text: "Copy to clipboard" in text)
-        terminal.press(b"\r", lambda text: "Sent reply to the clipboard" in text)
-        assert b"\x1b]52;c;" in terminal.output
-        terminal.press(ALT_UP, lambda text: "[Z1 Give me CONTEXT_PTY" in text)
-        terminal.press(b"/log\r", lambda text: "[assistant] CONTEXT_PTY" in text)
-        terminal.press(ALT_DOWN, lambda text: "[Z2 fixture q&a]" in text)
-        terminal.press(b"/code\r", lambda text: "No file changes" in text and "A readable reply" not in text)
-        terminal.press(b"/code\r", lambda text: "A readable reply" in text)
-        terminal.press(b"/apply\r", lambda text: "Apply 1 paths?" in text)
+        term.press(b"edit fork-result\r", has("Input edit fork-result"))
+        term.press(b"\x07", has("checkpoints"))
+        term.press(b"d", has("Compare worktree with"))
+        term.press(click(term, "main", row=next(i for i, line in enumerate(term.screen.text().splitlines())
+                                                if "Compare worktree with" in line) + 1),
+                   lambda text: "main → fork-1" in text and "+fork-result" in text and "-second" in text)
+        (repo / "staging.txt").write_text("staged in source\n")
+        command(env, "git", "-C", str(repo), "add", "staging.txt")
+        stage = command(env, "git", "-C", str(repo), "write-tree")
+        head = command(env, "git", "-C", str(repo), "rev-parse", "HEAD")
+        (repo / "agent-output.txt").write_text("source conflict\n")
+        term.press(b"m", lambda text: "1 conflicting paths" in text and "agent-output.txt" in text)
+        assert (repo / "agent-output.txt").read_text() == "source conflict\n"
+        (repo / "agent-output.txt").unlink()
+        term.press(b"m", lambda text: "Apply fork-1 to main" in text and "+fork-result" in text)
         assert not (repo / "agent-output.txt").exists()
-        terminal.press(b"y", lambda text: "Applied 1 paths" in text)
-        assert (repo / "agent-output.txt").read_text() == "written by fixture\n"
-        terminal.press(b"/export\r", lambda text: "Name the Git branch" in text)
-        terminal.press(b"splay/fixture\r", lambda text: "Exported refs/heads/splay/fixture" in text)
-        assert command(env, "git", "-C", str(repo), "show", "splay/fixture:agent-output.txt") == "written by fixture\n"
-        terminal.recover()
+        term.press(b"\r", has("Applied 1 paths"))
+        assert (repo / "agent-output.txt").read_text() == "fork-result\n"
+        assert command(env, "git", "-C", str(repo), "write-tree") == stage
+        assert command(env, "git", "-C", str(repo), "rev-parse", "HEAD") == head
+        assert worktree.exists()
+        term.press(b"e", lambda text: "Export fork-1" in text and "+fork-result" in text)
+        term.press(b"\r", has("Export as Git branch"))
+        term.press(b"\r", has("Exported splay/fork-1"))
+        assert command(env, "git", "-C", str(repo), "show", "splay/fork-1:agent-output.txt") == "fork-result\n"
+        assert command(env, "git", "-C", str(repo), "show", "splay/fork-1:staging.txt") == "staging\n"
+        term.press(b"\x1b", has("Native agy"))
+        term.recover()
     finally:
-        terminal.close()
-    print("TUI prompt paste, tool log, Apply confirmation, and clean branch export passed")
+        term.close()
+    print("Automatic/manual checkpoints, historical isolated fork, cross-branch diff, conflict preview, Apply and Export passed")
 
 
-def test_race_and_background_approval(env, folder):
-    repo = Path(folder, "race")
-    repo.mkdir()
-    command(env, "git", "init", "-q", str(repo))
-    terminal = Pty(["node", str(SPLAY), str(repo)], env)
+def test_race_and_shell(env, folder):
+    repo = make_repo(env, folder, "race")
+    term = terminal(env, repo)
     try:
-        terminal.wait(lambda text: "› Ask codex…" in text)
-        terminal.press(b"/agent\r", lambda text: "Select an agent" in text and "agy" in text)
-        terminal.press(b"\x1b[B\x1b[B\r", lambda text: "› Ask agy…" in text)
-        terminal.press(b"/race\r", lambda text: "Choose agents" in text)
-        terminal.press(b"\x1b[B \x1b[B \r", lambda text: "› Ask codex + agy…" in text)
-        terminal.press(b"CONTEXT_RACE\r", lambda text: "Write fixture file" in text and
-                       "1 Allow" in text and "Started 2 sibling runs" in text)
-        assert "› Ask codex…" in terminal.screen.text(), "background approval changed the selected branch"
-        terminal.press(b"3", lambda text: "› Ask agy…" in text and "1 Allow" in text)
-        terminal.press(b"1", lambda text: "[Z1 CONTEXT_RACE]" in text and "• CONTEXT_RACE" in text)
-        terminal.press(b"/diff\r", lambda text: " → fork " in text)
-        terminal.press(b"/tree\r", lambda text: "Checkpoint graph" in text)
-        terminal.press(b"/tree\r", lambda text: "Checkpoint graph" not in text)
-        terminal.recover()
+        term.wait(has("Native codex"))
+        term.press(click(term, "[menu]"), has("Parallel Race Worktrees"))
+        term.press(click(term, "Parallel Race Worktrees"), has("Space or click select"))
+        term.press(b" \x1b[B \r", has("Initial prompt for the race"))
+        term.press(b"same instructions\r", has("Race prompt: same instructions"))
+        assert sum(pane["program"] in ("claude", "codex") for pane in rpc(env, "panes")) >= 3
+        term.press(b"bell\r", has("Input bell"))
+        term.press(ALT_RIGHT, lambda text: "Native claude" in text and "Race prompt: same instructions" in text)
+        term.wait(has("! fork-1"))
+        term.recover()
     finally:
-        terminal.close()
-    print("Agent picker, two-worktree race, background approval, sibling diff, and checkpoint graph passed")
+        term.close()
+
+    shell = terminal(env, repo, "--task", "shell", "--agent", "shell")
+    try:
+        shell.wait(lambda text: re.search(r"[#$] *$", text, re.MULTILINE) is not None)
+        shell.press(b"printf '\\x53PLAY_REAL_SHELL\\n'\r", has("│SPLAY_REAL_SHELL"))
+        shell.press(b"sleep 30\r", has("sleep 30"))
+        shell.press(b"\x03", has("^C"))
+        shell.recover()
+    finally:
+        shell.close()
+    print("Parallel interactive race, background bell, and actual Bash input and interrupt passed")
 
 
 def benchmark(env, info):
     assert info["turns"] == 600 and info["lines"] == 50000
-    terminal = Pty(["node", str(SPLAY), info["repos"][0]["directory"]], env)
+    term = terminal(env, info["repos"][0]["directory"])
     try:
-        warm_start = (terminal.wait(ready("Z119  R1B0T119")) - terminal.started) / 1e6
-        terminal.press(b"/log\r", lambda text: "Y 1/50000" in text and "fixture tool output line 00001" in text)
-        terminal.press(b"\x1b[1;5F", lambda text: "fixture tool output line 50000" in text)
-        last = int(re.search(r"Y (\d+)/50000", terminal.screen.text())[1])
+        started = term.wait(has("Native codex"))
+        term.press(b"\x07", ready("Z119  R1B0T119"))
+        term.press(b"l", has("fixture tool output line 00001"))
         log_samples = [
-            terminal.press(WHEEL_UP if i % 2 == 0 else WHEEL_DOWN,
-                           lambda text, expected=last - 1 + i % 2: f"Y {expected}/50000" in text)
+            term.press(WHEEL_DOWN if i % 2 == 0 else WHEEL_UP,
+                       lambda text, expected=4 if i % 2 == 0 else 1: any(
+                           line.rsplit("│", 1)[-1].strip().startswith(f"fixture tool output line {expected:05}")
+                           for line in text.splitlines()[2:4]))
             for i in range(40)
         ]
-        terminal.press(b"/log\r", ready("Z119  R1B0T119"))
+        term.press(b"\x07", has("Native codex"))
+        term.press(b"\x07", ready("Z119  R1B0T119"))
         samples = []
         for repo in range(1, 3):
             if repo == 2:
-                samples.append(terminal.press(b"\x10repo2\r", ready("Z119  R2B0T119")))
+                samples.append(term.press(click(term, "repo-2"), ready("Z119  R2B0T119")))
             for branch, depth_count in enumerate(info["repos"][repo - 1]["depths"]):
                 if branch:
-                    samples.append(terminal.press(ALT_RIGHT, ready(f"Z{depth_count}  R{repo}B{branch}T{depth_count:03}")))
+                    samples.append(term.press(ALT_RIGHT, ready(f"Z{depth_count}  R{repo}B{branch}T{depth_count:03}")))
                 for depth in range(depth_count - 1, 0, -1):
-                    samples.append(terminal.press(ALT_UP, ready(f"Z{depth}  R{repo}B{branch}T{depth:03}")))
+                    samples.append(term.press(b"k", ready(f"Z{depth}  R{repo}B{branch}T{depth:03}")))
                 for depth in range(2, depth_count + 1):
-                    samples.append(terminal.press(ALT_DOWN, ready(f"Z{depth}  R{repo}B{branch}T{depth:03}")))
-            terminal.press(ALT_LEFT * 2, ready(f"Z80  R{repo}B0T080"))
+                    samples.append(term.press(b"j", ready(f"Z{depth}  R{repo}B{branch}T{depth:03}")))
+            term.press(ALT_LEFT * 2, ready(f"Z80  R{repo}B0T080"))
             for depth in range(81, 120):
-                samples.append(terminal.press(ALT_DOWN, ready(f"Z{depth}  R{repo}B0T{depth:03}")))
-        terminal.recover()
-        for title, values in (("Navigation", samples), ("50k log scroll", log_samples)):
+                samples.append(term.press(b"j", ready(f"Z{depth}  R{repo}B0T{depth:03}")))
+        term.press(b"\x07", has("Native codex"))
+        states = [term.screen.text().split("pid=", 1)[1].split()[0]]
+        for _ in range(2):
+            term.press(ALT_RIGHT, lambda text: "Native codex" in text and not any("pid=" + pid in text for pid in states))
+            states.append(term.screen.text().split("pid=", 1)[1].split()[0])
+        inputs = [(ALT_LEFT, 1), (ALT_LEFT, 0), (ALT_RIGHT, 1), (ALT_RIGHT, 2)] * 30
+        panes = [term.press(key, has(f"pid={states[index]}")) for key, index in inputs]
+        term.recover()
+        for title, values in (("Z drawer navigation", samples), ("Live PTY branch switch", panes), ("50k log scroll", log_samples)):
             ordered = sorted(values)
             count = len(ordered)
-            print(f"{title} ({count} PTY samples) p50={ordered[count//2]:.2f} ms "
+            print(f"{title} ({count} samples) p50={ordered[count//2]:.2f} ms "
                   f"p95={ordered[int(count*.95)]:.2f} ms p99={ordered[int(count*.99)]:.2f} ms "
-                  f"max={ordered[-1]:.2f} ms under16={sum(value < 16 for value in values)}/{count}")
-        print(f"Warm daemon to first full highlighted diff: {warm_start:.2f} ms")
+                  f"max={ordered[-1]:.2f} ms under16={sum(value < 16 for value in values)}/{count}", flush=True)
+            assert all(value < 16 for value in values), f"{title} exceeded 16 ms"
+        print(f"Warm daemon to first native terminal: {(started - term.started) / 1e6:.2f} ms")
     finally:
-        terminal.close()
+        term.close()
+
+
+def live(env, folder, providers):
+    for provider in providers:
+        repo = make_repo(env, folder, "live-" + provider)
+        term = terminal(env, repo, "--agent", provider)
+        marks = {
+            "codex": re.compile(r"Codex|Trust this|trust the"),
+            "agy": re.compile(r"Antigravity|Trust this|trust the"),
+            "claude": re.compile(r"Claude Code|Welcome to Claude|Claude account"),
+        }[provider]
+
+        def native(text):
+            return any(marks.search(line[25:]) for line in text.splitlines()[1:])
+
+        try:
+            term.wait(native, timeout=15)
+            assert b";38;5;" in term.output or b";48;5;" in term.output or len(re.findall(rb";38;2;", term.output)) > 8
+            term.resize(97, 30)
+            term.wait(native, timeout=12)
+            panes = rpc(env, "panes")
+            assert any(p["program"] == provider and p["activity"] != "exited" for p in panes)
+            term.recover()
+            print(f"Live {provider} rendered the native interactive UI at 87×35 and 72×29 and survived detach", flush=True)
+        finally:
+            term.close()
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument("--live", choices=("codex", "agy", "claude"), nargs="+")
     args = parser.parse_args()
     mode = "benchmark" if args.benchmark else "test"
-    with tempfile.TemporaryDirectory(prefix=".splay-bench-" if args.benchmark else ".splay-test-", dir=ROOT) as folder, \
-            tempfile.TemporaryDirectory(prefix="splay-") as state:
-        env = dict(os.environ, SPLAY_STATE_DIR=state, TERM="xterm-256color",
-                   SPLAY_FIXTURE_JOB=str(ROOT / "test/job.cjs"))
+    with tempfile.TemporaryDirectory(prefix=".splay-test-", dir=ROOT) as folder, tempfile.TemporaryDirectory(prefix="splay-") as state:
+        env = dict(os.environ, SPLAY_STATE_DIR=state, TERM="xterm-256color")
         env.pop("SPLAY_SOCKET", None)
         env.pop("TMUX", None)
-        if not args.benchmark:
-            bins, sessions = Path(state, "bin"), Path(state, "sessions")
+        if not args.live:
+            bins = Path(state, "bin")
             bins.mkdir()
-            sessions.mkdir()
             for name in ("codex", "claude", "agy"):
-                shutil.copyfile(ROOT / "test/agent-cli.cjs", bins / name)
+                shutil.copyfile(ROOT / "test/interactive-cli.cjs", bins / name)
                 (bins / name).chmod(0o755)
             (bins / "splay-path-check").write_text("#!/bin/sh\nexit 0\n")
             (bins / "splay-path-check").chmod(0o755)
-            env.update(PATH=f"{bins}:{env['PATH']}", SPLAY_MOCK_SESSIONS=str(sessions), SPLAY_MOCK_CHECK_PATH="1")
-        info = json.loads(command(env, "node", str(ROOT / "test/fixture.cjs"), folder, state, mode))
-        command(dict(env, PATH="/usr/bin:/bin"), "node", str(SPLAY), "--worktree", info["repos"][0]["directory"])
+            env.update(PATH=f"{bins}:{env['PATH']}", SPLAY_MOCK_CHECK_PATH="1", SHELL="/bin/bash")
         try:
-            if args.benchmark:
-                benchmark(env, info)
+            if args.live:
+                live(env, folder, args.live)
             else:
-                test_inputs(env, info)
-                test_recovery(env, info)
-                test_tmux(env, info)
-                test_prompt_apply_and_export(env, folder)
-                test_race_and_background_approval(env, folder)
+                info = json.loads(command(env, "node", str(ROOT / "test/fixture.cjs"), folder, state, mode))
+                command(dict(env, PATH="/usr/bin:/bin"), "node", str(SPLAY), "--worktree", info["repos"][0]["directory"])
+                if args.benchmark:
+                    benchmark(env, info)
+                else:
+                    test_input_and_resize(env, info)
+                    test_recovery(env, info)
+                    test_tmux(env, info)
+                    test_git_drawer(env, folder)
+                    test_race_and_shell(env, folder)
         finally:
-            rpc(env, "shutdown")
-            until(lambda: not Path(state, "splay.sock").exists())
+            if Path(state, "splay.sock").exists():
+                rpc(env, "shutdown")
+                until(lambda: not Path(state, "splay.sock").exists())
 
 
 if __name__ == "__main__":

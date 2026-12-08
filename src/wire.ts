@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { prepareRuntime, runtime, type Runtime } from "./runtime";
-import type { RequestMap } from "./types";
+import type { PaneFrame, PaneInfo, RequestMap } from "./types";
 
 type Method = keyof RequestMap;
 export interface Call {
@@ -50,18 +50,24 @@ interface Response {
   revision?: number;
   result?: unknown;
   error?: string;
+  paneFrame?: PaneFrame;
+  paneInfo?: PaneInfo;
 }
 
 export class Client {
   private nextId = 0;
   private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   onChange?: (revision: number) => void;
+  onPaneFrame?: (frame: PaneFrame) => void;
+  onPaneInfo?: (info: PaneInfo) => void;
   onClose?: () => void;
 
   private constructor(private readonly socket: Socket) {
     listenFrames(socket, message => {
-      const { id, revision, result, error } = message as Response;
+      const { id, revision, result, error, paneFrame, paneInfo } = message as Response;
       if (revision !== undefined) this.onChange?.(revision);
+      if (paneFrame) this.onPaneFrame?.(paneFrame);
+      if (paneInfo) this.onPaneInfo?.(paneInfo);
       if (id === undefined) return;
       const request = this.pending.get(id);
       if (!request) return;
