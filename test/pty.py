@@ -194,7 +194,9 @@ class Pty:
             if termios.tcgetattr(self.slave) == self.original and all(sequence in self.output for sequence in reset):
                 return
             self.next_output(0.05)
-        raise AssertionError("TTY guard did not restore the original mode, cursor, or screen")
+        missing = [sequence for sequence in reset if sequence not in self.output]
+        actual = termios.tcgetattr(self.slave)
+        raise AssertionError(f"TTY recovery after {sig}: missing {missing!r}, expected {self.original!r}, got {actual!r}")
 
     def close(self):
         if self.process.poll() is None:
@@ -298,11 +300,12 @@ def test_daemon_lock(env):
 def make_repo(env, folder, name):
     repo = Path(folder, name)
     command(env, "git", "init", "-q", str(repo))
+    command(env, "git", "-C", str(repo), "config", "user.name", "Fixture")
+    command(env, "git", "-C", str(repo), "config", "user.email", "fixture@localhost")
     (repo / "base.txt").write_text("baseline\n")
     (repo / "staging.txt").write_text("staging\n")
     command(env, "git", "-C", str(repo), "add", ".")
-    command(env, "git", "-C", str(repo), "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost",
-            "-c", "commit.gpgSign=false", "commit", "-qm", "Start")
+    command(env, "git", "-C", str(repo), "-c", "commit.gpgSign=false", "commit", "-qm", "Start")
     return repo
 
 

@@ -1,5 +1,6 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
+import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { Readable } from "node:stream";
 import { paneStyle } from "./cells";
@@ -11,18 +12,15 @@ const syncBegin = esc + "[?2026h";
 const syncEnd = esc + "[?2026l";
 const reset = syncEnd + esc + "[?1000l" + esc + "[?1002l" + esc + "[?1003l" + esc + "[?1004l" +
   esc + "[?1006l" + esc + "[?2004l" + esc + "[?7h" + esc + "[0 q" + esc + "[0m" + esc + "[?25h" + esc + "[?1049l";
-const recovery = 'printf 1 >&4\nIFS= read -r unused || :\nprintf "%s" "$2"\nstty "$1" <&3';
 const mousePattern = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/;
 const controls = /[\x00-\x1f\x7f-\x9f]/;
 const pureAscii = /^[\x20-\x7e]*$/;
 const pasteEnd = esc + "[201~";
 
 async function guardTTY(): Promise<ChildProcess> {
-  // BSD and GNU stty both accept the terminal on stdin.
-  const saved = execFileSync("stty", ["-g"], { stdio: [0, "pipe", "ignore"], encoding: "utf8" }).trim();
-  const guard = spawn("/bin/sh", ["-c", recovery, "splay-tty-guard", saved, reset], {
+  const guard = spawn(process.execPath, [join(__dirname, "tty-guard.js"), String(process.pid), reset], {
     detached: true,
-    stdio: ["pipe", 1, "ignore", 0, "pipe"],
+    stdio: ["pipe", 1, 2, 0, "pipe"],
   });
   const readiness = guard.stdio[4] as Readable;
   await Promise.race([
@@ -121,7 +119,6 @@ export class TerminalScreen {
   async enter(): Promise<void> {
     this.guard = await guardTTY();
     this.open = true;
-    process.stdin.setRawMode(true);
     process.stdin.on("data", this.receive);
     process.stdout.on("resize", this.onResize);
     process.stdout.write(esc + "[?1049h" + esc + "[?7l" + esc + "[?25l" + esc + "[?1002h" + esc + "[?1004h" +
@@ -214,8 +211,11 @@ export class TerminalScreen {
     process.stdin.off("data", this.receive);
     process.stdin.pause();
     process.stdout.off("resize", this.onResize);
-    const closed = once(this.guard!, "close");
-    this.guard!.stdin!.end();
-    await closed;
+    const guard = this.guard!;
+    if (guard.exitCode === null && guard.signalCode === null) {
+      const closed = once(guard, "close");
+      guard.stdin!.end();
+      await closed;
+    }
   }
 }
