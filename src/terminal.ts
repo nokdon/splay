@@ -20,7 +20,7 @@ const pasteEnd = esc + "[201~";
 async function guardTTY(): Promise<ChildProcess> {
   const guard = spawn(process.execPath, [join(__dirname, "tty-guard.js"), String(process.pid), reset], {
     detached: true,
-    stdio: ["pipe", 1, 2, 0, "pipe"],
+    stdio: ["ignore", 1, 2, 0, "pipe"],
   });
   const readiness = guard.stdio[4] as Readable;
   await Promise.race([
@@ -214,7 +214,7 @@ export class TerminalScreen {
     const guard = this.guard!;
     if (guard.exitCode === null && guard.signalCode === null) {
       const closed = once(guard, "close");
-      guard.stdin!.end();
+      guard.kill("SIGTERM");
       await closed;
     }
   }

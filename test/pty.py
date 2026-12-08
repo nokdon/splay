@@ -187,8 +187,10 @@ class Pty:
         expected = 0 if sig is None else (-sig if sig == signal.SIGKILL else 128 + sig)
         if sig == signal.SIGUSR2:
             expected = 1
-        assert self.process.wait(timeout=5) == expected
         deadline = time.monotonic() + 5
+        while self.process.poll() is None and time.monotonic() < deadline:
+            self.next_output(0.05)
+        assert self.process.poll() == expected, f"Client exit after {sig}: {self.process.returncode}"
         reset = (b"\x1b[?1049l", b"\x1b[?25h", b"\x1b[?1006l", SYNC_OFF)
         while time.monotonic() < deadline:
             if termios.tcgetattr(self.slave) == self.original and all(sequence in self.output for sequence in reset):

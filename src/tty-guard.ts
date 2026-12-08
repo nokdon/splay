@@ -7,25 +7,21 @@ async function guardTTY(): Promise<void> {
   const terminal = new ReadStream(3);
   let disconnected!: () => void;
   const done = new Promise<void>(resolve => { disconnected = resolve; });
-  process.stdin.once("end", disconnected);
-  process.stdin.once("close", disconnected);
-  process.stdin.once("error", disconnected);
+  process.once("SIGTERM", disconnected);
   const watch = setInterval(() => {
     try { process.kill(parent, 0); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ESRCH") disconnected();
     }
-  }, 100).unref();
+  }, 100);
 
   try {
     // The guard owns the original termios state, including platform-specific fields.
     terminal.setRawMode(true);
     writeSync(4, "1");
-    process.stdin.resume();
     await done;
   } finally {
     clearInterval(watch);
-    process.stdin.destroy();
     if (terminal.isRaw) {
       terminal.setRawMode(false);
       writeSync(1, process.argv[3]);
