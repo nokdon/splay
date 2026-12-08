@@ -1,5 +1,6 @@
-import { readdir, readFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import { Terminal, type ITerminalAddon } from "@xterm/headless";
 import { spawn, type IPty } from "node-pty";
 import type { PaneHistory, TerminalLine } from "./pane-history";
@@ -9,6 +10,7 @@ import type { CellRun, PaneCursor, PaneInfo, PaneMouse, PaneProgram, PaneSize } 
 const { Unicode11Addon } = require("@xterm/addon-unicode11") as { Unicode11Addon: new () => ITerminalAddon };
 const esc = "\x1b";
 const normalArrows = /^\x1b\[([ABCDHF])$/;
+const execute = promisify(execFile);
 
 interface DrawnLine {
   key: string;
@@ -28,17 +30,19 @@ interface Launch extends PaneSize {
   cwd: string;
 }
 
-async function signalSession(leader: number, signal: NodeJS.Signals): Promise<void> {
-  const processes = (await readdir("/proc")).filter(name => /^\d+$/.test(name));
-  const groups = new Set<number>();
-  // Bash job control can make multiple process groups in one PTY session.
-  await Promise.all(processes.map(async name => {
-    const stat = await readFile(`/proc/${name}/stat`, "utf8").catch(() => "");
-    if (!stat) return;
-    const [, , pgid, sid] = stat.slice(stat.lastIndexOf(")") + 2).split(" ", 4);
-    if (Number(sid) === leader && Number(pgid) > 1) groups.add(Number(pgid));
-  }));
-  for (const group of groups) {
+async function processTable(): Promise<{ pid: number; group: number; session: string; tty: string }[]> {
+  const { stdout } = await execute("/bin/ps", ["-A", "-o", "pid=", "-o", "pgid=", "-o", "sess=", "-o", "tty="], {
+    env: { ...process.env, LC_ALL: "C" }, maxBuffer: 8 * 1024 * 1024,
+  });
+  return stdout.trim().split("\n").map(line => {
+    const [pid, group, session, tty] = line.trim().split(/\s+/);
+    return { pid: Number(pid), group: Number(group), session, tty };
+  });
+}
+
+function signalGroups(groups: Iterable<number>, signal: NodeJS.Signals): void {
+  for (const group of new Set(groups)) {
+    if (!Number.isInteger(group) || group <= 1) continue;
     try { process.kill(-group, signal); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
@@ -271,9 +275,22 @@ export class Pane {
 
   private async stopProcess(): Promise<void> {
     if (this.info.activity === "exited") return this.exited;
-    await signalSession(this.pty.pid, "SIGHUP");
+    const leader = this.pty.pid;
+    const before = await processTable().catch(() => []);
+    const shell = before.find(row => row.pid === leader && row.group === leader);
+    const own = before.find(row => row.pid === process.pid);
+    const session = shell?.session;
+    const tty = shell?.tty;
+    // Darwin may hide session IDs. Remember jobs attached to the PTY before hangup.
+    const hasSession = session && /^(?!0+$)[a-f0-9]+$/i.test(session) && session !== own?.session;
+    const hasTty = tty && !/^[-?]+$/.test(tty) && tty !== own?.tty;
+    const belongsToPane = (row: typeof before[number]) => row.group !== own?.group &&
+      (hasSession ? row.session === session : hasTty && row.tty === tty);
+    const jobs = new Map(before.filter(belongsToPane).map(row => [row.pid, row.group]));
+    signalGroups([leader, ...jobs.values()], "SIGHUP");
     await Promise.race([this.exited, delay(250)]);
-    await signalSession(this.pty.pid, "SIGKILL");
+    const after = await processTable().catch(() => []);
+    signalGroups(after.filter(row => belongsToPane(row) || jobs.get(row.pid) === row.group).map(row => row.group), "SIGKILL");
     if ((this.info as PaneInfo).activity !== "exited") this.pty.kill("SIGKILL");
     await this.exited;
   }

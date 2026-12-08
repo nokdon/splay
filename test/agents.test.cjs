@@ -144,6 +144,8 @@ test("resolves attached-shell PATH first and finds user, NVM, and npm global bin
   assert.deepEqual(found.binaries, { codex: clientCodex, claude, agy });
   assert.equal(found.path.split(":")[0], path);
   assert.ok(found.path.split(":").includes(join(npmGlobal, "bin")));
+  assert.ok(found.path.split(":").includes("/usr/local/bin"));
+  if (process.platform === "darwin") assert.ok(found.path.split(":").includes("/opt/homebrew/bin"));
   const second = await resolveAgents({ cwd: client, path: "/usr/bin" }, ["codex"], home);
   assert.equal(second.binaries.codex, homeCodex);
 });

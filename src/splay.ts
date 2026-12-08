@@ -2,7 +2,7 @@
 import { parseArgs } from "node:util";
 import { currentAgentEnvironment } from "./agents/config";
 import { Client, connectOrStart } from "./wire";
-import { runtime } from "./runtime";
+import { prepareRuntime } from "./runtime";
 import { errorMessage, type PaneProgram } from "./types";
 
 async function main(): Promise<void> {
@@ -24,7 +24,7 @@ async function main(): Promise<void> {
 Open or reattach to interactive worktree terminals. The current directory
 is used when no repository is given.
 Ctrl+B opens the Splay menu, including Detach. Ctrl+G opens Diffs.
-Ctrl+Up/Down or Alt+wheel visits turns. Esc returns to the live terminal.
+Ctrl+Up/Down, Alt+Up/Down, or Alt+wheel visits turns. Esc returns to Live.
 Ctrl+Left/Right or Alt+Left/Right switches between worktrees.
 Ctrl+Shift+Up/Down cycles spaces. Alt+1 through Alt+9 selects a space.
 `);
@@ -33,7 +33,7 @@ Ctrl+Shift+Up/Down cycles spaces. Alt+1 through Alt+9 selects a space.
   if (positionals.length > 1) throw new Error("Pass at most one repository path");
   if (values.agent && !["codex", "agy", "claude", "shell"].includes(values.agent)) throw new Error("Unknown pane program");
   if (values.shutdown) {
-    const daemon = await Client.connect(runtime().socket);
+    const daemon = await Client.connect((await prepareRuntime()).socket);
     try { await daemon.call("shutdown", null); } finally { daemon.close(); }
     return;
   }

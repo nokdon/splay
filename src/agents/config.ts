@@ -99,6 +99,7 @@ export async function resolveAgents(
     join(home, ".local", "npm", "bin"), join(home, ".npm-global", "bin"), join(home, ".npm-packages", "bin"),
     join(home, ".local", "share", "pnpm"), join(home, ".cargo", "bin"),
     ...await nvmBins(environment.nvmDir ?? join(home, ".nvm")),
+    ...(process.platform === "darwin" ? ["/opt/homebrew/bin"] : []),
     "/usr/local/bin", "/usr/bin", "/bin",
   ])];
   const binaries: Partial<Record<AgentName, string>> = {};

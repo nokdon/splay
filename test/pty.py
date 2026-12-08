@@ -8,11 +8,13 @@ import os
 from pathlib import Path
 import re
 import select
+import shlex
 import shutil
 import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import time
@@ -26,6 +28,8 @@ ALT_UP, ALT_DOWN = b"\x1b[1;3A", b"\x1b[1;3B"
 ALT_RIGHT, ALT_LEFT = b"\x1b[1;3C", b"\x1b[1;3D"
 CTRL_UP, CTRL_DOWN = b"\x1b[1;5A", b"\x1b[1;5B"
 CTRL_RIGHT, CTRL_LEFT = b"\x1b[1;5C", b"\x1b[1;5D"
+SHIFT_UP, SHIFT_DOWN = b"\x1b[1;2A", b"\x1b[1;2B"
+SHIFT_RIGHT, SHIFT_LEFT = b"\x1b[1;2C", b"\x1b[1;2D"
 SPACE_UP, SPACE_DOWN = b"\x1b[1;6A", b"\x1b[1;6B"
 WHEEL_DOWN, WHEEL_UP = b"\x1b[<65;62;12M", b"\x1b[<64;62;12M"
 ALT_WHEEL_DOWN, ALT_WHEEL_UP = b"\x1b[<73;62;12M", b"\x1b[<72;62;12M"
@@ -205,10 +209,10 @@ def command(env, *args):
 
 
 def rpc(env, method, params=None):
-    path = Path(env["SPLAY_STATE_DIR"], "splay.sock")
+    path = env["SPLAY_SOCKET"]
     with socket.socket(socket.AF_UNIX) as link:
         link.settimeout(8)
-        link.connect(str(path))
+        link.connect(path)
         link.sendall((json.dumps({"id": 1, "method": method, "params": params}) + "\n").encode())
         with link.makefile("rb") as stream:
             for line in stream:
@@ -249,6 +253,48 @@ def until(condition, timeout=5):
     raise AssertionError("Condition timed out")
 
 
+def test_daemon_lock(env):
+    state = str(Path(env["SPLAY_STATE_DIR"], "é" * 45))
+    default = dict(env, SPLAY_STATE_DIR=state)
+    del default["SPLAY_SOCKET"]
+    paths = json.loads(command(default, "node", "-e", 'require("./dist/runtime").prepareRuntime()'
+                               '.then(paths => console.log(JSON.stringify(paths)))'))
+    path = Path(paths["socket"])
+    assert len(os.fsencode(path)) < 90 and path.parent.stat().st_mode & 0o777 == 0o700
+    primary = dict(default, SPLAY_SOCKET=str(path))
+    alternate = dict(default, SPLAY_SOCKET=str(path.with_name("alternate.sock")))
+    daemon_command = ["node", str(SPLAY.with_name("splayd.js"))]
+
+    def running():
+        try:
+            return rpc(primary, "snapshot")
+        except (FileNotFoundError, ConnectionRefusedError):
+            return None
+
+    daemon = subprocess.Popen(daemon_command, env=default, cwd=ROOT, stderr=subprocess.PIPE)
+    try:
+        until(running)
+        command(alternate, *daemon_command)
+        assert not Path(alternate["SPLAY_SOCKET"]).exists()
+        command(dict(primary, SPLAY_STATE_DIR=str(Path(state, "other"))), *daemon_command)
+        assert running()
+        daemon.kill()
+        assert daemon.wait(timeout=5) == -signal.SIGKILL and path.exists()
+        daemon.stderr.close()
+        daemon = subprocess.Popen(daemon_command, env=default, cwd=ROOT, stderr=subprocess.PIPE)
+        until(running)
+        rpc(primary, "shutdown")
+        assert daemon.wait(timeout=5) == 0 and not path.exists()
+    finally:
+        if daemon.poll() is None:
+            daemon.terminate()
+        _, diagnostics = daemon.communicate(timeout=5)
+        if daemon.returncode and diagnostics:
+            print(diagnostics.decode(), file=sys.stderr)
+        shutil.rmtree(path.parent)
+    print("Short private Unix socket, singleton daemon, and stale socket recovery after SIGKILL passed")
+
+
 def make_repo(env, folder, name):
     repo = Path(folder, name)
     command(env, "git", "init", "-q", str(repo))
@@ -281,7 +327,8 @@ def test_input_and_resize(env, info):
         assert b"38;2;13;42;75;48;2;49;27;11m" in term.output
         assert "界" in term.screen.text()
         for key, text in ((b"jkaq\r", "Input jkaq"), (b"/model\r", "Input /model"),
-                          (b"\x1b[A", "Arrow Up"), (b"\x1b", "Native Escape"), (b"\x03", "Native Ctrl+C")):
+                          (b"\x1b[A", "Arrow Up"), (SHIFT_UP, "Shift Arrow Up"),
+                          (b"\x1b", "Native Escape"), (b"\x03", "Native Ctrl+C")):
             term.press(key, has(text))
         term.press(b"\x1b[200~alpha\nbeta\x1b[201~", has("Paste alpha|beta"))
         for key, text in ((b"\x1b[<0;29;4M", "Mouse 0·4·3"), (WHEEL_UP, "Mouse 64·37·11")):
@@ -347,7 +394,7 @@ def test_recovery(env, info):
 
 
 def tmux(env, *args):
-    return command(env, "tmux", "-S", str(Path(env["SPLAY_STATE_DIR"], "tmux.sock")), "-f", "/dev/null", *args)
+    return command(env, "tmux", "-S", str(Path(env["SPLAY_SOCKET"]).with_name("tmux.sock")), "-f", "/dev/null", *args)
 
 
 def test_tmux(env, info):
@@ -358,7 +405,7 @@ def test_tmux(env, info):
     try:
         tmux(env, "set-option", "-g", "default-terminal", "tmux-256color")
         tmux(env, "set-option", "-g", "mouse", "on")
-        attached = Pty(["tmux", "-T", "sync", "-S", str(Path(env["SPLAY_STATE_DIR"], "tmux.sock")),
+        attached = Pty(["tmux", "-T", "sync", "-S", str(Path(env["SPLAY_SOCKET"]).with_name("tmux.sock")),
                         "attach-session", "-t", "splay"], env, decode_screen=False)
         until(lambda: tmux(env, "list-clients").strip())
         tmux(env, "respawn-pane", "-k", "-t", target, "node", str(SPLAY), repo)
@@ -384,7 +431,7 @@ def test_tmux(env, info):
         tmux(env, "kill-pane", "-t", target)
         assert any(pane["activity"] != "exited" for pane in rpc(env, "panes"))
     finally:
-        subprocess.run(["tmux", "-S", str(Path(env["SPLAY_STATE_DIR"], "tmux.sock")), "kill-server"],
+        subprocess.run(["tmux", "-S", str(Path(env["SPLAY_SOCKET"]).with_name("tmux.sock")), "kill-server"],
                        env=env, capture_output=True, check=False)
         if attached:
             attached.close()
@@ -468,15 +515,21 @@ def test_race_and_shell(env, folder):
         term.close()
 
     shell = terminal(env, repo, "--task", "shell", "--agent", "shell")
+    pid_file = Path(env["SPLAY_STATE_DIR"], "job.pid")
     try:
         shell.wait(lambda text: re.search(r"[#$] *$", text, re.MULTILINE) is not None)
         shell.press(b"printf '\\x53PLAY_REAL_SHELL\\n'\r", has("│SPLAY_REAL_SHELL"))
         shell.press(b"sleep 30\r", has("sleep 30"))
         shell.press(b"\x03", has("^C"))
+        job = "process.on('SIGHUP',()=>{}); require('fs').writeFileSync(process.argv[1],String(process.pid)); setInterval(()=>{},1000);"
+        os.write(shell.master, (shlex.join(["node", "-e", job, str(pid_file)]) + " &\r").encode())
+        job_pid = until(lambda: pid_file.exists() and int(pid_file.read_text() or "0"))
+        assert os.getpgid(job_pid) == job_pid, "Bash did not put the background job in a separate process group"
         shell.recover()
     finally:
         shell.close()
     print("Parallel interactive race, background bell and permission dialog, and actual Bash input and interrupt passed")
+    return job_pid
 
 
 def test_live_turns(env, folder):
@@ -484,11 +537,12 @@ def test_live_turns(env, folder):
     term = terminal(env, repo, "--agent", "codex")
     try:
         term.wait(has("Native codex"))
-        assert "Ctrl+↑↓ Z" in term.screen.text() and "Ctrl+B menu" in term.screen.text()
+        modifier = "Alt" if sys.platform == "darwin" else "Ctrl"
+        assert f"{modifier}+↑↓ Z" in term.screen.text() and "Ctrl+B menu" in term.screen.text()
         for expected, prompt in enumerate(("hello there", "long proof", "add fib"), start=1):
             term.press(f"ask {prompt}\r".encode(), has(f"Live reply {prompt}"))
             until(lambda: task_tip(env, repo)["depth"] == expected)
-        term.press(CTRL_UP, lambda text: "[Z3: add fib" in text and "Archived codex answer to add fib with code" in text
+        term.press(ALT_UP, lambda text: "[Z3: add fib" in text and "Archived codex answer to add fib with code" in text
                    and "+export const fib" in text)
         term.press(b"d", lambda text: "+export const fib" in text and "Archived codex answer" not in text)
         term.press(b"d", has("Archived codex answer"))
@@ -496,11 +550,12 @@ def test_live_turns(env, folder):
                    and "hello there" in text and "add fib" not in text)
         term.press(b"\x1b[6~", has("Proof row 52"))
         top = next(line.rsplit("│", 1)[-1].strip() for line in term.screen.text().splitlines() if "Proof row " in line)
-        term.press(CTRL_UP, has("Archived codex answer to hello there"))
-        term.press(CTRL_DOWN, lambda text: "[Z2: long proof]" in text and top in text and "Proof row 52" in text)
+        term.press(SHIFT_UP, has("Archived codex answer to hello there"))
+        term.press(SHIFT_DOWN, lambda text: "[Z2: long proof]" in text and top in text and "Proof row 52" in text)
         term.press(ALT_WHEEL_DOWN, has("Archived codex answer to add fib"))
-        term.press(CTRL_DOWN, has("Live reply add fib"))
-        term.press(CTRL_UP, has("[Z3: add fib"))
+        term.press(ALT_DOWN, has("Live reply add fib"))
+        os.write(term.master, b"\x1b\x1b")
+        term.press(b"OA", has("[Z3: add fib"))
         term.press(CTRL_UP, has("[Z2: long proof]"))
         term.press(CTRL_UP, has("[Z1: hello there]"))
         term.press(b"b", has("Start a fork at Z1"))
@@ -511,8 +566,8 @@ def test_live_turns(env, folder):
         assert not Path(fork["path"], "fib.js").exists()
         term.press(CTRL_LEFT, has("Live reply add fib"))
         term.press(CTRL_UP, has("[Z3: add fib"))
-        term.press(CTRL_RIGHT, has("[Z1: hello there]"))
-        term.press(CTRL_LEFT, has("[Z3: add fib"))
+        term.press(SHIFT_RIGHT, has("[Z1: hello there]"))
+        term.press(SHIFT_LEFT, has("[Z3: add fib"))
         term.press(b"\x1b", has("Live reply add fib"))
         term.press(CTRL_RIGHT, has("Native agy"))
         term.press(b"ask convergence theorem\r", has("Live reply convergence theorem"))
@@ -537,7 +592,7 @@ def test_live_turns(env, folder):
         claude.recover()
     finally:
         claude.close()
-    print("Main-pane Z passed native Codex, agy, Claude, terminal fallback, exact Y and X depth, inline diff and a historical fork")
+    print("Main-pane Z passed native Codex, agy, Claude, Option/Shift keys, Alt+wheel, exact Y and X depth, and a historical fork")
 
 
 def test_color_and_spaces(env, folder):
@@ -604,7 +659,7 @@ def test_color_and_spaces(env, folder):
     print("Truecolor and attributes survived live PTY and history. OSC 52, code-only scrub, branch naming and W restoration passed.")
 
 
-def test_activation(env, folder):
+def test_activation(env, folder, shell_job):
     repo = make_repo(env, folder, "activation")
     term = terminal(env, repo, "--agent", "codex")
     try:
@@ -616,6 +671,12 @@ def test_activation(env, folder):
     linked = shutil.which("splay", path=env["PATH"])
     launcher = [linked] if linked and Path(linked).resolve() == SPLAY.resolve() else ["node", str(SPLAY)]
     command(env, *launcher, "--shutdown")
+
+    def job_stopped():
+        result = subprocess.run(["ps", "-p", str(shell_job), "-o", "state="], capture_output=True, text=True, check=False)
+        return result.returncode != 0 or result.stdout.lstrip().startswith("Z")
+
+    until(job_stopped)
     reopened = terminal(env, repo)
     try:
         reopened.wait(lambda text: "Native codex" in text and "● LIVE" in text)
@@ -624,7 +685,7 @@ def test_activation(env, folder):
         reopened.recover()
     finally:
         reopened.close()
-    print("splay --shutdown followed by splay activated the rebuilt daemon and recovered a prior pure Q&A")
+    print("Shutdown reaped a detached pane's separate job group, and restart recovered a prior Q&A")
 
 
 def benchmark(env, info):
@@ -741,9 +802,10 @@ def main():
     parser.add_argument("--live", choices=("codex", "agy", "claude"), nargs="+")
     args = parser.parse_args()
     mode = "benchmark" if args.benchmark else "test"
-    with tempfile.TemporaryDirectory(prefix=".splay-test-", dir=ROOT) as folder, tempfile.TemporaryDirectory(prefix="splay-") as state:
-        env = dict(os.environ, SPLAY_STATE_DIR=state, TERM="xterm-256color")
-        env.pop("SPLAY_SOCKET", None)
+    with (tempfile.TemporaryDirectory(prefix=".splay-test-", dir=ROOT) as folder,
+          tempfile.TemporaryDirectory(prefix="splay-") as state,
+          tempfile.TemporaryDirectory(prefix="splay-test-", dir="/tmp") as sockets):
+        env = dict(os.environ, SPLAY_STATE_DIR=state, SPLAY_SOCKET=str(Path(sockets, "splay.sock")), TERM="xterm-256color")
         env.pop("TMUX", None)
         if not args.live:
             bins = Path(state, "bin")
@@ -762,22 +824,23 @@ def main():
             else:
                 info = json.loads(command(env, "node", str(ROOT / "test/fixture.cjs"), folder, state, mode))
                 command(dict(env, PATH="/usr/bin:/bin", NO_COLOR="1", FORCE_COLOR="0", LC_ALL="C"),
-                        "node", str(SPLAY), "--worktree", info["repos"][0]["directory"])
+                        shutil.which("node"), str(SPLAY), "--worktree", info["repos"][0]["directory"])
                 if args.benchmark:
                     benchmark(env, info)
                 else:
+                    test_daemon_lock(env)
                     test_input_and_resize(env, info)
                     test_recovery(env, info)
                     test_tmux(env, info)
                     test_git_drawer(env, folder)
-                    test_race_and_shell(env, folder)
+                    shell_job = test_race_and_shell(env, folder)
                     test_live_turns(env, folder)
                     test_color_and_spaces(env, folder)
-                    test_activation(env, folder)
+                    test_activation(env, folder, shell_job)
         finally:
-            if Path(state, "splay.sock").exists():
+            if Path(env["SPLAY_SOCKET"]).exists():
                 rpc(env, "shutdown")
-                until(lambda: not Path(state, "splay.sock").exists())
+                until(lambda: not Path(env["SPLAY_SOCKET"]).exists())
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ const pureAscii = /^[\x20-\x7e]*$/;
 const pasteEnd = esc + "[201~";
 
 async function guardTTY(): Promise<ChildProcess> {
+  // BSD and GNU stty both accept the terminal on stdin.
   const saved = execFileSync("stty", ["-g"], { stdio: [0, "pipe", "ignore"], encoding: "utf8" }).trim();
   const guard = spawn("/bin/sh", ["-c", recovery, "splay-tty-guard", saved, reset], {
     detached: true,
@@ -76,7 +77,7 @@ export class TerminalScreen {
 
       let token: string | undefined;
       if (this.buffered.startsWith(esc)) {
-        const doubleEscapeArrow = /^\x1b\x1b(?:\[|O)([CD])/.exec(this.buffered);
+        const doubleEscapeArrow = /^\x1b\x1b(?:\[|O)([ABCD])/.exec(this.buffered);
         if (doubleEscapeArrow) {
           this.buffered = this.buffered.slice(doubleEscapeArrow[0].length);
           this.onKey(esc + "[1;3" + doubleEscapeArrow[1]);
@@ -84,13 +85,16 @@ export class TerminalScreen {
         }
         if (this.buffered.startsWith(esc + "[")) token = /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(this.buffered)?.[0];
         else if (this.buffered.startsWith(esc + "O")) token = /^\x1bO[ -~]/.exec(this.buffered)?.[0];
-        else if (this.buffered.startsWith(esc + esc)) token = esc;
+        else if (this.buffered.startsWith(esc + esc) && !/^\x1b\x1b(?:\[|O)?$/.test(this.buffered)) token = esc;
         else token = /^\x1b[^\x1b]/u.exec(this.buffered)?.[0];
         if (!token) {
           this.escapeTimer = setTimeout(() => {
             const remaining = this.buffered;
             this.buffered = "";
-            this.onKey(remaining);
+            if (remaining === esc + esc) {
+              this.onKey(esc);
+              this.onKey(esc);
+            } else this.onKey(remaining);
           }, 22);
           return;
         }

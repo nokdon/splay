@@ -2,11 +2,11 @@
 
 ## 1. Architecture
 
-Splay is a Linux terminal multiplexer for local coding agents and shells. Each managed branch runs the real interactive `codex`, `agy`, `claude`, or attaching client's `$SHELL` in a PTY rooted in its isolated Git worktree. The CLI owns its screen, input, slash commands, authentication, and permission prompts.
+Splay is a macOS and Linux terminal multiplexer for local coding agents and shells. Each managed branch runs the real interactive `codex`, `agy`, `claude`, or attaching client's `$SHELL` in a PTY rooted in its isolated Git worktree. The CLI owns its screen, input, slash commands, authentication, and permission prompts.
 
 The auto-started `splayd` owns the PTYs and their terminal buffers. It uses `node-pty` for the process and window size and headless xterm for terminal emulation. The thin compiled JavaScript client talks over the private Unix socket, sends input and viewport changes, and paints the terminal cells. Detaching, closing the outer terminal, or killing a client leaves the sessions and their screens in the daemon. An explicit daemon shutdown stops them. The out-of-process TTY guard restores the enclosing terminal even when the client receives SIGKILL.
 
-Keep the SQLite WAL DAG, scratch indexes, private `refs/splay/*` checkpoint refs, same-mount worktrees, CoW hydration, crash journal, and conflict-checked Apply and Export. Existing repository, branch, and checkpoint records remain usable. Existing clients of the headless agent RPCs can continue using them.
+Keep the SQLite WAL DAG, scratch indexes, private `refs/splay/*` checkpoint refs, same-filesystem worktrees, CoW hydration, crash journal, and conflict-checked Apply and Export. A dedicated SQLite lock protects each state directory from concurrent daemons. Socket paths fit within 90 bytes, with a private short directory for long default paths. Existing repository, branch, and checkpoint records remain usable. Existing clients of the headless agent RPCs can continue using them.
 
 ## 2. Layout
 
@@ -20,7 +20,7 @@ PTY activity is inferred from output, idle time, and bells. The active branch ca
 
 Create a detached sibling worktree at the selected checkpoint and start the chosen interactive program. The new tab action uses the branch tip. A parallel race creates separate siblings at the same checkpoint and can give them the same initial prompt. Discovery uses the attaching client's PATH and standard user bin directories. Codex launches with workspace-write and inherits a source repo's verified trust grant for its managed worktree. Existing logins and native permission prompts remain in effect.
 
-Each managed worktree is watched for edits. After changes settle, Splay records an immutable checkpoint when the content differs from its tip. Manual checkpoints are also available. Checkpoints include untracked, non-ignored files via a scratch Git index. Source HEAD, branches, and staging remain intact. Private refs keep checkpoints reachable through Git GC. Worktrees stay on the source mount so Btrfs can use reflinks; dependency directories are skipped when safe CoW hydration is unavailable, with full copy opt-in.
+Each managed worktree is watched for edits. After changes settle, Splay records an immutable checkpoint when the content differs from its tip. Manual checkpoints are also available. Checkpoints include untracked, non-ignored files via a scratch Git index. Source HEAD, branches, and staging remain intact. Private refs keep checkpoints reachable through Git GC. Worktrees stay on the source filesystem to use APFS clones on macOS or reflinks on Linux. Full dependency copies are opt-in.
 
 The daemon indexes prompts and replies from the managed Codex, Antigravity, and Claude sessions using their native local records and terminal output anchors. Each completed turn owns an immutable checkpoint even when the tree is identical to its parent. Live input and output remain in the native PTY. Historical turns occupy the main pane with stacked headers, an isolated formatted reply, and any inline diff. Scroll positions are independent per turn, and X navigation retains the requested Z depth across shorter branches.
 
@@ -33,7 +33,8 @@ With the terminal focused, normal typing, arrows, slash commands, Escape, and Ct
 | Input | Action |
 | --- | --- |
 | Ctrl+Left / Ctrl+Right or Alt+Left / Alt+Right | Switch sibling worktrees |
-| Ctrl+Up / Ctrl+Down or Alt+wheel | Review turns in the main pane |
+| Ctrl+Up / Ctrl+Down, Alt+Up / Alt+Down, or Alt+wheel | Review turns in the main pane |
+| Shift+arrows in history or the drawer | Navigate turns and branches while Splay has focus |
 | Ctrl+G or Diffs badge | Toggle the checkpoint drawer |
 | Ctrl+B or menu | Open Splay's action menu |
 | Ctrl+B, then w | Fuzzy-find a space, repository, or task |
@@ -51,5 +52,5 @@ The action menu includes Fork Worktree, New Agent Tab, Parallel Race Worktrees, 
 ## 5. Performance and Verification
 
 - Emulate the full terminal stream in the daemon, preserving RGB, indexed colors, and attributes in managed panes and captured turn text. Batch screen updates to at most 60 Hz and paint changed cells with DEC 2026 synchronized output where supported. Render visible diff rows with line-number gutters and syntax highlighting prepared off the input loop.
-- Verify typed input, raw terminal controls, truecolor, mouse and wheel, right-edge rendering after resize, exact reattach, and simultaneous worktrees against a real Linux PTY. Check pure questions, editable turns, and historical forks for each supported native record format.
-- Retain the Git isolation, Btrfs reflink, Git GC, journal recovery, Apply and Export, and SIGKILL TTY guard checks. Benchmark PTY branch switching and Z navigation on the 600-checkpoint fixture against the 16 ms target.
+- Verify typed input, raw terminal controls, truecolor, mouse and wheel, right-edge rendering after resize, exact reattach, and simultaneous worktrees against real PTYs on Linux and both macOS architectures. Check pure questions, editable turns, and historical forks for each supported native record format.
+- Retain the Git isolation, APFS clone, Btrfs reflink, Git GC, journal recovery, Apply and Export, and SIGKILL TTY guard checks. Benchmark PTY branch switching and Z navigation on the 600-checkpoint fixture against the 16 ms target.

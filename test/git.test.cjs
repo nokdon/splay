@@ -67,7 +67,7 @@ test("captures the dirty checkout without changing its HEAD or index, and forks 
   const firstPatch = await engine.patch(initial.id);
   assert.match(await readFile(firstPatch.path, "utf8"), /\+const value = 'working';/);
 
-  assert.equal(await gitOps.mountId(main.path), await gitOps.mountId(repo));
+  assert.equal(await gitOps.deviceId(main.path), await gitOps.deviceId(repo));
   assert.ok(main.path.startsWith(path(".git/splay-worktrees/")));
   const hydrated = join(main.path, "node_modules", "data");
   if (existsSync(hydrated)) {
@@ -83,8 +83,8 @@ test("captures the dirty checkout without changing its HEAD or index, and forks 
 
   const [left, right] = await Promise.all([engine.fork(initial.id, main.id), engine.fork(initial.id, main.id)]);
   assert.notEqual(left.path, right.path);
-  assert.equal(await gitOps.mountId(left.path), await gitOps.mountId(repo));
-  assert.equal(await gitOps.mountId(right.path), await gitOps.mountId(repo));
+  assert.equal(await gitOps.deviceId(left.path), await gitOps.deviceId(repo));
+  assert.equal(await gitOps.deviceId(right.path), await gitOps.deviceId(repo));
   assert.equal(git(left.path, "rev-parse", "HEAD"), initial.oid);
   assert.equal(git(right.path, "rev-parse", "HEAD"), initial.oid);
   await Promise.all([
@@ -141,13 +141,13 @@ test("finds a same-mount pool with cross-mount Git metadata and skips cross-moun
   const external = await mkdtemp(join(tmpdir(), "splay-git-"));
   const { repo, engine } = await fresh(t, join(external, "git"));
   t.after(() => rm(external, { force: true, recursive: true }));
-  if (await gitOps.mountId(repo) === await gitOps.mountId(external)) {
+  if (await gitOps.deviceId(repo) === await gitOps.deviceId(external)) {
     t.skip("fixture needs a second mount");
     return;
   }
   const workspace = await engine.attach(repo);
   const worktree = engine.store.branch(workspace.mainBranchId).path;
-  assert.equal(await gitOps.mountId(worktree), await gitOps.mountId(repo));
+  assert.equal(await gitOps.deviceId(worktree), await gitOps.deviceId(repo));
   assert.ok(!worktree.startsWith(external));
   await mkdir(join(repo, "node_modules"));
   await writeFile(join(repo, "node_modules", "data"), "original");
@@ -160,6 +160,22 @@ test("finds a same-mount pool with cross-mount Git metadata and skips cross-moun
   await gitOps.hydrate(repo, external, true);
   await writeFile(join(external, "node_modules", "data"), "edited");
   assert.equal(await readFile(join(repo, "node_modules", "data"), "utf8"), "original");
+});
+
+test("hydrates an independent same-volume APFS clone by default", { skip: process.platform !== "darwin" }, async t => {
+  const { repo, engine } = await fresh(t);
+  const dependencies = join(repo, "node_modules");
+  await mkdir(join(dependencies, ".bin"), { recursive: true });
+  await writeFile(join(dependencies, "data"), "original", { mode: 0o755 });
+  await symlink("../data", join(dependencies, ".bin", "fixture"));
+  const workspace = await engine.attach(repo);
+  const worktree = engine.store.branch(workspace.mainBranchId).path;
+  const clone = join(worktree, "node_modules", ".bin", "fixture");
+  assert.equal(await gitOps.deviceId(repo), await gitOps.deviceId(worktree));
+  assert.equal(await readFile(clone, "utf8"), "original");
+  assert.equal((await stat(clone)).mode & 0o777, 0o755);
+  await writeFile(clone, "edited");
+  assert.equal(await readFile(join(dependencies, "data"), "utf8"), "original");
 });
 
 test("applies binary files, deletions and mode changes while preserving the original index", async t => {

@@ -3,7 +3,7 @@ import { open } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { prepareRuntime, runtime, type Runtime } from "./runtime";
+import { prepareRuntime, type Runtime } from "./runtime";
 import type { PaneFrame, PaneInfo, RequestMap } from "./types";
 
 type Method = keyof RequestMap;
@@ -127,24 +127,23 @@ async function launch(paths: Runtime): Promise<void> {
 }
 
 export async function connectOrStart(): Promise<Client> {
-  const paths = runtime();
+  const paths = await prepareRuntime();
   try {
     return await Client.connect(paths.socket);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "ENOENT" && code !== "ECONNREFUSED") throw error;
   }
-  const prepared = await prepareRuntime(paths);
-  await launch(prepared);
+  await launch(paths);
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
     try {
-      return await Client.connect(prepared.socket);
+      return await Client.connect(paths.socket);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "ENOENT" && code !== "ECONNREFUSED") throw error;
       await delay(12);
     }
   }
-  throw new Error(`Splay daemon startup timed out. See ${join(prepared.state, "daemon.log")}`);
+  throw new Error(`Splay daemon startup timed out. See ${join(paths.state, "daemon.log")}`);
 }

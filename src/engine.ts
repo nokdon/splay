@@ -131,7 +131,7 @@ export class Engine {
         });
         if (info) {
           if (!info.isDirectory() || await realpath(entry.path) !== entry.path ||
-              await git.mountId(entry.path) !== await git.mountId(entry.repo.root)) {
+              await git.deviceId(entry.path) !== await git.deviceId(entry.repo.root)) {
             throw new Error("The managed worktree path changed before cleanup");
           }
           if ((entry.pruneTree && await git.workingTree(entry.path, this.scratch) !== entry.pruneTree) ||

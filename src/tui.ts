@@ -545,7 +545,8 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       addHit(7, bottom, inner - 7, actionMenu);
       if (hints) {
         const style = mutedFg + ";" + sidebarBg;
-        rows[height - 2] = fit([cells(" Ctrl+↑↓ Z · Ctrl+←→ X", style)], inner, style);
+        const modifier = process.platform === "darwin" ? "Alt" : "Ctrl";
+        rows[height - 2] = fit([cells(` ${modifier}+↑↓ Z · ${modifier}+←→ X`, style)], inner, style);
         rows[height - 1] = fit([cells(" Ctrl+B menu  ⇧↑↓ W", style)], inner, style);
       }
     }
@@ -1136,9 +1137,12 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
         const workspace = nav.tasks()[index];
         if (workspace) { switchSpace(workspace.id); return; }
       }
-      const arrow = /^\x1b\[(?:1;[35]|)[CD]$/.exec(data);
-      if (arrow && data.length > 3) { stepBranch(data.endsWith("D") ? -1 : 1); return; }
-      if (!overlay && /^\x1b\[(?:1;)?5[AB]$/.test(data)) { stepHistory(data.endsWith("A") ? -1 : 1); return; }
+      const arrow = /^\x1b\[(?:1;)?([2359])([ABCD])$/.exec(data);
+      if (arrow && (arrow[1] !== "2" || (!overlay && (history || drawer)))) {
+        const direction = arrow[2];
+        if (direction === "D" || direction === "C") { stepBranch(direction === "D" ? -1 : 1); return; }
+        if (!overlay) { stepHistory(direction === "A" ? -1 : 1); return; }
+      }
     }
     if (overlay) { handleOverlay(data, paste); return; }
     if (drawer) {

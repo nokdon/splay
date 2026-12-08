@@ -172,6 +172,11 @@ process.stdin.on("data", chunk => {
       buffered = buffered.slice(3);
       continue;
     }
+    if (buffered.startsWith("\x1b[1;2A")) {
+      report("Shift Arrow Up");
+      buffered = buffered.slice(6);
+      continue;
+    }
     const char = buffered[0];
     buffered = buffered.slice(1);
     if (char === "\r") submit();

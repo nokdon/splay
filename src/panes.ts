@@ -59,7 +59,7 @@ export class Panes {
       }
       if (!/utf-?8/i.test(environment.LC_ALL || environment.LC_CTYPE || environment.LANG || "")) {
         delete environment.LC_ALL;
-        environment.LC_CTYPE = "C.UTF-8";
+        environment.LC_CTYPE = process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8";
       }
       if (client.codexHome) environment.CODEX_HOME = client.codexHome;
       if (client.claudeHome) environment.CLAUDE_CONFIG_DIR = client.claudeHome;

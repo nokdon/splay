@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { constants, createWriteStream } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, opendir, readFile, readlink, realpath, rename, rm, rmdir } from "node:fs/promises";
+import { createWriteStream } from "node:fs";
+import { lstat, mkdir, mkdtemp, opendir, readlink, realpath, rename, rm, rmdir, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import type { DiffStat, Repository } from "./types";
@@ -37,26 +37,18 @@ function git(root: string, args: string[], env?: NodeJS.ProcessEnv, input?: Buff
   return execute("git", [...gitArgs, ...args], root, gitEnv(env), input);
 }
 
-export async function mountId(path: string): Promise<string> {
-  const directory = await open(path, constants.O_RDONLY | constants.O_DIRECTORY);
-  try {
-    const fdInfo = await readFile(`/proc/self/fdinfo/${directory.fd}`, "utf8");
-    const id = /^mnt_id:\s+(\d+)$/m.exec(fdInfo)?.[1];
-    if (!id) throw new Error(`Cannot determine Linux mount for ${path}`);
-    return id;
-  } finally {
-    await directory.close();
-  }
+export async function deviceId(path: string): Promise<bigint> {
+  return (await stat(path, { bigint: true })).dev;
 }
 
 export async function inspectRepository(directory: string): Promise<Repository> {
   const root = await realpath((await git(directory, ["rev-parse", "--show-toplevel"])).toString().replace(/\n$/, ""));
   const gitDir = await realpath((await git(root, ["rev-parse", "--absolute-git-dir"])).toString().replace(/\n$/, ""));
-  const sourceMount = await mountId(root);
-  if (sourceMount === await mountId(gitDir) && (gitDir === join(root, ".git") || !gitDir.startsWith(root + "/"))) {
+  const sourceDevice = await deviceId(root);
+  if (sourceDevice === await deviceId(gitDir) && (gitDir === join(root, ".git") || !gitDir.startsWith(root + "/"))) {
     return { root, gitDir, pool: join(gitDir, "splay-worktrees") };
   }
-  if (sourceMount === await mountId(dirname(root)) && dirname(root) !== root) {
+  if (sourceDevice === await deviceId(dirname(root)) && dirname(root) !== root) {
     const name = ".splay-worktrees-" + createHash("sha256").update(root).digest("hex").slice(0, 12);
     return { root, gitDir, pool: join(dirname(root), name) };
   }
@@ -256,7 +248,7 @@ async function checkedPool(repo: Repository, create: boolean): Promise<boolean> 
   });
   if (!pool) return false;
   if (!pool.isDirectory() || repo.pool !== await realpath(repo.pool) ||
-      await mountId(repo.pool) !== await mountId(repo.root)) {
+      await deviceId(repo.pool) !== await deviceId(repo.root)) {
     throw new Error(`Managed worktree pool must be a directory on the repository mount: ${repo.pool}`);
   }
   return true;
@@ -272,7 +264,7 @@ export async function addWorktree(repo: Repository, path: string, oid: string): 
   managedPath(repo, path);
   await checkedPool(repo, true);
   await git(repo.root, ["worktree", "add", "--detach", "--", path, oid]);
-  if (await mountId(path) !== await mountId(repo.root)) {
+  if (await deviceId(path) !== await deviceId(repo.root)) {
     throw new Error(`Managed worktree is on a different mount: ${path}`);
   }
 }
@@ -284,7 +276,7 @@ export async function removeWorktree(repo: Repository, path: string): Promise<vo
     if (error.code !== "ENOENT") throw error;
     return null;
   });
-  if (entry && (!entry.isDirectory() || await mountId(path) !== await mountId(repo.root))) {
+  if (entry && (!entry.isDirectory() || await deviceId(path) !== await deviceId(repo.root))) {
     throw new Error(`Refusing to remove a changed managed worktree path: ${path}`);
   }
   const registered = (await git(repo.root, ["worktree", "list", "--porcelain", "-z"]))
@@ -301,6 +293,17 @@ export async function removeWorktree(repo: Repository, path: string): Promise<vo
 
 const cannotReflink = /Operation not supported|Invalid cross-device link|Function not implemented|Inappropriate ioctl|Invalid argument/;
 
+async function apfsVolume(worktree: string, device: bigint): Promise<{ root: string; mounts: string[] } | undefined> {
+  const output = await execute("/sbin/mount", [], worktree, { ...process.env, LC_ALL: "C" }).catch(() => undefined);
+  if (!output) return;
+  const mounts = [...output.toString().matchAll(/^.+? on (.+) \(([^,)]+)[,)].*$/gm)];
+  for (const [, path, filesystem] of mounts) {
+    if (filesystem === "apfs" && await deviceId(path).catch(() => undefined) === device) {
+      return { root: path, mounts: mounts.map(([, mount]) => mount) };
+    }
+  }
+}
+
 async function relocatable(copy: string, target: string, worktree: string): Promise<boolean> {
   for await (const entry of await opendir(copy, { recursive: true })) {
     if (!entry.isSymbolicLink()) continue;
@@ -312,10 +315,14 @@ async function relocatable(copy: string, target: string, worktree: string): Prom
 }
 
 export async function hydrate(source: string, worktree: string, allowFullCopy = false): Promise<void> {
+  const darwin = process.platform === "darwin";
+  const device = await deviceId(worktree);
+  const env = { ...process.env, LC_ALL: "C" };
+  let volume: ReturnType<typeof apfsVolume> | undefined;
   for (const name of ["node_modules", ".venv"]) {
     const origin = join(source, name);
     const target = join(worktree, name);
-    const sourceInfo = await lstat(origin).catch((error: NodeJS.ErrnoException) => {
+    const sourceInfo = await lstat(origin, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
       return null;
     });
@@ -328,25 +335,31 @@ export async function hydrate(source: string, worktree: string, allowFullCopy = 
       if (error.code !== "ENOENT") throw error;
       return false;
     })) continue;
-    const sameMount = await mountId(origin) === await mountId(worktree);
-    if (!sameMount && !allowFullCopy) continue;
+    let clone = sourceInfo.dev === device;
+    if (darwin && clone) {
+      // BSD cp -c can fall back to a full copy. Limit automatic clones to one APFS volume.
+      const apfs = await (volume ??= apfsVolume(worktree, device));
+      clone = !!apfs && !apfs.mounts.some(path =>
+        path.startsWith(origin + "/") || path.startsWith(join(apfs.root, origin) + "/"));
+    }
+    if (!clone && !allowFullCopy) continue;
     const staging = await mkdtemp(join(worktree, ".splay-hydration-"));
     try {
       const copy = join(staging, name);
-      const copyWith = (policy: "always" | "never") => execute("cp", [
-        "-a", `--reflink=${policy}`, "--", origin, copy,
-      ], worktree, { ...process.env, LC_ALL: "C" });
-      if (sameMount) {
+      if (darwin) {
+        await execute("/bin/cp", [clone ? "-cRpPx" : "-RpP", origin, copy], worktree, env);
+      } else {
+        const copyWith = (policy: "always" | "never") => execute("cp", [
+          "-a", `--reflink=${policy}`, "--", origin, copy,
+        ], worktree, env);
         try {
-          await copyWith("always");
+          await copyWith(clone ? "always" : "never");
         } catch (error) {
-          if (!cannotReflink.test((error as Error).message)) throw error;
+          if (!clone || !cannotReflink.test((error as Error).message)) throw error;
           if (!allowFullCopy) continue;
           await rm(copy, { recursive: true, force: true });
           await copyWith("never");
         }
-      } else {
-        await copyWith("never");
       }
       if (await relocatable(copy, target, worktree)) await rename(copy, target);
     } finally {
