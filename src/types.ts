@@ -29,6 +29,7 @@ export interface AgentEnvironment {
   codexHome?: string;
   claudeHome?: string;
   agyHome?: string;
+  locale?: Partial<Record<"LANG" | "LC_ALL" | "LC_CTYPE", string>>;
 }
 
 export interface DiffStat {
@@ -51,6 +52,7 @@ export interface PaneInfo {
 
 // Each run has an explicit cell width and optional synthesized SGR parameters.
 export type CellRun = [text: string, width: number, sgr?: string];
+export interface StyledLine { text: string; cells: CellRun[] }
 export interface PaneCursor { x: number; y: number; shape: number }
 export interface PaneFrame extends PaneSize {
   branchId: string;
@@ -129,6 +131,7 @@ export interface Branch {
   forkTurnId: string;
   tipId: string;
   name: string;
+  nameSource?: "automatic" | "prompt" | "manual";
   path: string | null;
   status: BranchStatus;
   live?: LiveTurn;
@@ -164,6 +167,7 @@ export interface ViewState {
   offsets: Record<string, number>;
   lastChild: Record<string, string>;
   sidebar?: boolean;
+  spaceViews?: Record<string, { screen: "live" | "history" | "drawer"; mode: "full" | "diff" | "code" }>;
 }
 
 export interface Snapshot {
@@ -176,7 +180,7 @@ export interface Snapshot {
 
 export interface PatchSource {
   path: string;
-  kind: "diff" | "log" | "reply";
+  kind: "diff" | "log" | "reply" | "code";
   width?: number;
 }
 
@@ -206,10 +210,21 @@ export interface ExportResult {
   warning?: string;
 }
 
+export interface PrunePreview {
+  branches: { id: string; name: string }[];
+  checkpoints: number;
+  token: string;
+}
+
+export interface PruneResult { worktrees: number; checkpoints: number }
+
 export interface RequestMap {
-  attach: { params: { directory: string; name?: string; environment?: AgentEnvironment }; result: Workspace };
+  attach: { params: { directory: string; name?: string; environment?: AgentEnvironment; newTask?: boolean }; result: Workspace };
   snapshot: { params: null | { metadata: true }; result: Snapshot };
   fork: { params: { turnId: string; branchId: string; name?: string }; result: Branch };
+  rename: { params: { branchId: string; name: string }; result: Branch };
+  previewPrune: { params: { workspaceId: string; branchId: string }; result: PrunePreview };
+  prune: { params: { workspaceId: string; branchId: string; token: string }; result: PruneResult };
   checkpoint: { params: { branchId: string; label: string }; result: Turn };
   patch: { params: { turnId: string }; result: PatchSource };
   compare: { params: { from: string; to: string }; result: PatchSource };

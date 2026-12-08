@@ -1,6 +1,6 @@
 import { Worker } from "node:worker_threads";
 import { join } from "node:path";
-import type { Page, Span } from "./page-worker";
+import type { Page, RenderLine } from "./page-worker";
 import type { PatchSource, Turn } from "./types";
 import type { Client } from "./wire";
 
@@ -48,7 +48,7 @@ export class Pager {
     return this.totals.get(document.key);
   }
 
-  line(document: Document, index: number): Span[] | undefined {
+  line(document: Document, index: number): RenderLine | undefined {
     const start = Math.floor(index / pageSize) * pageSize;
     return this.pages.get(`${document.key}:${start}`)?.page.rows[index - start];
   }

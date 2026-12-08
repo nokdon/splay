@@ -249,3 +249,76 @@ test("keeps a winning worktree that has unrecorded edits after an apply", async 
   assert.equal(await readFile(join(repo, "code.js"), "utf8"), "winning edit\n");
   assert.equal(await readFile(join(branch.path, "keep.txt"), "utf8"), "new unrecorded data\n");
 });
+
+test("starts unrelated chats and names forks from the first prompt while preserving manual names", async t => {
+  const { repo, engine } = await fresh(t);
+  const main = await engine.attach(repo);
+  const another = await engine.attach(repo, undefined, true);
+  assert.notEqual(another.id, main.id);
+  assert.notEqual(another.rootTurnId, main.rootTurnId);
+  assert.notEqual(engine.store.branch(another.mainBranchId).path, engine.store.branch(main.mainBranchId).path);
+  await assert.rejects(engine.attach(repo, another.name, true), /unique chat name/);
+
+  const first = await engine.fork(main.rootTurnId, main.mainBranchId);
+  const second = await engine.fork(main.rootTurnId, main.mainBranchId);
+  await engine.nameFromPrompt(first.id, "Can you please explain numerical convergence?");
+  await engine.nameFromPrompt(second.id, "Explain numerical convergence.");
+  assert.equal(engine.store.branch(first.id).name, "explain-numerical-convergence");
+  assert.match(engine.store.branch(second.id).name, /^explain-numerical-convergence-[a-f0-9]{4}$/);
+  await engine.rename(first.id, "Proof review");
+  await engine.nameFromPrompt(first.id, "A later prompt");
+  assert.equal(engine.store.branch(first.id).name, "Proof review");
+  await assert.rejects(engine.rename(second.id, "Proof review"), /unique branch name/);
+});
+
+test("prunes empty forks and orphaned checkpoint refs without removing shared history or local work", async t => {
+  const { repo, engine } = await fresh(t);
+  const task = await engine.attach(repo);
+  const create = () => engine.fork(task.rootTurnId, task.mainBranchId);
+  const unused = await create();
+  const staged = await create();
+  await writeFile(join(staged.path, "code.js"), "staged content\n");
+  git(staged.path, "add", "code.js");
+  await writeFile(join(staged.path, "code.js"), "const value = 'original';\n");
+  const ignored = await create();
+  await writeFile(join(ignored.path, "ignored.txt"), "keep ignored notes\n");
+  const live = await create();
+  await engine.startPane(live.id, async () => ({ program: "shell", pane: null }));
+  const orphan = await create();
+  await writeFile(join(orphan.path, "code.js"), "archived content\n");
+  const orphanTip = await engine.checkpoint(orphan.id, "Archive");
+  await engine.deleteBranch(orphan.id);
+  const parent = await create();
+  await writeFile(join(parent.path, "code.js"), "shared content\n");
+  const shared = await engine.checkpoint(parent.id, "Shared");
+  const surviving = await engine.fork(shared.id, parent.id);
+  await engine.rename(surviving.id, "Shared live worktree");
+  await engine.deleteBranch(parent.id);
+  const orphanRef = gitOps.turnRef(task.id, orphanTip.id);
+  const sharedRef = gitOps.turnRef(task.id, shared.id);
+
+  engine.saveView({ workspaceId: task.id, positions: {
+    [task.id]: { branchId: surviving.id, turnId: shared.id, depth: shared.depth, forkTurnId: shared.id },
+  }, offsets: { ["reply:" + orphanTip.id]: 8, [shared.id]: 3 }, lastChild: {} });
+  const preview = await engine.previewPrune(task.id, task.mainBranchId);
+  assert.deepEqual(preview.branches.map(branch => branch.id), [unused.id]);
+  assert.equal(preview.checkpoints, 1);
+  await writeFile(join(unused.path, "new.txt"), "changed after preview\n");
+  await assert.rejects(engine.pruneUnused(task.id, task.mainBranchId, preview.token), /changed/);
+  assert.equal(git(repo, "rev-parse", orphanRef), orphanTip.oid);
+  await rm(join(unused.path, "new.txt"));
+  const next = await engine.previewPrune(task.id, task.mainBranchId);
+  assert.deepEqual(await engine.pruneUnused(task.id, task.mainBranchId, next.token), { worktrees: 1, checkpoints: 1 });
+  assert.equal(engine.store.turn(orphanTip.id), undefined);
+  assert.equal(engine.store.branch(orphan.id), undefined);
+  assert.equal(git(repo, "rev-parse", sharedRef), shared.oid);
+  assert.throws(() => git(repo, "show-ref", "--verify", orphanRef));
+  assert.equal(engine.snapshot().view.offsets["reply:" + orphanTip.id], undefined);
+  assert.equal(engine.snapshot().view.offsets[shared.id], 3);
+  assert.equal(git(staged.path, "show", ":code.js"), "staged content");
+  assert.equal(await readFile(join(ignored.path, "ignored.txt"), "utf8"), "keep ignored notes\n");
+  assert.equal(existsSync(unused.path), false);
+  assert.equal(existsSync(live.path), true);
+  assert.equal(existsSync(surviving.path), true);
+  engine.endPane(live.id);
+});

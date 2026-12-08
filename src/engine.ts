@@ -10,7 +10,7 @@ import { carryOver, makeAgentFiles, Transcript } from "./agents/transcript";
 import { Store, type JournalEntry } from "./store";
 import { WorktreeWatch } from "./worktree-watch";
 import type { DialogueCapture } from "./pane-history";
-import type { AgentEnvironment, AgentName, AgentSession, AgentTurn, ApplyPreview, ApplyResult, Approval, Branch, ExportResult, LiveTurn, PaneProgram, PatchSource, RaceEntry, Repository, Snapshot, Turn, ViewState, Workspace } from "./types";
+import type { AgentEnvironment, AgentName, AgentSession, AgentTurn, ApplyPreview, ApplyResult, Approval, Branch, ExportResult, LiveTurn, PaneProgram, PatchSource, PrunePreview, PruneResult, RaceEntry, Repository, Snapshot, Turn, ViewState, Workspace } from "./types";
 import { errorMessage } from "./types";
 
 interface Run {
@@ -42,6 +42,19 @@ function signalGroup(pid: number, signal: NodeJS.Signals): void {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
   }
+}
+
+const promptFillers = new Set("a an and are as at be by can could do for from have how i in is it just me of on or our please should that the this to use we what with would you your".split(" "));
+
+function validName(name: string): boolean {
+  return !!name && name.length <= 64 && !/[\x00-\x1f\x7f-\x9f]/.test(name);
+}
+
+interface PrunePlan {
+  preview: PrunePreview;
+  workspace: Workspace;
+  worktrees: { branch: Branch; oid: string }[];
+  orphaned: NonNullable<JournalEntry["pruned"]>;
 }
 
 export class Engine {
@@ -102,8 +115,16 @@ export class Engine {
   }
 
   private async reconcile(entry: JournalEntry): Promise<boolean> {
+    if (entry.pruned) {
+      await git.unpinCheckpoints(entry.repo, entry.pruned.workspaceId, entry.pruned.turns);
+      this.store.transaction(() => {
+        this.store.removePruned(entry.pruned!.branches, entry.pruned!.turns);
+        this.store.finish(entry.id);
+      });
+      return true;
+    }
     if (entry.path) {
-      if (entry.pruneTree) {
+      if (entry.pruneTree || entry.unusedAt) {
         const info = await lstat(entry.path).catch((error: NodeJS.ErrnoException) => {
           if (error.code !== "ENOENT") throw error;
           return null;
@@ -113,7 +134,8 @@ export class Engine {
               await git.mountId(entry.path) !== await git.mountId(entry.repo.root)) {
             throw new Error("The managed worktree path changed before cleanup");
           }
-          if (await git.workingTree(entry.path, this.scratch) !== entry.pruneTree) {
+          if ((entry.pruneTree && await git.workingTree(entry.path, this.scratch) !== entry.pruneTree) ||
+              (entry.unusedAt && !await git.unusedFork(entry.path, entry.unusedAt))) {
             this.store.finish(entry.id);
             return false;
           }
@@ -156,9 +178,20 @@ export class Engine {
     this.store.saveView(view);
   }
 
-  attach(directory: string, name = "main"): Promise<Workspace> {
+  attach(directory: string, requestedName?: string, newTask = false): Promise<Workspace> {
     return this.mutate(async () => {
       const repo = await git.inspectRepository(directory);
+      let name = requestedName ?? "main";
+      if (newTask) {
+        const names = this.store.taskNames(repo.root);
+        name = requestedName?.trim() ?? "";
+        if (!name) {
+          let sequence = 1;
+          while (names.has(`Chat ${sequence}`)) sequence++;
+          name = `Chat ${sequence}`;
+        }
+        if (!validName(name) || names.has(name)) throw new Error("Enter a unique chat name of up to 64 characters");
+      }
       const existing = this.store.findWorkspace(repo.root, name);
       if (existing) return existing;
 
@@ -203,7 +236,7 @@ export class Engine {
       if (from.workspaceId !== workspace.id) throw new Error("Branch and turn are from different workspaces");
       const names = this.store.branchNames(workspace.id);
       const requested = requestedName?.trim();
-      if (requested && (requested.length > 64 || /[\x00-\x1f\x7f-\x9f]/.test(requested) || names.has(requested))) {
+      if (requested && (!validName(requested) || names.has(requested))) {
         throw new Error("Use a unique branch name of up to 64 characters");
       }
       let sequence = 1;
@@ -213,6 +246,7 @@ export class Engine {
       const branch: Branch = {
         id, workspaceId: workspace.id, fromBranchId: this.store.forkContinuation(turnId) ?? fromBranchId,
         forkTurnId: turnId, tipId: turnId, name: requested || `fork-${sequence}`,
+        nameSource: requested ? "manual" : "automatic",
         path: join(workspace.pool, id), status: "done",
         changes: await git.diffStat(workspace, baseline.oid, turn.oid),
       };
@@ -228,6 +262,54 @@ export class Engine {
         this.watches?.add(branch.id, branch.path!);
         return branch;
       });
+    });
+  }
+
+  rename(branchId: string, value: string): Promise<Branch> {
+    return this.mutate(async () => {
+      const branch = required(this.store.branch(branchId), "Branch");
+      if (!branch.path) throw new Error("This branch has no worktree");
+      const name = value.trim();
+      if (!validName(name) || (name !== branch.name && this.store.branchNames(branch.workspaceId).has(name))) {
+        throw new Error("Enter a unique branch name of up to 64 characters");
+      }
+      const named: Branch = { ...branch, name, nameSource: "manual" };
+      this.store.putBranch(named);
+      this.changed();
+      return named;
+    });
+  }
+
+  private withPromptName(branch: Branch, prompt: string): Branch {
+    const automatic = branch.nameSource === "automatic" ||
+      (!branch.nameSource && /^fork(?:-\d+| [a-f\d]{6})$/.test(branch.name));
+    if (!branch.fromBranchId || !automatic) return branch;
+    const first = this.store.firstPrompt(branch.id) ?? prompt;
+    const words = first.normalize("NFKD").toLowerCase().replace(/\p{M}/gu, "").match(/[\p{L}\p{N}]+/gu) ?? [];
+    const meaningful = words.filter(word => !promptFillers.has(word));
+    const base = (meaningful.length ? meaningful : words).slice(0, 3).join("-").slice(0, 38).replace(/-+$/g, "");
+    if (!base) return branch;
+    const names = this.store.branchNames(branch.workspaceId);
+    names.delete(branch.name);
+    let name = base;
+    if (names.has(name)) {
+      const id = branch.id.replace(/-/g, "");
+      let length = 4;
+      while (names.has(name) && length <= id.length) name = `${base}-${id.slice(0, length++)}`;
+      let serial = 2;
+      while (names.has(name)) name = `${base}-${id.slice(0, 6)}-${serial++}`;
+    }
+    return { ...branch, name, nameSource: "prompt" };
+  }
+
+  nameFromPrompt(branchId: string, prompt: string): Promise<void> {
+    return this.mutate(async () => {
+      const branch = required(this.store.branch(branchId), "Branch");
+      const named = this.withPromptName(branch, prompt);
+      if (named !== branch) {
+        this.store.putBranch(named);
+        this.changed();
+      }
     });
   }
 
@@ -313,9 +395,9 @@ export class Engine {
         ? await git.treeOf(required(this.store.workspace(branch.workspaceId), "Workspace"),
           required(this.store.turn(branch.tipId), "Branch tip").oid)
         : undefined;
-      await writeFile(path, JSON.stringify({ prompt, reply: capture.reply }), { mode: 0o600 });
+      await writeFile(path, JSON.stringify({ prompt, reply: capture.reply, rendered: capture.rendered }), { mode: 0o600 });
       try {
-        return await this.recordCheckpoint(branch, prompt.replace(/\s+/gu, " ").trim().slice(0, 92), {
+        return await this.recordCheckpoint(this.withPromptName(branch, prompt), prompt.replace(/\s+/gu, " ").trim().slice(0, 92), {
           tree: recoveredTree, dialogue: { id, agent: capture.agent, path, at: capture.at },
         });
       } catch (error) {
@@ -408,7 +490,7 @@ export class Engine {
       const job: AgentJob = { controller: new AbortController(), completion: Promise.resolve(), permissions: new Map() };
       this.store.transaction(() => {
         if (native?.mode === "resume") this.store.putSessionAnchor(native.session, null);
-        this.store.putBranch({ ...branch, live, status: "running" });
+        this.store.putBranch({ ...this.withPromptName(branch, prompt), live, status: "running" });
       });
       if (lock) this.sessionLocks.add(lock);
       this.agentRuns.set(branchId, job);
@@ -566,10 +648,10 @@ export class Engine {
     });
   }
 
-  private async prune(branch: Branch, workspace: Workspace, pruneTree?: string): Promise<boolean> {
+  private async prune(branch: Branch, workspace: Workspace, pruneTree?: string, unusedAt?: string): Promise<boolean> {
     if (!branch.path) return false;
     const entry: JournalEntry = {
-      id: randomUUID(), mode: "delete", repo: workspace, path: branch.path, branchId: branch.id, pruneTree,
+      id: randomUUID(), mode: "delete", repo: workspace, path: branch.path, branchId: branch.id, pruneTree, unusedAt,
     };
     this.store.begin(entry);
     const pruned = await this.reconcile(entry);
@@ -578,6 +660,82 @@ export class Engine {
       this.changed();
     }
     return pruned;
+  }
+
+  private orphaned(workspace: Workspace, snapshot: Snapshot, removing: Set<string>): PrunePlan["orphaned"] {
+    const branches = new Map(snapshot.branches.filter(branch => branch.workspaceId === workspace.id)
+      .map(branch => [branch.id, branch]));
+    const turns = new Map(snapshot.turns.filter(turn => turn.workspaceId === workspace.id)
+      .map(turn => [turn.id, turn]));
+    const keptBranches = new Set<string>();
+    const keptTurns = new Set<string>();
+    const pending: (Branch | Turn | undefined)[] = [turns.get(workspace.rootTurnId), branches.get(workspace.mainBranchId)];
+    for (const branch of branches.values()) {
+      if (branch.path && !removing.has(branch.id)) pending.push(branch);
+    }
+    while (pending.length) {
+      const item = pending.pop();
+      if (!item) continue;
+      if ("tipId" in item) {
+        if (keptBranches.has(item.id)) continue;
+        keptBranches.add(item.id);
+        pending.push(turns.get(item.tipId), turns.get(item.forkTurnId));
+        if (item.fromBranchId) pending.push(branches.get(item.fromBranchId));
+      } else {
+        if (keptTurns.has(item.id)) continue;
+        keptTurns.add(item.id);
+        pending.push(branches.get(item.branchId));
+        if (item.parentId) pending.push(turns.get(item.parentId));
+      }
+    }
+    return {
+      workspaceId: workspace.id,
+      branches: [...branches.keys()].filter(id => !keptBranches.has(id)),
+      turns: [...turns.values()].filter(turn => !keptTurns.has(turn.id)).map(({ id, oid }) => ({ id, oid })),
+    };
+  }
+
+  private async planPrune(workspaceId: string, branchId: string): Promise<PrunePlan> {
+    const snapshot = this.snapshot(true);
+    const workspace = required(this.store.workspace(workspaceId), "Workspace");
+    const branch = required(this.store.branch(branchId), "Branch");
+    if (branch.workspaceId !== workspace.id) throw new Error("Branch is in a different space");
+    const active = new Set([branchId, workspace.mainBranchId, ...(Object.values(snapshot.view?.positions ?? {})
+      .map(position => position.branchId))]);
+    const worktrees: PrunePlan["worktrees"] = [];
+    for (const item of snapshot.branches) {
+      if (item.workspaceId !== workspaceId || !item.path || active.has(item.id) || item.tipId !== item.forkTurnId ||
+          this.interactive.has(item.id) || this.agentRuns.has(item.id) || this.runs.has(item.id)) continue;
+      const fork = required(this.store.turn(item.forkTurnId), "Fork checkpoint");
+      if (await git.unusedFork(item.path, fork.oid).catch(() => false)) worktrees.push({ branch: item, oid: fork.oid });
+    }
+    const orphaned = this.orphaned(workspace, snapshot, new Set(worktrees.map(({ branch }) => branch.id)));
+    const list = worktrees.map(({ branch: { id, name } }) => ({ id, name }));
+    const token = createHash("sha256").update(JSON.stringify({ list, orphaned })).digest("hex");
+    return { workspace, worktrees, orphaned, preview: { branches: list, checkpoints: orphaned.turns.length, token } };
+  }
+
+  previewPrune(workspaceId: string, branchId: string): Promise<PrunePreview> {
+    return this.mutate(async () => (await this.planPrune(workspaceId, branchId)).preview);
+  }
+
+  pruneUnused(workspaceId: string, branchId: string, token: string): Promise<PruneResult> {
+    return this.mutate(async () => {
+      const plan = await this.planPrune(workspaceId, branchId);
+      if (plan.preview.token !== token) throw new Error("The space changed. Review the prune preview again.");
+      let worktrees = 0;
+      for (const { branch, oid } of plan.worktrees) {
+        if (await this.prune(branch, plan.workspace, undefined, oid)) worktrees++;
+      }
+      const orphaned = this.orphaned(plan.workspace, this.snapshot(true), new Set());
+      if (orphaned.branches.length || orphaned.turns.length) {
+        const entry: JournalEntry = { mode: "prune", id: randomUUID(), repo: plan.workspace, pruned: orphaned };
+        this.store.begin(entry);
+        await this.reconcile(entry);
+        this.changed();
+      }
+      return { worktrees, checkpoints: orphaned.turns.length };
+    });
   }
 
   private winner(branchId: string, expected?: string): { branch: Branch; workspace: Workspace; baseline: Turn; tip: Turn } {

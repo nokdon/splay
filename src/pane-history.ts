@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
+import { paneStyle, sliceCells } from "./cells";
+import { cellWidth } from "./text";
 import type { NativeWatch } from "./native-turn-worker";
 import type { NativeEvent } from "./native-turns";
-import type { AgentName } from "./types";
+import type { AgentName, CellRun, StyledLine } from "./types";
 
 export interface DialogueCapture {
   agent: AgentName;
@@ -12,9 +14,10 @@ export interface DialogueCapture {
   reply: string;
   at: number;
   recovered?: boolean;
+  rendered?: StyledLine[];
 }
 
-export interface TerminalLine { text: string; wrapped: boolean }
+export interface TerminalLine { text: string; wrapped: boolean; runs?: () => CellRun[] }
 
 export class NativeTurnWatch {
   private worker?: Worker;
@@ -66,6 +69,7 @@ interface Draft {
   at: number;
   parts: Set<string>;
   terminalReply?: string;
+  rendered?: StyledLine[];
   recovered?: boolean;
 }
 
@@ -91,6 +95,7 @@ export class PaneHistory {
   private timer?: NodeJS.Timeout;
   private release?: NodeJS.Timeout;
   private finished = false;
+  private screen?: () => TerminalLine[];
 
   constructor(
     private readonly agent: AgentName,
@@ -98,12 +103,17 @@ export class PaneHistory {
     private readonly store: (capture: DialogueCapture) => void,
     initial?: string,
     private readonly recover = false,
+    private readonly onPrompt?: (prompt: string) => void,
   ) {
     if (initial) this.submit();
   }
 
   get observing(): boolean {
     return !this.finished && (!!this.draft || Date.now() <= this.expected);
+  }
+
+  setScreen(screen: () => TerminalLine[]): void {
+    this.screen = screen;
   }
 
   submit(): void {
@@ -120,6 +130,7 @@ export class PaneHistory {
     this.finishTurn();
     this.draft = { key, prompt: value, at, native, parts: new Set(), recovered };
     this.busy(true);
+    this.onPrompt?.(value);
   }
 
   private append(text: string): void {
@@ -155,8 +166,8 @@ export class PaneHistory {
     }
   }
 
-  observe(lines: TerminalLine[]): void {
-    if (!this.observing) return;
+  observe(lines: TerminalLine[], captureStyles = false): void {
+    if (!this.observing && !(captureStyles && this.draft)) return;
     // The posted prompt must have an assistant anchor after it. An echoed draft or a
     // credentials field is never enough to start a turn.
     for (let i = lines.length - 1; i >= 0; i--) {
@@ -167,6 +178,7 @@ export class PaneHistory {
       while (lines[from]?.wrapped) prompt += lines[from++].text.trimEnd();
       if (this.draft && comparable(prompt) !== comparable(this.draft.prompt)) continue;
       const response: string[] = [];
+      const styled: StyledLine[] = [];
       let ready = false;
       let busy = false;
       for (const line of lines.slice(from)) {
@@ -178,8 +190,19 @@ export class PaneHistory {
         if (busyLine.test(line.text)) { busy = true; continue; }
         if (footer.test(line.text)) continue;
         const answer = replyGlyph.exec(line.text);
-        if (answer) response.push(answer[1]);
-        else if (response.length) response.push(line.text);
+        const content = answer?.[1] ?? (response.length ? line.text : undefined);
+        if (content === undefined) continue;
+        if (line.wrapped && response.length) response[response.length - 1] += content;
+        else response.push(content);
+        if (captureStyles && line.runs) {
+          const prefix = cellWidth(line.text.slice(0, line.text.length - content.length));
+          const runs = sliceCells(line.runs(), prefix, prefix + cellWidth(content));
+          const previous = styled.at(-1);
+          if (previous && line.wrapped) {
+            previous.text += content;
+            previous.cells.push(...runs);
+          } else styled.push({ text: content, cells: runs });
+        }
       }
       const reply = response.join("\n").trimEnd();
       if (!reply && !busy && !this.draft) return;
@@ -189,9 +212,12 @@ export class PaneHistory {
         this.expected = 0;
       }
       const draft = this.draft!;
+      if (captureStyles) {
+        draft.rendered = styled.filter(row => row.cells.some(run => run[2] && run[2] !== paneStyle));
+      }
       if (draft.terminalReply !== reply || !ready || busy) clearTimeout(this.timer);
       draft.terminalReply = reply;
-      if (!busy && ready) {
+      if (!captureStyles && !busy && ready) {
         clearTimeout(this.timer);
         this.timer = setTimeout(() => {
           if (this.draft === draft) this.finishTurn();
@@ -205,6 +231,7 @@ export class PaneHistory {
     clearTimeout(this.timer);
     const draft = this.draft;
     if (!draft) return;
+    if (this.screen && !draft.recovered) this.observe(this.screen(), true);
     this.draft = undefined;
     this.expected = 0;
     this.seen.add(draft.key);
@@ -216,7 +243,7 @@ export class PaneHistory {
       pieces.push(part.slice(0, limit - length));
       length += part.length + 2;
     }
-    this.store({ agent: this.agent, key: draft.key, prompt: draft.prompt, recovered: draft.recovered,
+    this.store({ agent: this.agent, key: draft.key, prompt: draft.prompt, recovered: draft.recovered, rendered: draft.rendered,
       at: draft.at, reply: pieces.join("\n\n") || draft.terminalReply?.slice(0, limit) || "" });
     this.busy(false);
   }

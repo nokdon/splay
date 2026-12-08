@@ -128,10 +128,20 @@ export class TerminalScreen {
     return { width: process.stdout.columns || 80, height: process.stdout.rows || 24 };
   }
 
+  copy(text: string): void {
+    const bytes = Buffer.from(text);
+    if (!bytes.length) throw new Error("Nothing to copy in this view");
+    if (bytes.length > 74000) throw new Error("Selection exceeds the terminal clipboard limit");
+    process.stdout.write(`${esc}]52;c;${bytes.toString("base64")}\x07`);
+  }
+
   paint(rows: CellRun[][], cursor: PaneCursor | null = null, motion = false): void {
     if (!this.open || process.stdout.writableNeedDrain) return;
     const { width, height } = this.dimensions();
     let output = "";
+    let paintX = -1;
+    let paintY = -1;
+    let style = "";
     if (width !== this.width || height !== this.height) {
       this.width = width;
       this.height = height;
@@ -161,8 +171,21 @@ export class TerminalScreen {
           while (end > start && text[end - 1] === old[0][end - 1]) end--;
         }
         if (start < end) {
-          const content = text.slice(start, end).replace(/[\x00-\x1f\x7f-\x9f]/g, "");
-          output += move(x + start, y) + `\x1b[0;${sgr}m` + content;
+          const adjacent = x + start;
+          if (paintX !== adjacent || paintY !== y) output += move(adjacent, y);
+          if (style !== sgr) {
+            output += `\x1b[0;${sgr}m`;
+            style = sgr;
+          }
+          const content = start === 0 && end === text.length ? text : text.slice(start, end);
+          if (pureAscii.test(content)) {
+            output += content;
+            paintX = adjacent + content.length < width ? adjacent + content.length : -1;
+          } else {
+            output += content.replace(/[\x00-\x1f\x7f-\x9f]/g, "");
+            paintX = -1;
+          }
+          paintY = y;
         }
         x += length;
       }

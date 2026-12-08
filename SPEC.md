@@ -10,7 +10,7 @@ Keep the SQLite WAL DAG, scratch indexes, private `refs/splay/*` checkpoint refs
 
 ## 2. Layout
 
-The outer UI uses an opaque charcoal canvas, warm amber selection, and hairline dividers. A collapsible left sidebar shows attached **spaces** (repositories and tasks) above **branches** (managed worktrees). Branch rows show the human name, provider, activity dot, and net added and removed lines. Clicking a space or branch switches immediately. The footer has **+ new/fork** and **menu**.
+The outer UI uses an opaque espresso canvas, elevated panels, warm selection, and hairline dividers. The sidebar shows **spaces** above a **worktree tree**, with agent color, activity, and nonzero diff stats. The **+** menu separates **New Chat / Task** from **Fork Branch**. A new task has an independent root worktree and conversation. The coordinate pill shows the live terminal or the current Z turn and X branch.
 
 A single top bar above the pane shows sibling branch tabs and **+** on the left. On the right, a clickable badge shows the live branch checkpoint, file count, and diff stat. The rest of the pane is the active CLI's terminal. The PTY receives the inner pane's columns and rows, and changing size delivers SIGWINCH to the running application.
 
@@ -36,16 +36,20 @@ With the terminal focused, normal typing, arrows, slash commands, Escape, and Ct
 | Ctrl+Up / Ctrl+Down or Alt+wheel | Review turns in the main pane |
 | Ctrl+G or Diffs badge | Toggle the checkpoint drawer |
 | Ctrl+B or menu | Open Splay's action menu |
+| Ctrl+B, then w | Fuzzy-find a space, repository, or task |
+| Ctrl+Shift+Up / Ctrl+Shift+Down or Alt+1…9 | Cycle through spaces or select a sidebar slot, restoring that space's branch, turn, and scroll position |
 | Up / Down or j / k in drawer | Select a checkpoint |
 | d / m / e in drawer | Compare siblings / preview Apply / Export |
 | c / f in drawer | Record a checkpoint / fork selected checkpoint |
 | d / b in turn history | Toggle the diff / fork from this turn |
+| c in turn history | Toggle code-only scrub |
+| y in turn history or the drawer | Copy code, the diff, or the reply using OSC 52 |
 | Esc or past the newest turn | Return focus to the CLI |
 
 The action menu includes Fork Worktree, New Agent Tab, Parallel Race Worktrees, Diff and Checkpoints, Apply to Main, Export Branch, Switch Space or Repo, Toggle Sidebar, Detach, and Shutdown Daemon.
 
 ## 5. Performance and Verification
 
-- Emulate the full terminal stream in the daemon. Batch screen updates to at most 60 Hz and paint changed cells with DEC 2026 synchronized output where supported. Render the visible diff rows and syntax-highlight them off the input loop.
+- Emulate the full terminal stream in the daemon, preserving RGB, indexed colors, and attributes in managed panes and captured turn text. Batch screen updates to at most 60 Hz and paint changed cells with DEC 2026 synchronized output where supported. Render visible diff rows with line-number gutters and syntax highlighting prepared off the input loop.
 - Verify typed input, raw terminal controls, truecolor, mouse and wheel, right-edge rendering after resize, exact reattach, and simultaneous worktrees against a real Linux PTY. Check pure questions, editable turns, and historical forks for each supported native record format.
 - Retain the Git isolation, Btrfs reflink, Git GC, journal recovery, Apply and Export, and SIGKILL TTY guard checks. Benchmark PTY branch switching and Z navigation on the 600-checkpoint fixture against the 16 ms target.

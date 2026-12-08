@@ -8,7 +8,14 @@ const agent = basename(process.argv[1]);
 const args = process.argv.slice(2);
 if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("Missing controlling PTY");
 if (agent === "codex" && !args.includes("workspace-write")) throw new Error("Missing writable sandbox");
-if (process.env.SPLAY_MOCK_CHECK_PATH) execFileSync("splay-path-check");
+if (process.env.SPLAY_MOCK_CHECK_PATH) {
+  execFileSync("splay-path-check");
+  if (process.env.TERM !== "xterm-256color" || process.env.COLORTERM !== "truecolor" ||
+      process.env.NO_COLOR || process.env.FORCE_COLOR !== "3" ||
+      !/utf-?8/i.test(process.env.LC_ALL || process.env.LC_CTYPE || process.env.LANG || "")) {
+    throw new Error("Missing managed-pane color or UTF-8 capability");
+  }
+}
 const prompt = args.find(arg => arg.startsWith("--prompt-interactive="))?.split("=").slice(1).join("=")
   ?? (args.includes("--") ? args[args.indexOf("--") + 1] : "");
 let screen = "Ready";
@@ -54,6 +61,10 @@ function submit() {
   }
   if (submitted === "tick") setTimeout(() => report("Tick after detach"), 450);
   if (submitted === "bell") setTimeout(() => process.stdout.write("\x07"), 450);
+  if (submitted === "permission") {
+    report("Do you want to proceed?\r\n1. Yes, proceed\r\n2. No");
+    return;
+  }
   if (submitted === "cwd") return report("CWD " + process.cwd());
   report("Input " + submitted);
 }
@@ -92,15 +103,22 @@ function openNativeLog() {
 
 function question(value, native, age = 0) {
   const body = value.slice(value.indexOf(" ") + 1);
+  const styled = body === "color reply";
+  const emphasis = "\x1b[38:2::17:83:149;48:2::23:31:47;1;2;3;4:3;58:2::113:91:77;7;9m";
+  const indexed = "\x1b[38;5;112;48;5;234m";
   if (!age) {
-    screen = "Ready\r\n› " + body + "\r\n• " + (native ? "Live reply " : "Screen reply ") + body + "\r\n› ";
+    const reply = styled ? emphasis + "Exact RGB and modifiers\x1b[0m\r\n" + indexed + "Indexed colors\x1b[0m"
+      : (native ? "Live reply " : "Screen reply ") + body;
+    screen = "Ready\r\n› " + body + "\r\n• " + reply + "\r\n› ";
     paint();
   }
   if (!native) return;
   if (!nativePath) openNativeLog();
   const timestamp = new Date(Date.now() - age).toISOString();
-  const content = `Archived ${agent} answer to **${body}** with \`code\`\n\n` +
-    (body === "long proof" ? Array.from({ length: 60 }, (_, i) => `Proof row ${i + 1}`).join("\n") : "Finished.");
+  const content = styled ? "Exact RGB and modifiers\nIndexed colors"
+    : `Archived ${agent} answer to **${body}** with \`code\`\n\n` +
+    (body === "long proof" ? Array.from({ length: 60 }, (_, i) => `Proof row ${i + 1}`).join("\n")
+      : body === "sample code" ? "\`\`\`js\nconst evidence = 42;\n\`\`\`\nDone." : "Finished.");
   if (body === "add fib") writeFileSync("fib.js", "export const fib = (n) => n < 2 ? n : fib(n - 1) + fib(n - 2);\n");
   const id = String(ordinal++);
   if (agent === "codex") {

@@ -2,32 +2,66 @@ import { createReadStream } from "node:fs";
 import { open, readFile, stat } from "node:fs/promises";
 import { extname } from "node:path";
 import { parentPort } from "node:worker_threads";
-import type { PatchSource } from "./types";
+import { sliceCells } from "./cells";
+import { readDialogue, replyLines } from "./dialogue";
+import { palette, rgbSgr } from "./theme";
+import type { CellRun, PatchSource, StyledLine } from "./types";
 import { safeText, wrapLine } from "./text";
 
-export interface Token {
+interface Token {
   type: string;
   content: Token[] | Token | string;
 }
 
 export interface Span {
   text: string;
-  color?: number;
-  bold?: boolean;
-  prompt?: boolean;
+  sgr?: string;
+}
+
+type Tone = "prompt" | "addition" | "deletion" | "file" | "hunk" | "gutter";
+
+export interface RenderLine {
+  spans?: Span[];
+  cells?: CellRun[];
+  tone?: Tone;
+  old?: number;
+  next?: number;
 }
 
 export interface Page {
   start: number;
   total: number;
-  rows: Span[][];
+  rows: RenderLine[];
   size: number;
+}
+
+interface DiffLine {
+  tone?: Tone;
+  old?: number;
+  next?: number;
+  language?: string;
+}
+
+interface DiffIndex {
+  rows: DiffLine[];
+  old: number;
+  next: number;
+  remainingOld: number;
+  remainingNext: number;
+  language?: string;
 }
 
 interface Index {
   bytes: number;
   offsets: number[];
-  languages: { line: number; name: string | undefined }[];
+  diff?: DiffIndex;
+}
+
+interface ReplyRow {
+  text?: string;
+  prompt?: boolean;
+  language?: string;
+  cells?: CellRun[];
 }
 
 const indexes = new Map<string, Index>();
@@ -46,25 +80,79 @@ const prism = require("prismjs") as {
   tokenize(text: string, grammar: object): Token[];
 };
 const load = require("prismjs/components/") as (name: string) => void;
-const colors: Record<string, number> = {
-  keyword: 177, string: 222, comment: 244, number: 215, boolean: 215,
-  function: 180, "class-name": 151, property: 180, operator: 248,
+const colors: Record<string, string> = {
+  keyword: rgbSgr(38, 0xd4abae), string: rgbSgr(38, 0xe7be8c), comment: rgbSgr(38, palette.dim),
+  number: rgbSgr(38, palette.terracotta), boolean: rgbSgr(38, palette.terracotta),
+  function: rgbSgr(38, palette.periwinkle), "class-name": rgbSgr(38, palette.emerald),
+  property: rgbSgr(38, palette.periwinkle), operator: rgbSgr(38, palette.muted),
 };
 
-function tokens(value: Token | Token[] | string, output: Span[], color?: number): void {
+function tokens(value: Token | Token[] | string, output: Span[], sgr?: string): void {
   if (typeof value === "string") {
-    output.push({ text: value, color });
+    const previous = output.at(-1);
+    if (previous && previous.sgr === sgr) previous.text += value;
+    else output.push({ text: value, sgr });
   } else if (Array.isArray(value)) {
-    for (const token of value) tokens(token, output, color);
+    for (const token of value) tokens(token, output, sgr);
   } else {
-    tokens(value.content, output, colors[value.type] ?? color);
+    tokens(value.content, output, colors[value.type] ?? sgr);
   }
+}
+
+function highlight(text: string, language?: string, fallback?: string): Span[] {
+  if (language) {
+    try {
+      if (!prism.languages[language]) load(language);
+      if (prism.languages[language]) {
+        const spans: Span[] = [];
+        tokens(prism.tokenize(text, prism.languages[language]), spans, fallback);
+        return spans;
+      }
+    } catch { /* An unknown language still has a readable source view. */ }
+  }
+  return [{ text, sgr: fallback }];
+}
+
+function indexDiff(index: DiffIndex, line: string): void {
+  let row: DiffLine = {};
+  if (line.startsWith("diff --git ")) {
+    index.language = undefined;
+    index.remainingOld = index.remainingNext = 0;
+    row = { tone: "file" };
+  } else if (line.startsWith("@@ ")) {
+    const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (match) {
+      index.old = Number(match[1]);
+      index.next = Number(match[3]);
+      index.remainingOld = Number(match[2] ?? 1);
+      index.remainingNext = Number(match[4] ?? 1);
+    }
+    row = { tone: "hunk" };
+  } else if (index.remainingOld || index.remainingNext) {
+    if (line[0] === "+") {
+      row = { tone: "addition", next: index.next++, language: index.language };
+      index.remainingNext--;
+    } else if (line[0] === "-") {
+      row = { tone: "deletion", old: index.old++, language: index.language };
+      index.remainingOld--;
+    } else if (line[0] === " ") {
+      row = { tone: "gutter", old: index.old++, next: index.next++, language: index.language };
+      index.remainingOld--;
+      index.remainingNext--;
+    }
+  } else if (line.startsWith("+++ ")) {
+    index.language = languages[extname(line.slice(4).replace(/"$/, "")).toLowerCase()];
+  }
+  index.rows.push(row);
 }
 
 async function indexFile(source: PatchSource): Promise<Index> {
   const { size } = await stat(source.path);
   let index = indexes.get(source.path);
-  if (!index || size < index.bytes) index = { bytes: 0, offsets: [0], languages: [] };
+  if (!index || size < index.bytes) {
+    index = { bytes: 0, offsets: [0] };
+    if (source.kind === "diff") index.diff = { rows: [], old: 0, next: 0, remainingOld: 0, remainingNext: 0 };
+  }
   if (size > index.bytes) {
     let base = index.bytes;
     let ending = Buffer.alloc(0);
@@ -72,20 +160,17 @@ async function indexFile(source: PatchSource): Promise<Index> {
       const buffer = chunk as Buffer;
       let start = 0;
       for (let newline = buffer.indexOf(10); newline !== -1; newline = buffer.indexOf(10, start)) {
-        if (source.kind === "diff") {
+        if (index.diff) {
           const firstBytes = ending.length
             ? Buffer.concat([ending, buffer.subarray(start, Math.min(newline, start + 1024))]).toString()
             : buffer.toString("utf8", start, Math.min(newline, start + 1024));
-          if (firstBytes.startsWith("+++ ")) {
-            const name = languages[extname(firstBytes.slice(4).replace(/"$/, "")).toLowerCase()];
-            index.languages.push({ line: index.offsets.length - 1, name });
-          }
+          indexDiff(index.diff, firstBytes);
           ending = Buffer.alloc(0);
         }
         index.offsets.push(base + newline + 1);
         start = newline + 1;
       }
-      if (source.kind === "diff" && start < buffer.length && ending.length < 1024) {
+      if (index.diff && start < buffer.length && ending.length < 1024) {
         ending = Buffer.concat([ending, buffer.subarray(start, start + 1024 - ending.length)]);
       }
       base += buffer.length;
@@ -98,69 +183,92 @@ async function indexFile(source: PatchSource): Promise<Index> {
   return index;
 }
 
-function colorLine(line: string, language: string | undefined, diff: boolean): Span[] {
-  const text = safeText(line);
-  if (!diff) return [{ text }];
-  if (text.startsWith("diff ") || text.startsWith("+++ ") || text.startsWith("--- ")) {
-    return [{ text, color: 180 }];
-  }
-  if (text.startsWith("@@")) return [{ text, color: 179 }];
-  const marker = text[0];
-  const color = marker === "+" ? 114 : marker === "-" ? 203 : undefined;
-  if (!language || !marker || ![" ", "+", "-"].includes(marker)) return [{ text, color }];
-  try {
-    if (!prism.languages[language]) load(language);
-    const result: Span[] = [{ text: marker, color }];
-    tokens(prism.tokenize(text.slice(1), prism.languages[language]), result, color);
-    return result;
-  } catch {
-    return [{ text, color }];
-  }
+function diffLine(raw: string, info: DiffLine): RenderLine {
+  const text = safeText(raw);
+  if (info.tone === "file") return { tone: info.tone, spans: [{ text, sgr: rgbSgr(38, palette.peach) + ";1" }] };
+  if (info.tone === "hunk") return { tone: info.tone, spans: [{ text, sgr: rgbSgr(38, palette.amber) }] };
+  const fg = info.tone === "addition" ? rgbSgr(38, palette.emerald)
+    : info.tone === "deletion" ? rgbSgr(38, palette.rose) : undefined;
+  const spans = info.language ? [{ text: text[0], sgr: fg }, ...highlight(text.slice(1), info.language, fg)]
+    : [{ text, sgr: fg }];
+  return { spans, tone: info.tone, old: info.old, next: info.next };
 }
 
-interface ReplyRow {
-  text: string;
-  prompt?: boolean;
-  code?: string;
-}
-
-function markdown(row: ReplyRow): Span[] {
-  if (row.prompt) return [{ text: row.text, prompt: true }];
-  if (row.code !== undefined) {
-    try {
-      if (row.code && !prism.languages[row.code]) load(row.code);
-      if (row.code && prism.languages[row.code]) {
-        const spans: Span[] = [];
-        tokens(prism.tokenize(row.text, prism.languages[row.code]), spans);
-        return spans;
-      }
-    } catch { /* Unknown code fences are rendered in plain text. */ }
-    return [{ text: row.text, color: 250 }];
-  }
-  const heading = /^#{1,6}\s+/.exec(row.text);
-  if (heading) return [{ text: row.text.slice(heading[0].length), color: 180, bold: true }];
+function markdown(text: string): Span[] {
+  const heading = /^#{1,6}\s+/.exec(text);
+  if (heading) return [{ text: text.slice(heading[0].length), sgr: rgbSgr(38, palette.peach) + ";1" }];
   const spans: Span[] = [];
   let start = 0;
-  for (const match of row.text.matchAll(/`([^`]+)`|\*\*([^*]+)\*\*/g)) {
-    if (match.index > start) spans.push({ text: row.text.slice(start, match.index) });
-    spans.push(match[1] ? { text: match[1], color: 222 } : { text: match[2], bold: true });
+  for (const match of text.matchAll(/`([^`]+)`|\*\*([^*]+)\*\*/g)) {
+    if (match.index > start) spans.push({ text: text.slice(start, match.index) });
+    spans.push(match[1] ? { text: match[1], sgr: rgbSgr(38, palette.amber) } : { text: match[2], sgr: "1" });
     start = match.index + match[0].length;
   }
-  if (start < row.text.length) spans.push({ text: row.text.slice(start) });
+  if (start < text.length) spans.push({ text: text.slice(start) });
   return spans;
+}
+
+const styleKey = (text: string) => safeText(text).trim().replace(/\s+/gu, " ");
+
+function validStyle(line: StyledLine): boolean {
+  return typeof line.text === "string" && Array.isArray(line.cells) && line.cells.every(([text, width, sgr]) =>
+    typeof text === "string" && Number.isInteger(width) && width > 0 && width <= 4096 &&
+    typeof sgr === "string" && /^[\d;:]{1,160}$/.test(sgr));
+}
+
+async function ansiLines(reply: string): Promise<StyledLine[]> {
+  const pattern = /\x1b\[[\d;:]*m/;
+  if (!pattern.test(reply)) return [];
+  const { Terminal } = require("@xterm/headless") as typeof import("@xterm/headless");
+  const { PtyColors } = require("./pty-colors") as typeof import("./pty-colors");
+  const term = new Terminal({ allowProposedApi: true, cols: 120, rows: 12, scrollback: 2400 });
+  const colors = new PtyColors();
+  const data = reply.split(/(\x1b\[[\d;:]*m)/g).map((part, index) => index % 2 ? part
+    : part.split("\n").map(safeText).join("\r\n")).join("");
+  try {
+    await new Promise<void>(resolve => term.write(data, resolve));
+    const buffer = term.buffer.active;
+    const reuse = buffer.getNullCell();
+    const lines: StyledLine[] = [];
+    for (let y = 0; y <= buffer.baseY + buffer.cursorY; y++) {
+      const row = buffer.getLine(y);
+      if (!row) continue;
+      const text = row.translateToString(!buffer.getLine(y + 1)?.isWrapped);
+      const runs = colors.line(row, term.cols, reuse);
+      const length = term.cols - (row.translateToString(false).length - text.length);
+      const cells = sliceCells(runs, 0, length);
+      if (row.isWrapped && lines.length) {
+        lines.at(-1)!.text += text;
+        lines.at(-1)!.cells.push(...cells);
+      } else lines.push({ text, cells });
+    }
+    return lines;
+  } finally { term.dispose(); }
+}
+
+function addStyled(rows: ReplyRow[], runs: CellRun[], width: number): void {
+  const length = runs.reduce((sum, run) => sum + run[1], 0);
+  for (let at = 0; at < length; at += width) rows.push({ cells: sliceCells(runs, at, at + width) });
 }
 
 async function replyPage(source: PatchSource, start: number): Promise<Page> {
   const width = Math.max(4, source.width ?? 80);
-  const key = `${source.path}:${width}`;
+  const codeOnly = source.kind === "code";
+  const key = `${source.kind}:${source.path}:${width}`;
   const { size } = await stat(source.path);
   let cached = replies.get(key);
   if (!cached || cached.bytes !== size) {
-    const raw = await readFile(source.path, "utf8");
-    const { prompt, reply } = source.path.endsWith(".turn.json") ? JSON.parse(raw) as { prompt: string; reply: string }
-      : { prompt: "", reply: raw };
+    const { prompt, reply, rendered } = readDialogue(source.path, await readFile(source.path, "utf8"));
+    const styled = new Map<string, CellRun[][]>();
+    for (const line of [...(rendered ?? []), ...await ansiLines(reply)]) {
+      if (!validStyle(line)) continue;
+      const key = styleKey(line.text);
+      const matches = styled.get(key) ?? [];
+      matches.push(line.cells);
+      styled.set(key, matches);
+    }
     const rows: ReplyRow[] = [];
-    if (prompt) {
+    if (!codeOnly && prompt) {
       for (const line of prompt.split("\n")) {
         for (const text of wrapLine(safeText(line), Math.max(2, width - 2))) {
           rows.push({ text: (rows.length ? "  " : "› ") + text, prompt: true });
@@ -168,41 +276,44 @@ async function replyPage(source: PatchSource, start: number): Promise<Page> {
       }
       rows.push({ text: "" });
     }
-    let fence: string | undefined;
-    for (const rawLine of (reply || "The agent did not record a reply for this prompt.").trimEnd().split("\n")) {
-      const line = safeText(rawLine);
-      const mark = /^\s*```\s*([\w-]*)\s*$/.exec(line);
-      if (mark) {
-        fence = fence !== undefined ? undefined : languages["." + mark[1].toLowerCase()] ?? mark[1].toLowerCase();
-        continue;
+    for (const row of replyLines((reply || "The agent did not record a reply for this prompt.").trimEnd())) {
+      if (codeOnly && row.language === undefined) continue;
+      const line = safeText(row.text);
+      const look = styled.size && styleKey(row.language === undefined ? markdown(line).map(span => span.text).join("") : line);
+      const exact = look ? styled.get(look)?.shift() : undefined;
+      if (exact?.length) addStyled(rows, exact, width);
+      else {
+        const language = row.language === undefined ? undefined : languages["." + row.language] ?? row.language;
+        for (const text of wrapLine(line, width)) rows.push({ text, language });
       }
-      for (const text of wrapLine(line, width)) rows.push({ text, code: fence });
     }
+    if (codeOnly) while (rows.length && rows.at(-1)?.text === "") rows.pop();
     cached = { bytes: size, rows };
     replies.set(key, cached);
     if (replies.size > 24) replies.delete(replies.keys().next().value!);
   }
-  return { start, total: cached.rows.length, rows: cached.rows.slice(start, start + blockSize).map(markdown), size };
+  const visible = cached.rows.slice(start, start + blockSize).map((row): RenderLine => {
+    if (row.cells) return { cells: row.cells };
+    if (row.prompt) return { tone: "prompt", spans: [{ text: row.text! }] };
+    return { spans: row.language !== undefined ? highlight(row.text!, row.language) : markdown(row.text!) };
+  });
+  return { start, total: cached.rows.length, rows: visible, size };
 }
 
 async function page(source: PatchSource, start: number): Promise<Page> {
-  if (source.kind === "reply") return replyPage(source, start);
+  if (source.kind === "reply" || source.kind === "code") return replyPage(source, start);
   const index = await indexFile(source);
   const { offsets, bytes } = index;
   const total = offsets.length - Number(offsets.at(-1) === bytes);
   const end = Math.min(start + blockSize, total);
-  const rows: Span[][] = [];
+  const rows: RenderLine[] = [];
   if (start >= end) return { start, total, rows, size: bytes };
   const file = await open(source.path);
   try {
     const length = (offsets[end] ?? bytes) - offsets[start];
     const chunk = length <= 256 * 1024 ? Buffer.allocUnsafe(length) : null;
     const actual = chunk ? (await file.read(chunk, 0, length, offsets[start])).bytesRead : 0;
-    let languageIndex = 0;
     for (let i = start; i < end; i++) {
-      while (index.languages[languageIndex + 1]?.line <= i) languageIndex++;
-      const candidate = index.languages[languageIndex];
-      const language = candidate && candidate.line <= i ? candidate.name : undefined;
       const lineLength = Math.min(maxLineBytes, (offsets[i + 1] ?? bytes) - offsets[i]);
       const relative = offsets[i] - offsets[start];
       let line: string;
@@ -213,7 +324,7 @@ async function page(source: PatchSource, start: number): Promise<Page> {
         const { bytesRead } = await file.read(lineBuffer, 0, lineLength, offsets[i]);
         line = lineBuffer.toString("utf8", 0, bytesRead);
       }
-      rows.push(colorLine(line, language, source.kind === "diff"));
+      rows.push(index.diff ? diffLine(line, index.diff.rows[i] ?? {}) : { spans: [{ text: safeText(line) }] });
     }
   } finally {
     await file.close();
@@ -227,7 +338,7 @@ parentPort!.on("message", ({ id, source, start }: { id: number; source: PatchSou
     try {
       parentPort!.postMessage({ id, page: await page(source, start) });
     } catch (error) {
-      parentPort!.postMessage({ id, error: (error as Error).message });
+      parentPort!.postMessage({ id, error: error instanceof Error ? error.message : String(error) });
     }
   });
 });

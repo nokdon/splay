@@ -224,6 +224,28 @@ export async function unpin(repo: Repository, ref: string): Promise<void> {
   await git(repo.root, ["update-ref", "-d", ref]);
 }
 
+export async function unpinCheckpoints(repo: Repository, workspaceId: string, turns: { id: string; oid: string }[]): Promise<void> {
+  if (!turns.length) return;
+  const refs = (await git(repo.root, ["for-each-ref", "--format=%(refname) %(objectname)", `refs/splay/${workspaceId}/`])).toString().trim();
+  const current = new Map(refs.split("\n").filter(Boolean).map(line => line.split(" ", 2) as [string, string]));
+  const commands: string[] = [];
+  for (const turn of turns) {
+    const ref = turnRef(workspaceId, turn.id);
+    const oid = current.get(ref);
+    if (!oid) continue;
+    if (oid !== turn.oid) throw new Error("A checkpoint ref changed since it was recorded");
+    commands.push(`delete ${ref} ${oid}\n`);
+  }
+  if (commands.length) await git(repo.root, ["update-ref", "--stdin"], undefined, Buffer.from(commands.join("")));
+}
+
+export async function unusedFork(directory: string, oid: string): Promise<boolean> {
+  const head = await git(directory, ["rev-parse", "--verify", "HEAD"]);
+  if (head.toString().trim() !== oid) return false;
+  const status = await git(directory, ["status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "-z"]);
+  return status.toString().split("\0").every(item => !item || item === "!! node_modules/" || item === "!! .venv/");
+}
+
 async function checkedPool(repo: Repository, create: boolean): Promise<boolean> {
   if (create) await mkdir(repo.pool, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "EEXIST") throw error;

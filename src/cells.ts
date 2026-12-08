@@ -1,8 +1,9 @@
 import { cellWidth, clip } from "./text";
+import { palette, rgbSgr } from "./theme";
 import type { CellRun } from "./types";
 
-export const defaultFg = "38;2;221;211;200";
-export const defaultBg = "48;2;27;25;24";
+export const defaultFg = rgbSgr(38, palette.foreground);
+export const defaultBg = rgbSgr(48, palette.canvas);
 export const paneStyle = defaultFg + ";" + defaultBg;
 
 export function cells(text: string, sgr: string, limit = Infinity): CellRun {

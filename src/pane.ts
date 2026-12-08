@@ -1,33 +1,14 @@
 import { readdir, readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { Terminal, type IBufferCell, type ITerminalAddon } from "@xterm/headless";
+import { Terminal, type ITerminalAddon } from "@xterm/headless";
 import { spawn, type IPty } from "node-pty";
-import { defaultBg, defaultFg, paneStyle } from "./cells";
 import type { PaneHistory, TerminalLine } from "./pane-history";
+import { PtyColors } from "./pty-colors";
 import type { CellRun, PaneCursor, PaneInfo, PaneMouse, PaneProgram, PaneSize } from "./types";
 
 const { Unicode11Addon } = require("@xterm/addon-unicode11") as { Unicode11Addon: new () => ITerminalAddon };
 const esc = "\x1b";
 const normalArrows = /^\x1b\[([ABCDHF])$/;
-const flags = [
-  ["isBold", 1], ["isDim", 2], ["isItalic", 3], ["isUnderline", 4],
-  ["isBlink", 5], ["isInverse", 7], ["isInvisible", 8], ["isStrikethrough", 9], ["isOverline", 53],
-] as const;
-
-function ansiColor(base: number, rgb: boolean, value: number): string {
-  return rgb ? `${base};2;${value >> 16};${(value >> 8) & 255};${value & 255}` : `${base};5;${value}`;
-}
-
-function cellStyle(cell: IBufferCell): string {
-  if (cell.isAttributeDefault()) return paneStyle;
-  const fg = cell.isFgDefault() ? defaultFg : ansiColor(38, cell.isFgRGB(), cell.getFgColor());
-  const bg = cell.isBgDefault() ? defaultBg : ansiColor(48, cell.isBgRGB(), cell.getBgColor());
-  let style = fg + ";" + bg;
-  for (const [test, code] of flags) {
-    if (cell[test]()) style += ";" + code;
-  }
-  return style;
-}
 
 interface DrawnLine {
   key: string;
@@ -68,6 +49,7 @@ async function signalSession(leader: number, signal: NodeJS.Signals): Promise<vo
 export class Pane {
   readonly info: PaneInfo;
   private readonly term: Terminal;
+  private readonly colors = new PtyColors();
   private readonly pty: IPty;
   private readonly exited: Promise<void>;
   private pendingBytes = 0;
@@ -120,13 +102,8 @@ export class Pane {
       this.syncSince = 0;
       return false;
     });
-    for (const [command, color] of [[10, "dddd/d3d3/c8c8"], [11, "1b1b/1919/1818"], [12, "dddd/d3d3/c8c8"]] as const) {
-      this.term.parser.registerOscHandler(command, data => {
-        if (data !== "?") return false;
-        this.pty.write(`\x1b]${command};rgb:${color}\x1b\\`);
-        return true;
-      });
-    }
+    this.colors.install(this.term, data => this.pty.write(data));
+    this.history?.setScreen(() => this.historyLines(true));
 
     this.term.onData(data => this.pty.write(data));
     this.term.onBell(() => this.activity("attention"));
@@ -176,14 +153,30 @@ export class Pane {
     if (this.info.activity !== "attention") this.activity("working");
     clearTimeout(this.idleTimer);
     this.idleTimer = setTimeout(() => {
-      if (this.info.activity === "working") this.activity("idle");
+      if (this.info.activity === "working") this.activity(this.approvalVisible() ? "attention" : "idle");
     }, 1400).unref();
+  }
+
+  private approvalVisible(): boolean {
+    if (this.info.program === "shell") return false;
+    const buffer = this.term.buffer.active;
+    const recent: string[] = [];
+    for (let y = buffer.baseY + this.term.rows - 1; y >= buffer.baseY && recent.length < 14; y--) {
+      const line = buffer.getLine(y)?.translateToString(true).trim();
+      if (line) recent.push(line);
+    }
+    const dialog = recent.join("\n");
+    // Permission dialogs include a question and distinct accept/reject controls.
+    // A word like "approval" alone can also turn up in ordinary replies.
+    return /(?:permission required|approval required|(?:do you want|would you like) to (?:run|proceed|allow|make)|allow this (?:tool|command))/i.test(dialog) &&
+      /(?:allow once|yes, proceed|\b1[.)]\s*yes\b)/i.test(dialog) &&
+      /(?:\bdeny\b|\b[23][.)]\s*no\b|no, and tell)/i.test(dialog);
   }
 
   setFocus(focused: boolean): void {
     if (this.info.activity === "exited" || this.focused === focused) return;
     this.focused = focused;
-    if (focused && this.info.activity === "attention") this.activity("idle");
+    if (focused && this.info.activity === "attention" && !this.approvalVisible()) this.activity("idle");
     if (this.term.modes.sendFocusMode) this.pty.write(esc + (focused ? "[I" : "[O"));
   }
 
@@ -238,14 +231,19 @@ export class Pane {
   }
 
   private observeHistory(): void {
-    if (!this.history?.observing) return;
+    if (this.history?.observing) this.history.observe(this.historyLines(false));
+  }
+
+  private historyLines(styled: boolean): TerminalLine[] {
     const buffer = this.term.buffer.active;
     const lines: TerminalLine[] = [];
+    const reuse = styled ? buffer.getNullCell() : undefined;
     for (let y = Math.max(0, buffer.baseY - 96); y < buffer.baseY + this.term.rows; y++) {
       const line = buffer.getLine(y);
-      if (line) lines.push({ text: line.translateToString(true), wrapped: line.isWrapped });
+      if (line) lines.push({ text: line.translateToString(true), wrapped: line.isWrapped,
+        runs: reuse ? () => this.colors.line(line, this.term.cols, reuse) : undefined });
     }
-    this.history.observe(lines);
+    return lines;
   }
 
   screen(): PaneScreen {
@@ -255,27 +253,7 @@ export class Pane {
     const lines: DrawnLine[] = [];
     for (let y = 0; y < rows; y++) {
       const row = buffer.getLine(y + buffer.viewportY);
-      const runs: CellRun[] = [];
-      let current: CellRun | undefined;
-      let asciiRun = false;
-      for (let x = 0; x < cols; x++) {
-        const cell = row?.getCell(x, nullCell);
-        const width = cell?.getWidth() ?? 1;
-        if (!width) continue;
-        const text = cell?.getChars() || " ";
-        const style = cell ? cellStyle(cell) : paneStyle;
-        // Address the cell after a wide glyph explicitly. Host terminals can
-        // disagree on the width of a grapheme, especially emoji.
-        const ascii = width === 1 && text.length === 1 && text.charCodeAt(0) < 127;
-        if (ascii && asciiRun && current && current[2] === style) {
-          current[0] += text;
-          current[1] += width;
-        } else {
-          current = [text, width, style];
-          runs.push(current);
-        }
-        asciiRun = ascii;
-      }
+      const runs = this.colors.line(row, cols, nullCell);
       const key = JSON.stringify(runs);
       const last = this.previous[y];
       lines.push(last?.key === key ? last : { key, runs });

@@ -107,7 +107,7 @@ async function main(): Promise<void> {
             agentEnvironments.set(socket, readAgentEnvironment(parameters.environment));
           }
           result = await engine.attach(text(parameters.directory),
-            parameters.name === undefined ? undefined : text(parameters.name));
+            parameters.name === undefined ? undefined : text(parameters.name), parameters.newTask === true);
           break;
         case "snapshot":
           result = engine.snapshot(parameters.metadata === true);
@@ -115,6 +115,15 @@ async function main(): Promise<void> {
         case "fork":
           result = await engine.fork(text(parameters.turnId), text(parameters.branchId),
             parameters.name === undefined ? undefined : text(parameters.name));
+          break;
+        case "rename":
+          result = await engine.rename(text(parameters.branchId), text(parameters.name));
+          break;
+        case "previewPrune":
+          result = await engine.previewPrune(text(parameters.workspaceId), text(parameters.branchId));
+          break;
+        case "prune":
+          result = await engine.pruneUnused(text(parameters.workspaceId), text(parameters.branchId), text(parameters.token));
           break;
         case "checkpoint":
           result = await engine.checkpoint(text(parameters.branchId), text(parameters.label));

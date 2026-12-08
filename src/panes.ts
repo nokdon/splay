@@ -49,12 +49,24 @@ export class Panes {
       const cwd = branch.path!;
       const environment: NodeJS.ProcessEnv = {
         ...process.env, PATH: path, SHELL: shell, TERM: "xterm-256color", COLORTERM: "truecolor",
+        FORCE_COLOR: "3",
       };
+      if (client.locale) {
+        for (const key of ["LANG", "LC_ALL", "LC_CTYPE"] as const) {
+          delete environment[key];
+          if (client.locale[key]) environment[key] = client.locale[key];
+        }
+      }
+      if (!/utf-?8/i.test(environment.LC_ALL || environment.LC_CTYPE || environment.LANG || "")) {
+        delete environment.LC_ALL;
+        environment.LC_CTYPE = "C.UTF-8";
+      }
       if (client.codexHome) environment.CODEX_HOME = client.codexHome;
       if (client.claudeHome) environment.CLAUDE_CONFIG_DIR = client.claudeHome;
       if (client.agyHome) environment.ANTIGRAVITY_CLI_HOME = client.agyHome;
       for (const key of ["TMUX", "TMUX_PANE", "STY", "LINES", "COLUMNS", "TERM_PROGRAM", "GIT_INDEX_FILE",
-        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) {
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "NO_COLOR", "NODE_DISABLE_COLORS", "CLICOLOR", "CLICOLOR_FORCE"]) {
         delete environment[key];
       }
       const args: string[] = [];
@@ -74,7 +86,8 @@ export class Panes {
           void this.engine.recordDialogue(branchId, capture).catch(error => {
             process.stderr.write(`splayd: save turn: ${error.message}\n`);
           });
-        }, request.prompt, recoverHistory);
+        }, request.prompt, recoverHistory, prompt => { void this.engine.nameFromPrompt(branchId, prompt).catch(() => {}); });
+      if (request.prompt) void this.engine.nameFromPrompt(branchId, request.prompt).catch(() => {});
       const pane = new Pane(branchId, program, { cols: size.cols, rows: size.rows, cwd, environment, args, executable },
         () => this.schedule(branchId), () => this.publishInfo(branchId), async () => {
           await this.transcripts.flush(branchId);

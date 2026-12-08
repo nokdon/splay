@@ -21,6 +21,7 @@ export function currentAgentEnvironment(): AgentEnvironment {
     codexHome: process.env.CODEX_HOME,
     claudeHome: process.env.CLAUDE_CONFIG_DIR,
     agyHome: process.env.ANTIGRAVITY_CLI_HOME,
+    locale: { LANG: process.env.LANG, LC_ALL: process.env.LC_ALL, LC_CTYPE: process.env.LC_CTYPE },
   };
 }
 
@@ -37,6 +38,14 @@ export function readAgentEnvironment(value: unknown): AgentEnvironment {
     const option = environment[key];
     if (typeof option === "string" && option.length <= 4096 && !option.includes("\0") && isAbsolute(option)) {
       result[key] = option;
+    }
+  }
+  if (environment.locale && typeof environment.locale === "object") {
+    const locale = object(environment.locale);
+    result.locale = {};
+    for (const key of ["LANG", "LC_ALL", "LC_CTYPE"] as const) {
+      const option = locale[key];
+      if (typeof option === "string" && /^[\w.@-]{1,128}$/.test(option)) result.locale[key] = option;
     }
   }
   return result;

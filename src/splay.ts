@@ -26,6 +26,7 @@ is used when no repository is given.
 Ctrl+B opens the Splay menu, including Detach. Ctrl+G opens Diffs.
 Ctrl+Up/Down or Alt+wheel visits turns. Esc returns to the live terminal.
 Ctrl+Left/Right or Alt+Left/Right switches between worktrees.
+Ctrl+Shift+Up/Down cycles spaces. Alt+1 through Alt+9 selects a space.
 `);
     return;
   }

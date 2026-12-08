@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import base64
 import codecs
 import fcntl
 import json
@@ -25,6 +26,7 @@ ALT_UP, ALT_DOWN = b"\x1b[1;3A", b"\x1b[1;3B"
 ALT_RIGHT, ALT_LEFT = b"\x1b[1;3C", b"\x1b[1;3D"
 CTRL_UP, CTRL_DOWN = b"\x1b[1;5A", b"\x1b[1;5B"
 CTRL_RIGHT, CTRL_LEFT = b"\x1b[1;5C", b"\x1b[1;5D"
+SPACE_UP, SPACE_DOWN = b"\x1b[1;6A", b"\x1b[1;6B"
 WHEEL_DOWN, WHEEL_UP = b"\x1b[<65;62;12M", b"\x1b[<64;62;12M"
 ALT_WHEEL_DOWN, ALT_WHEEL_UP = b"\x1b[<73;62;12M", b"\x1b[<72;62;12M"
 QUERY = b"\x1b[?2026$p"
@@ -34,7 +36,7 @@ CSI = re.compile(r"\x1b\[([0-?]*)[ -/]*([@-~])")
 
 
 class Screen:
-    def __init__(self, cols=COLS, rows=ROWS):
+    def __init__(self, cols=COLS, rows=ROWS, track_colors=False):
         self.cols, self.rows = cols, rows
         self.cells = [[" "] * cols for _ in range(rows)]
         self.row = self.col = 0
@@ -42,6 +44,8 @@ class Screen:
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.inside_frame = False
         self.completed_frames = 0
+        self.style = ""
+        self.styles = [[""] * cols for _ in range(rows)] if track_colors else None
 
     def feed(self, data):
         text = self.unparsed + self.decoder.decode(data)
@@ -68,6 +72,10 @@ class Screen:
                         self.col = (pos[1] if len(pos) > 1 else 1) - 1
                     elif code == "J" and parameters in ("2", "3"):
                         self.cells = [[" "] * self.cols for _ in range(self.rows)]
+                        if self.styles is not None:
+                            self.styles = [[""] * self.cols for _ in range(self.rows)]
+                    elif code == "m" and self.styles is not None:
+                        self.style = parameters
                     elif parameters == "?2026" and code == "h":
                         assert not self.inside_frame, "nested DEC 2026 begin"
                         self.inside_frame = True
@@ -93,6 +101,8 @@ class Screen:
                     self.row += 1
                 if 0 <= self.row < self.rows and 0 <= self.col < self.cols:
                     self.cells[self.row][self.col] = char
+                    if self.styles is not None:
+                        self.styles[self.row][self.col] = self.style
                 self.col += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
             i += 1
         self.unparsed = text[i:]
@@ -100,16 +110,23 @@ class Screen:
     def text(self):
         return "\n".join("".join(row).rstrip() for row in self.cells)
 
+    def style_at(self, text):
+        for y, row in enumerate(self.cells):
+            x = "".join(row).find(text)
+            if x >= 0:
+                return self.styles[y][x]
+        raise AssertionError(f"Missing styled text {text!r}")
+
 
 class Pty:
-    def __init__(self, command, env, support_sync=True, decode_screen=True):
+    def __init__(self, command, env, support_sync=True, decode_screen=True, track_colors=False):
         self.master, self.slave = os.openpty()
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
         self.original = termios.tcgetattr(self.slave)
         self.support_sync = support_sync
         self.decode_screen = decode_screen
         self.replied = False
-        self.screen = Screen()
+        self.screen = Screen(track_colors=track_colors)
         self.output = bytearray()
         self.started = time.perf_counter_ns()
         self.process = subprocess.Popen(
@@ -151,7 +168,7 @@ class Pty:
 
     def resize(self, cols, rows):
         complete = self.screen.completed_frames
-        self.screen = Screen(cols, rows)
+        self.screen = Screen(cols, rows, track_colors=self.screen.styles is not None)
         self.screen.completed_frames = complete
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         self.process.send_signal(signal.SIGWINCH)
@@ -243,10 +260,17 @@ def make_repo(env, folder, name):
     return repo
 
 
-def terminal(env, repo, *args):
+def terminal(env, repo, *args, track_colors=False):
     linked = shutil.which("splay", path=env["PATH"])
     launcher = [linked] if linked and Path(linked).resolve() == SPLAY.resolve() else ["node", str(SPLAY)]
-    return Pty([*launcher, *map(str, args), str(repo)], env)
+    return Pty([*launcher, *map(str, args), str(repo)], env, track_colors=track_colors)
+
+
+def task_tip(env, repo, name="main", branch=None):
+    state = rpc(env, "snapshot", {"metadata": True})
+    workspace = next(item for item in state["workspaces"] if item["root"] == str(repo) and item["name"] == name)
+    selected = next(item for item in state["branches"] if item["id"] == (branch or workspace["mainBranchId"]))
+    return next(turn for turn in state["turns"] if turn["id"] == selected["tipId"])
 
 
 def test_input_and_resize(env, info):
@@ -279,8 +303,9 @@ def test_input_and_resize(env, info):
         term.press(b"j", ready("Z5  R1B0T005"))
         term.press(ALT_RIGHT, ready("Z3  R1B1T003"))
         term.press(b"\x1b[1;5D", ready("Z5  R1B0T005"))
-        term.press(click(term, "repo-2"), ready("Z5  R2B0T005"))
-        term.press(click(term, "repo-1"), ready("Z5  R1B0T005"))
+        term.press(b"\x1b2", has("Native codex"))
+        term.press(b"\x07", ready("Z5  R2B0T005"))
+        term.press(SPACE_UP, ready("Z5  R1B0T005"))
         term.press(b"\x1b", has("Input /model"))
         assert term.screen.completed_frames >= 16
         term.recover()
@@ -372,7 +397,7 @@ def test_git_drawer(env, folder):
     try:
         term.wait(has("Native codex"))
         term.press(b"edit first\r", has("Input edit first"))
-        term.wait(has("Z1 · 1 file · +1 -0"))
+        until(lambda: task_tip(env, repo)["depth"] == 1)
         term.press(b"edit second\r", has("Input edit second"))
         term.press(b"\x07", has("checkpoints"))
         term.press(b"c", lambda text: "Manual checkpoint" in text and "+second" in text)
@@ -401,7 +426,9 @@ def test_git_drawer(env, folder):
         (repo / "agent-output.txt").unlink()
         term.press(b"m", lambda text: "Apply fork-1 to main" in text and "+fork-result" in text)
         assert not (repo / "agent-output.txt").exists()
-        term.press(b"\r", has("Applied 1 paths"))
+        term.press(b"\r", has("Keep reviewing"))
+        assert "╭" in term.screen.text() and not (repo / "agent-output.txt").exists()
+        term.press(click(term, "Apply 1 path"), has("Applied 1 paths"))
         assert (repo / "agent-output.txt").read_text() == "fork-result\n"
         assert command(env, "git", "-C", str(repo), "write-tree") == stage
         assert command(env, "git", "-C", str(repo), "rev-parse", "HEAD") == head
@@ -423,14 +450,19 @@ def test_race_and_shell(env, folder):
     term = terminal(env, repo)
     try:
         term.wait(has("Native codex"))
-        term.press(click(term, "[menu]"), has("Parallel Race Worktrees"))
+        term.press(click(term, "[ menu ]"), has("Parallel Race Worktrees"))
         term.press(click(term, "Parallel Race Worktrees"), has("Space or click select"))
         term.press(b" \x1b[B \r", has("Initial prompt for the race"))
         term.press(b"same instructions\r", has("Race prompt: same instructions"))
         assert sum(pane["program"] in ("claude", "codex") for pane in rpc(env, "panes")) >= 3
         term.press(b"bell\r", has("Input bell"))
         term.press(ALT_RIGHT, lambda text: "Native claude" in text and "Race prompt: same instructions" in text)
-        term.wait(has("! fork-1"))
+        until(lambda: any(pane["program"] == "codex" and pane["activity"] == "attention" for pane in rpc(env, "panes")))
+        active = next(pane for pane in rpc(env, "panes") if pane["program"] == "claude")
+        term.press(b"permission\r", has("Do you want to proceed?"))
+        term.press(ALT_LEFT, has("Native codex"))
+        until(lambda: any(pane["branchId"] == active["branchId"] and pane["activity"] == "attention"
+                          for pane in rpc(env, "panes")))
         term.recover()
     finally:
         term.close()
@@ -444,7 +476,7 @@ def test_race_and_shell(env, folder):
         shell.recover()
     finally:
         shell.close()
-    print("Parallel interactive race, background bell, and actual Bash input and interrupt passed")
+    print("Parallel interactive race, background bell and permission dialog, and actual Bash input and interrupt passed")
 
 
 def test_live_turns(env, folder):
@@ -452,10 +484,10 @@ def test_live_turns(env, folder):
     term = terminal(env, repo, "--agent", "codex")
     try:
         term.wait(has("Native codex"))
-        assert "Ctrl+↑↓ Z" in term.screen.text() and "Ctrl+G diffs Ctrl+B menu" in term.screen.text()
+        assert "Ctrl+↑↓ Z" in term.screen.text() and "Ctrl+B menu" in term.screen.text()
         for expected, prompt in enumerate(("hello there", "long proof", "add fib"), start=1):
             term.press(f"ask {prompt}\r".encode(), has(f"Live reply {prompt}"))
-            term.wait(has(f"Live · Z{expected}"))
+            until(lambda: task_tip(env, repo)["depth"] == expected)
         term.press(CTRL_UP, lambda text: "[Z3: add fib" in text and "Archived codex answer to add fib with code" in text
                    and "+export const fib" in text)
         term.press(b"d", lambda text: "+export const fib" in text and "Archived codex answer" not in text)
@@ -484,7 +516,7 @@ def test_live_turns(env, folder):
         term.press(b"\x1b", has("Live reply add fib"))
         term.press(CTRL_RIGHT, has("Native agy"))
         term.press(b"ask convergence theorem\r", has("Live reply convergence theorem"))
-        term.wait(has("Live · Z2"))
+        until(lambda: task_tip(env, repo, branch=fork["id"])["depth"] == 2)
         term.press(CTRL_UP, has("Archived agy answer to convergence theorem"))
         term.press(b"\x1b", has("Live reply convergence theorem"))
         term.recover()
@@ -495,17 +527,81 @@ def test_live_turns(env, folder):
     try:
         claude.wait(has("Native claude"))
         claude.press(b"ask second provider\r", has("Live reply second provider"))
-        claude.wait(has("Live · Z1"))
+        until(lambda: task_tip(env, repo, "claude")["depth"] == 1)
         claude.press(CTRL_UP, has("Archived claude answer to second provider"))
         claude.press(b"\x1b", has("Live reply second provider"))
         claude.press(b"screen-only terminal anchor\r", has("Screen reply terminal anchor"))
-        claude.wait(has("Live · Z2"))
+        until(lambda: task_tip(env, repo, "claude")["depth"] == 2)
         claude.press(ALT_WHEEL_UP, lambda text: "[Z2: terminal anchor]" in text and "Screen reply terminal anchor" in text)
         claude.press(b"\x1b", has("Native claude"))
         claude.recover()
     finally:
         claude.close()
     print("Main-pane Z passed native Codex, agy, Claude, terminal fallback, exact Y and X depth, inline diff and a historical fork")
+
+
+def test_color_and_spaces(env, folder):
+    repo = make_repo(env, folder, "studio")
+    term = terminal(env, repo, track_colors=True)
+    try:
+        term.wait(has("Native codex"))
+        term.press(b"ask color reply\r", has("Exact RGB and modifiers"))
+        expected = "0;38;2;17;83;149;48;2;23;31;47;1;2;3;7;9;4:3;58;2;113;91;77"
+        indexed = "0;38;5;112;48;5;234"
+        assert term.screen.style_at("Exact RGB and modifiers") == expected
+        assert term.screen.style_at("Indexed colors") == indexed
+        until(lambda: task_tip(env, repo)["depth"] == 1)
+        term.press(CTRL_UP, lambda text: "[Z1: color reply]" in text and "Indexed colors" in text)
+        assert term.screen.style_at("Exact RGB and modifiers") == expected
+        assert term.screen.style_at("Indexed colors") == indexed
+        term.press(b"y", has("Copied reply"))
+        assert base64.b64decode(re.findall(rb"\x1b\]52;c;([A-Za-z0-9+/=]+)\x07", term.output)[-1]) == (
+            b"Exact RGB and modifiers\nIndexed colors")
+        term.press(click(term, " + ", row=0), has("fresh space in this repo"))
+        term.press(click(term, "Fork Branch"), has("Start a fork at Z1"))
+        term.press(b"\r", has("Native codex"))
+        state = rpc(env, "snapshot", {"metadata": True})
+        fork = next(branch for branch in state["branches"] if branch["workspaceId"] == task_tip(env, repo)["workspaceId"]
+                    and branch["name"] == "fork-1")
+        assert "└─" in term.screen.text() and "+0 -0" not in term.screen.text()
+        term.press(b"ask sample code\r", has("Live reply sample code"))
+        until(lambda: task_tip(env, repo, branch=fork["id"])["depth"] == 2)
+        assert any(branch["id"] == fork["id"] and branch["name"] == "sample-code" for branch in rpc(env, "snapshot")["branches"])
+        term.press(CTRL_UP, lambda text: "Archived codex answer to sample code" in text and "const evidence = 42;" in text)
+        term.press(b"c", lambda text: "const evidence = 42;" in text and "Archived codex answer" not in text)
+        term.press(b"y", has("Copied code"))
+        assert base64.b64decode(re.findall(rb"\x1b\]52;c;([A-Za-z0-9+/=]+)\x07", term.output)[-1]) == b"const evidence = 42;"
+        term.press(b"c", has("Archived codex answer to sample code"))
+        term.press(b"\x02", has("Rename branch"))
+        term.press(click(term, "Rename branch"), has("Rename sample-code"))
+        term.press(b"\x7f" * len("sample-code") + b"Proof experiment\r", has("Renamed to Proof experiment"))
+        term.press(b"\x1b", has("Live reply sample code"))
+        term.press(b"ask long proof\r", has("Live reply long proof"))
+        until(lambda: task_tip(env, repo, branch=fork["id"])["depth"] == 3)
+        term.press(CTRL_UP, has("Archived codex answer to long proof"))
+        term.press(b"\x1b[6~", has("Proof row 52"))
+        first = next(line.rsplit("│", 1)[-1].strip() for line in term.screen.text().splitlines() if "Proof row " in line)
+        term.press(click(term, " + ", row=0), has("New Chat / Task"))
+        term.press(click(term, "New Chat / Task"), has("next chat name"))
+        term.press(b"Side scratch\r", lambda text: "● LIVE" in text and "Native codex" in text and "Side scratch" in text)
+        assert task_tip(env, repo, "Side scratch")["depth"] == 0
+        assert task_tip(env, repo, "Side scratch")["workspaceId"] != task_tip(env, repo)["workspaceId"]
+        term.press(SPACE_UP, lambda text: "[Z3: long proof]" in text and first in text and "Proof experiment" in text)
+        term.press(SPACE_DOWN, lambda text: "● LIVE" in text and "Native codex" in text and first not in text)
+        term.press(b"\x02w", has("Type to filter"))
+        term.press(b"sdscr", lambda text: "Side scratch" in text and "▏" in text)
+        term.press(b"\r", lambda text: "● LIVE" in text and "Type to filter" not in text)
+        task = next(item for item in rpc(env, "snapshot")["workspaces"] if item["name"] == "Side scratch")
+        idle = rpc(env, "fork", {"branchId": task["mainBranchId"], "turnId": task["rootTurnId"]})
+        term.press(b"\x02", has("Prune unused branches & checkpoints"))
+        term.press(click(term, "Prune unused branches & checkpoints"), has("Prune this space"))
+        assert Path(idle["path"]).is_dir()
+        term.press(b"\x1b[B\r", has("Pruned 1 worktrees and 0 checkpoints"))
+        assert not Path(idle["path"]).exists()
+        term.recover()
+    finally:
+        term.close()
+    print("Truecolor and attributes survived live PTY and history. OSC 52, code-only scrub, branch naming and W restoration passed.")
 
 
 def test_activation(env, folder):
@@ -522,7 +618,8 @@ def test_activation(env, folder):
     command(env, *launcher, "--shutdown")
     reopened = terminal(env, repo)
     try:
-        reopened.wait(lambda text: "Native codex" in text and "Live · Z1 · 0 files" in text)
+        reopened.wait(lambda text: "Native codex" in text and "● LIVE" in text)
+        until(lambda: task_tip(env, repo)["depth"] == 1)
         reopened.press(CTRL_UP, has("Archived codex answer to earlier question"))
         reopened.recover()
     finally:
@@ -549,7 +646,8 @@ def benchmark(env, info):
         samples = []
         for repo in range(1, 3):
             if repo == 2:
-                samples.append(term.press(click(term, "repo-2"), ready("Z119  R2B0T119")))
+                term.press(b"\x1b2", has("● LIVE"))
+                term.press(b"\x07", ready("Z119  R2B0T119"))
             for branch, depth_count in enumerate(info["repos"][repo - 1]["depths"]):
                 if branch:
                     samples.append(term.press(ALT_RIGHT, ready(f"Z{depth_count}  R{repo}B{branch}T{depth_count:03}")))
@@ -569,9 +667,12 @@ def benchmark(env, info):
         panes = [term.press(key, has(f"pid={states[index]}")) for key, index in inputs]
         main_z = []
         for repo, fixture in enumerate(info["repos"], start=1):
-            term.press(click(term, f"repo-{repo}"), has("Native codex"))
-            os.write(term.master, click(term, "main", row=0))
-            term.wait(lambda text: "Live · Z119" in text and "Native codex" in text)
+            if repo == 1:
+                term.press(b"\x1b1", ready("Z119  R1B0T119"))
+                term.press(b"\x07", lambda text: "● LIVE" in text and "Native codex" in text)
+            else:
+                term.press(b"\x1b2", has(f"pid={states[2]}"))
+                term.press(click(term, "main", row=0), has(f"pid={states[0]}"))
             for branch, count in enumerate(fixture["depths"]):
                 def active(depth):
                     label = f"R{repo}B{branch}T{depth:03}"
@@ -581,16 +682,22 @@ def benchmark(env, info):
                     main_z.append(term.press(CTRL_UP, active(depth)))
                 for depth in range(2, count + 1):
                     main_z.append(term.press(CTRL_DOWN, active(depth)))
+        for repo in (1, 2):
+            term.press(f"\x1b{repo}".encode(), has(f"Response for R{repo}B2T080"))
+        spaces = [term.press(f"\x1b{repo}".encode(), has(f"Response for R{repo}B2T080")) for repo in (1, 2) * 30]
         term.press(b"\x1b", has("Native codex"))
         term.recover()
+        slowed = []
         for title, values in (("Z drawer navigation", samples), ("Main-pane Z navigation", main_z),
-                              ("Live PTY branch switch", panes), ("50k log scroll", log_samples)):
+                              ("Live PTY branch switch", panes), ("W space switch", spaces), ("50k log scroll", log_samples)):
             ordered = sorted(values)
             count = len(ordered)
             print(f"{title} ({count} samples) p50={ordered[count//2]:.2f} ms "
                   f"p95={ordered[int(count*.95)]:.2f} ms p99={ordered[int(count*.99)]:.2f} ms "
                   f"max={ordered[-1]:.2f} ms under16={sum(value < 16 for value in values)}/{count}", flush=True)
-            assert all(value < 16 for value in values), f"{title} exceeded 16 ms"
+            if not all(value < 16 for value in values):
+                slowed.append(title)
+        assert not slowed, ", ".join(slowed) + " exceeded 16 ms"
         print(f"Warm daemon to first native terminal: {(started - term.started) / 1e6:.2f} ms")
     finally:
         term.close()
@@ -599,7 +706,7 @@ def benchmark(env, info):
 def live(env, folder, providers):
     for provider in providers:
         repo = make_repo(env, folder, "live-" + provider)
-        term = terminal(env, repo, "--agent", provider)
+        term = terminal(env, repo, "--agent", provider, track_colors=True)
         marks = {
             "codex": re.compile(r"Codex|Trust this|trust the"),
             "agy": re.compile(r"Antigravity|Trust this|trust the"),
@@ -611,13 +718,19 @@ def live(env, folder, providers):
 
         try:
             term.wait(native, timeout=15)
-            assert b";38;5;" in term.output or b";48;5;" in term.output or len(re.findall(rb";38;2;", term.output)) > 8
+            foreground = re.compile(r"(?:^|;)(38;2;\d+;\d+;\d+|38;5;\d+|9[0-7]|3[0-7])(?:;|$)")
+            def native_palette():
+                return {match[1] for y, row in enumerate(term.screen.styles[1:-1], start=1)
+                        for x, style in enumerate(row[25:], start=25) if term.screen.cells[y][x].strip()
+                        for match in [foreground.search(style)] if match and match[1] != "38;2;224;212;200"}
+            colors = until(native_palette, timeout=6)
             term.resize(97, 30)
             term.wait(native, timeout=12)
             panes = rpc(env, "panes")
             assert any(p["program"] == provider and p["activity"] != "exited" for p in panes)
             term.recover()
-            print(f"Live {provider} rendered the native interactive UI at 87×35 and 72×29 and survived detach", flush=True)
+            print(f"Live {provider} rendered {len(colors)} non-default foreground colors "
+                  f"({sum(color.startswith('38;2;') for color in colors)} RGB) and resized cleanly", flush=True)
         finally:
             term.close()
 
@@ -648,7 +761,8 @@ def main():
                 live(env, folder, args.live)
             else:
                 info = json.loads(command(env, "node", str(ROOT / "test/fixture.cjs"), folder, state, mode))
-                command(dict(env, PATH="/usr/bin:/bin"), "node", str(SPLAY), "--worktree", info["repos"][0]["directory"])
+                command(dict(env, PATH="/usr/bin:/bin", NO_COLOR="1", FORCE_COLOR="0", LC_ALL="C"),
+                        "node", str(SPLAY), "--worktree", info["repos"][0]["directory"])
                 if args.benchmark:
                     benchmark(env, info)
                 else:
@@ -658,6 +772,7 @@ def main():
                     test_git_drawer(env, folder)
                     test_race_and_shell(env, folder)
                     test_live_turns(env, folder)
+                    test_color_and_spaces(env, folder)
                     test_activation(env, folder)
         finally:
             if Path(state, "splay.sock").exists():
