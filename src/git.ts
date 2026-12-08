@@ -2,7 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { lstat, mkdir, mkdtemp, opendir, readlink, realpath, rename, rm, rmdir, stat } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import type { DiffStat, Repository } from "./types";
 
@@ -62,6 +62,17 @@ export async function head(repo: Repository): Promise<string | null> {
     if ((error as { code?: string | number }).code === 1) return null;
     throw error;
   }
+}
+
+export async function checkpointBlob(root: string, commit: string, name: string, limit: number): Promise<Buffer | undefined> {
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit) || /[\0\r\n\\]/.test(name)) return;
+  const file = posix.normalize(name);
+  if (file === "." || file === ".." || file.startsWith("../") || file.startsWith("/")) return;
+  const object = `${commit}:${file}`;
+  try {
+    const size = Number((await git(root, ["cat-file", "-s", object])).toString().trim());
+    if (Number.isSafeInteger(size) && size > 0 && size <= limit) return await git(root, ["cat-file", "blob", object]);
+  } catch { /* The referenced file may not be present in this checkpoint. */ }
 }
 
 async function scratchIndex<T>(

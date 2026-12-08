@@ -765,7 +765,8 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     const inner = Math.max(0, width - 2);
     const diff = diffDocument(turn);
     const format = historyMode === "code" ? "code" : "reply";
-    const reply = historyMode !== "diff" && turn.dialogue ? fileDocument(turn.dialogue.path, format, inner - 1) : undefined;
+    const reply = historyMode !== "diff" && turn.dialogue
+      ? fileDocument(turn.dialogue.path, format, inner - 1, { root: nav.workspace.root, oid: turn.oid }) : undefined;
     const replyCount = reply ? pager.total(reply) : 0;
     const wantsDiff = !reply || turn.changes?.files !== 0;
     const diffCount = wantsDiff ? pager.total(diff) : 0;
@@ -785,7 +786,8 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       const neighbor = trail[index + step];
       if (!neighbor) continue;
       if (historyMode !== "diff" && neighbor.dialogue) {
-        pager.request(fileDocument(neighbor.dialogue.path, format, inner - 1), 0, room, { prefetch: true });
+        pager.request(fileDocument(neighbor.dialogue.path, format, inner - 1, { root: nav.workspace.root, oid: neighbor.oid }),
+          0, room, { prefetch: true });
       }
       if (historyMode === "diff" || !neighbor.dialogue || neighbor.changes?.files !== 0) {
         pager.request(diffDocument(neighbor), 0, room, { prefetch: true });

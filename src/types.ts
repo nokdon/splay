@@ -182,6 +182,7 @@ export interface PatchSource {
   path: string;
   kind: "diff" | "log" | "reply" | "code";
   width?: number;
+  snapshot?: { root: string; oid: string };
 }
 
 export interface RaceEntry {

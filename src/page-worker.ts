@@ -3,6 +3,9 @@ import { extname } from "node:path";
 import { parentPort } from "node:worker_threads";
 import { sliceCells } from "./cells";
 import { readDialogue, replyLines } from "./dialogue";
+import { renderReplyMath } from "./math";
+import { renderPlotRequest, renderReplyGraphs } from "./reply-graphs";
+import { renderReplyImage } from "./reply-image";
 import { palette, rgbSgr } from "./theme";
 import type { CellRun, PatchSource, StyledLine } from "./types";
 import { safeText, wrapLine } from "./text";
@@ -74,6 +77,7 @@ const languages: Record<string, string> = {
   ".rs": "rust", ".go": "go", ".sh": "bash", ".css": "css", ".html": "markup",
   ".yml": "yaml", ".yaml": "yaml", ".md": "markdown",
 };
+const plainFences = new Set(["math", "mermaid", "plot"]);
 
 const prism = require("prismjs") as {
   languages: Record<string, object>;
@@ -100,7 +104,7 @@ function tokens(value: Token | Token[] | string, output: Span[], sgr?: string): 
 }
 
 function highlight(text: string, language?: string, fallback?: string): Span[] {
-  if (language) {
+  if (language && !plainFences.has(language)) {
     try {
       if (!prism.languages[language]) load(language);
       const grammar = prism.languages[language];
@@ -265,7 +269,7 @@ function addStyled(rows: ReplyRow[], runs: CellRun[], width: number): void {
 async function replyPage(source: PatchSource, start: number): Promise<Page> {
   const width = Math.max(4, source.width ?? 80);
   const codeOnly = source.kind === "code";
-  const key = `${source.kind}:${source.path}:${width}`;
+  const key = `${source.kind}:${source.path}:${width}:${source.snapshot?.oid ?? ""}`;
   const { size } = statSync(source.path);
   let cached = replies.get(key);
   if (!cached || cached.bytes !== size) {
@@ -287,9 +291,25 @@ async function replyPage(source: PatchSource, start: number): Promise<Page> {
       }
       rows.push({ text: "" });
     }
-    for (const row of replyLines((reply || "The agent did not record a reply for this prompt.").trimEnd())) {
+    const dialogue = replyLines((reply || "The agent did not record a reply for this prompt.").trimEnd());
+    const renderedReply = codeOnly ? undefined : renderReplyGraphs(renderReplyMath(dialogue, width), width);
+    const replyStart = rows.length;
+    let hasImage = false;
+    let images = 0;
+    for (const row of renderedReply?.lines ?? dialogue) {
       if (codeOnly && row.language === undefined) continue;
       const line = safeText(row.text);
+      const image = row.language === undefined && images < 4 && /^\s*!\[([^\]]*)\]\((?:<([^>]+)>|([^\s()]+))\)\s*$/u.exec(line);
+      if (image) {
+        images++;
+        const preview = await renderReplyImage(image[2] ?? image[3], width, source.snapshot);
+        if (preview) {
+          hasImage = true;
+          if (image[1]) for (const text of wrapLine(image[1], width)) rows.push({ text });
+          for (const cells of preview) rows.push({ cells });
+          continue;
+        }
+      }
       const look = styled.size && styleKey(row.language === undefined ? markdown(line).map(span => span.text).join("") : line);
       const exact = look ? styled.get(look)?.shift() : undefined;
       if (exact?.length) addStyled(rows, exact, width);
@@ -297,6 +317,10 @@ async function replyPage(source: PatchSource, start: number): Promise<Page> {
         const language = row.language === undefined ? undefined : languages["." + row.language] ?? row.language;
         for (const text of wrapLine(line, width)) rows.push({ text, language });
       }
+    }
+    if (renderedReply && !renderedReply.hasPlot && !hasImage) {
+      const plot = renderPlotRequest(prompt, width);
+      if (plot) rows.splice(replyStart, 0, ...plot.map(text => ({ text, language: "" })), { text: "" });
     }
     if (codeOnly) while (rows.length && rows.at(-1)?.text === "") rows.pop();
     cached = { bytes: size, rows };

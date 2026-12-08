@@ -22,14 +22,14 @@ interface PageRequest {
 export type Document =
   | { kind: "diff"; key: string; turnId: string; path?: string }
   | { kind: "compare"; key: string; from: string; to: string }
-  | { kind: "file"; key: string; path: string; format: PatchSource["kind"]; width?: number };
+  | { kind: "file"; key: string; path: string; format: PatchSource["kind"]; width?: number; snapshot?: PatchSource["snapshot"] };
 
 export function diffDocument(turn: Turn): Document {
   return { kind: "diff", key: turn.id, turnId: turn.id, path: turn.diffPath };
 }
 
-export function fileDocument(path: string, format: PatchSource["kind"], width?: number): Document {
-  return { kind: "file", key: `${format}:${path}:${width ?? ""}`, path, format, width };
+export function fileDocument(path: string, format: PatchSource["kind"], width?: number, snapshot?: PatchSource["snapshot"]): Document {
+  return { kind: "file", key: `${format}:${path}:${width ?? ""}:${snapshot?.oid ?? ""}`, path, format, width, snapshot };
 }
 
 export class Pager {
@@ -93,7 +93,7 @@ export class Pager {
         ? (document.path && !this.failures.has(key)
           ? Promise.resolve<PatchSource>({ path: document.path, kind: "diff" })
           : this.client.call("patch", { turnId: document.turnId }))
-        : Promise.resolve<PatchSource>({ path: document.path, kind: document.format, width: document.width });
+        : Promise.resolve<PatchSource>({ path: document.path, kind: document.format, width: document.width, snapshot: document.snapshot });
     this.descriptors.set(key, source);
     void source.catch(() => this.descriptors.delete(key));
     return source;
