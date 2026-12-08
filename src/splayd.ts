@@ -45,14 +45,18 @@ async function main(): Promise<void> {
     for (const client of clients) sendFrame(client, { revision });
   });
   let closing = false;
-  const close = async () => {
+  const close = async (reply?: { socket: Socket; id: number }) => {
     if (closing) return;
     closing = true;
     server.close();
-    for (const client of clients) client.end();
     try {
       await engine.close();
+      if (reply) sendFrame(reply.socket, { id: reply.id, result: null });
+    } catch (error) {
+      if (reply) sendFrame(reply.socket, { id: reply.id, error: errorMessage(error) });
+      else throw error;
     } finally {
+      for (const client of clients) client.end();
       lock.close();
     }
   };
@@ -113,8 +117,7 @@ async function main(): Promise<void> {
           break;
         }
         case "shutdown":
-          sendFrame(socket, { id: call.id, result: null });
-          await close();
+          await close({ socket, id: call.id });
           return;
         default:
           throw new Error("Unknown daemon command");

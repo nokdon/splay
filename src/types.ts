@@ -33,6 +33,7 @@ export interface Turn {
   depth: number;
   label: string;
   logPath: string | null;
+  diffPath?: string;
 }
 
 export interface Position {
