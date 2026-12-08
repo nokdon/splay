@@ -431,8 +431,12 @@ def test_tmux(env, info):
         until(lambda: "Native codex" in screen())
         os.write(attached.master, WHEEL_DOWN)
         until(lambda: "Mouse 65·37·11" in screen())
-        until(lambda: attached.output.count(SYNC_ON) > 0 and
-              attached.output.count(SYNC_ON) == attached.output.count(SYNC_OFF) and screen())
+
+        def synchronized():
+            screen()
+            return 0 < attached.output.count(SYNC_ON) == attached.output.count(SYNC_OFF)
+
+        until(synchronized)
         tmux(env, "kill-pane", "-t", target)
         assert any(pane["activity"] != "exited" for pane in rpc(env, "panes"))
     finally:
