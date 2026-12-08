@@ -24,6 +24,7 @@ async function main(): Promise<void> {
 Open or reattach to interactive worktree terminals. The current directory
 is used when no repository is given.
 Ctrl+B opens the Splay menu, including Detach. Ctrl+G opens Diffs.
+Ctrl+Up/Down or Alt+wheel visits turns. Esc returns to the live terminal.
 Ctrl+Left/Right or Alt+Left/Right switches between worktrees.
 `);
     return;

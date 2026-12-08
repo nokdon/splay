@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Terminal, type IBufferCell, type ITerminalAddon } from "@xterm/headless";
 import { spawn, type IPty } from "node-pty";
 import { defaultBg, defaultFg, paneStyle } from "./cells";
+import type { PaneHistory, TerminalLine } from "./pane-history";
 import type { CellRun, PaneCursor, PaneInfo, PaneMouse, PaneProgram, PaneSize } from "./types";
 
 const { Unicode11Addon } = require("@xterm/addon-unicode11") as { Unicode11Addon: new () => ITerminalAddon };
@@ -79,10 +80,12 @@ export class Pane {
   private focused = false;
   private stopping?: Promise<void>;
   private previous: DrawnLine[] = [];
+  private observeTimer?: NodeJS.Timeout;
 
   constructor(
     branchId: string, program: PaneProgram, start: Launch,
-    private readonly update: () => void, private readonly status: () => void, exit: () => void,
+    private readonly update: () => void, private readonly status: () => void, exit: () => Promise<void>,
+    private readonly history?: PaneHistory,
   ) {
     this.info = { branchId, program, activity: "idle" };
     this.term = new Terminal({
@@ -133,11 +136,12 @@ export class Pane {
         // Wait for the emulated stream to reach EOF before publishing the last screen.
         this.term.write("", () => {
           clearTimeout(this.idleTimer);
+          clearTimeout(this.observeTimer);
+          this.observeHistory();
           this.info.exitCode = exitCode;
           this.activity("exited");
           this.update();
-          exit();
-          resolve();
+          void exit().catch(error => process.stderr.write(`splayd: close pane: ${error.message}\n`)).finally(resolve);
         });
       });
     });
@@ -162,6 +166,12 @@ export class Pane {
         this.pty.resume();
       }
       this.update();
+      if (this.history?.observing && !this.observeTimer) {
+        this.observeTimer = setTimeout(() => {
+          this.observeTimer = undefined;
+          this.observeHistory();
+        }, 20).unref();
+      }
     });
     if (this.info.activity !== "attention") this.activity("working");
     clearTimeout(this.idleTimer);
@@ -188,6 +198,7 @@ export class Pane {
     if (this.info.activity === "exited") return;
     if (!paste && (data === esc + "[I" || data === esc + "[O") && !this.term.modes.sendFocusMode) return;
     this.term.scrollToBottom();
+    if (!paste && (data === "\r" || data === "\n")) this.history?.submit();
     if (this.info.activity === "attention") this.activity("idle");
     if (paste && this.term.modes.bracketedPasteMode) data = esc + "[200~" + data + esc + "[201~";
     else if (!paste && this.term.modes.applicationCursorKeysMode) data = data.replace(normalArrows, esc + "O$1");
@@ -226,6 +237,17 @@ export class Pane {
     return this.syncSince && this.term.modes.synchronizedOutputMode ? Math.max(0, 100 - (Date.now() - this.syncSince)) : 0;
   }
 
+  private observeHistory(): void {
+    if (!this.history?.observing) return;
+    const buffer = this.term.buffer.active;
+    const lines: TerminalLine[] = [];
+    for (let y = Math.max(0, buffer.baseY - 96); y < buffer.baseY + this.term.rows; y++) {
+      const line = buffer.getLine(y);
+      if (line) lines.push({ text: line.translateToString(true), wrapped: line.isWrapped });
+    }
+    this.history.observe(lines);
+  }
+
   screen(): PaneScreen {
     const { cols, rows } = this.term;
     const buffer = this.term.buffer.active;
@@ -235,19 +257,24 @@ export class Pane {
       const row = buffer.getLine(y + buffer.viewportY);
       const runs: CellRun[] = [];
       let current: CellRun | undefined;
+      let asciiRun = false;
       for (let x = 0; x < cols; x++) {
         const cell = row?.getCell(x, nullCell);
         const width = cell?.getWidth() ?? 1;
         if (!width) continue;
         const text = cell?.getChars() || " ";
         const style = cell ? cellStyle(cell) : paneStyle;
-        if (current && current[2] === style) {
+        // Address the cell after a wide glyph explicitly. Host terminals can
+        // disagree on the width of a grapheme, especially emoji.
+        const ascii = width === 1 && text.length === 1 && text.charCodeAt(0) < 127;
+        if (ascii && asciiRun && current && current[2] === style) {
           current[0] += text;
           current[1] += width;
         } else {
           current = [text, width, style];
           runs.push(current);
         }
+        asciiRun = ascii;
       }
       const key = JSON.stringify(runs);
       const last = this.previous[y];
@@ -265,7 +292,7 @@ export class Pane {
   }
 
   private async stopProcess(): Promise<void> {
-    if (this.info.activity === "exited") return;
+    if (this.info.activity === "exited") return this.exited;
     await signalSession(this.pty.pid, "SIGHUP");
     await Promise.race([this.exited, delay(250)]);
     await signalSession(this.pty.pid, "SIGKILL");

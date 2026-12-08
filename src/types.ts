@@ -27,6 +27,8 @@ export interface AgentEnvironment {
   voltaHome?: string;
   shell?: string;
   codexHome?: string;
+  claudeHome?: string;
+  agyHome?: string;
 }
 
 export interface DiffStat {
@@ -145,6 +147,8 @@ export interface Turn {
   logPath: string | null;
   diffPath?: string;
   agent?: AgentTurn;
+  dialogue?: { agent: AgentName; path: string; at: number };
+  changes?: DiffStat;
 }
 
 export interface Position {
@@ -172,7 +176,8 @@ export interface Snapshot {
 
 export interface PatchSource {
   path: string;
-  kind: "diff" | "log";
+  kind: "diff" | "log" | "reply";
+  width?: number;
 }
 
 export interface RaceEntry {

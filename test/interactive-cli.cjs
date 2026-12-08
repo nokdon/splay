@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-const { basename } = require("node:path");
+const { basename, dirname, join } = require("node:path");
 const { execFileSync } = require("node:child_process");
-const { writeFileSync } = require("node:fs");
+const { appendFileSync, mkdirSync, readFileSync, writeFileSync } = require("node:fs");
+const { randomUUID } = require("node:crypto");
 
 const agent = basename(process.argv[1]);
 const args = process.argv.slice(2);
@@ -11,10 +12,16 @@ if (process.env.SPLAY_MOCK_CHECK_PATH) execFileSync("splay-path-check");
 const prompt = args.find(arg => arg.startsWith("--prompt-interactive="))?.split("=").slice(1).join("=")
   ?? (args.includes("--") ? args[args.indexOf("--") + 1] : "");
 let screen = "Ready";
+let edge = false;
+let nativePath;
+let ordinal = 0;
+const sessionId = randomUUID();
 const paint = () => {
   process.stdout.write("\x1b[2J\x1b[H\x1b[38;2;13;42;75;48;2;49;27;11m" +
     `Native ${agent} ${process.stdout.columns}x${process.stdout.rows} pid=${process.pid} 界\x1b[0m\r\n` +
-    (prompt ? `Race prompt: ${prompt}\r\n` : "") + screen + "\x1b[5 q");
+    (prompt ? `Race prompt: ${prompt}\r\n` : "") + screen + (edge
+      ? "\x1b[16;1H" + "界" + ".".repeat(Math.max(0, process.stdout.columns - 11)) + "visualize"
+      : "") + "\x1b[5 q");
 };
 process.stdout.write("\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[?2004h");
 process.stdout.on("resize", paint);
@@ -35,10 +42,86 @@ function submit() {
   const submitted = value;
   value = "";
   if (submitted.startsWith("edit ")) writeFileSync("agent-output.txt", submitted.slice(5) + "\n");
+  if (submitted === "edge") { edge = true; paint(); return; }
+  if (submitted === "seed-old-log") {
+    question("ask earlier question", true, 60000);
+    report("Seeded native history");
+    return;
+  }
+  if (submitted.startsWith("ask ") || submitted.startsWith("screen-only ")) {
+    question(submitted, submitted.startsWith("ask "));
+    return;
+  }
   if (submitted === "tick") setTimeout(() => report("Tick after detach"), 450);
   if (submitted === "bell") setTimeout(() => process.stdout.write("\x07"), 450);
   if (submitted === "cwd") return report("CWD " + process.cwd());
   report("Input " + submitted);
+}
+
+function writeEvents(events) {
+  appendFileSync(nativePath, events.map(event => JSON.stringify(event)).join("\n") + "\n");
+}
+
+function openNativeLog() {
+  const cwd = process.cwd();
+  if (agent === "codex") {
+    const root = process.env.CODEX_HOME;
+    nativePath = join(root, "sessions", `rollout-${sessionId}.jsonl`);
+    mkdirSync(dirname(nativePath), { recursive: true });
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(join(root, "state_5.sqlite"));
+    db.exec("CREATE TABLE IF NOT EXISTS threads (id TEXT, cwd TEXT, source TEXT, archived INTEGER, rollout_path TEXT, updated_at INTEGER)");
+    db.prepare("INSERT INTO threads VALUES (?, ?, 'cli', 0, ?, ?)").run(sessionId, cwd, nativePath, Date.now());
+    db.close();
+    writeEvents([{ type: "session_meta", payload: { cwd, source: "cli" } }]);
+  } else if (agent === "claude") {
+    nativePath = join(process.env.CLAUDE_CONFIG_DIR, "projects", cwd.replace(/[^a-zA-Z0-9-]/g, "-"), sessionId + ".jsonl");
+    mkdirSync(dirname(nativePath), { recursive: true });
+  } else {
+    const root = process.env.ANTIGRAVITY_CLI_HOME;
+    const cache = join(root, "cache", "last_conversations.json");
+    mkdirSync(dirname(cache), { recursive: true });
+    let entries = {};
+    try { entries = JSON.parse(readFileSync(cache, "utf8")); } catch {}
+    entries[cwd] = sessionId;
+    writeFileSync(cache, JSON.stringify(entries));
+    nativePath = join(root, "brain", sessionId, ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(nativePath), { recursive: true });
+  }
+}
+
+function question(value, native, age = 0) {
+  const body = value.slice(value.indexOf(" ") + 1);
+  if (!age) {
+    screen = "Ready\r\n› " + body + "\r\n• " + (native ? "Live reply " : "Screen reply ") + body + "\r\n› ";
+    paint();
+  }
+  if (!native) return;
+  if (!nativePath) openNativeLog();
+  const timestamp = new Date(Date.now() - age).toISOString();
+  const content = `Archived ${agent} answer to **${body}** with \`code\`\n\n` +
+    (body === "long proof" ? Array.from({ length: 60 }, (_, i) => `Proof row ${i + 1}`).join("\n") : "Finished.");
+  if (body === "add fib") writeFileSync("fib.js", "export const fib = (n) => n < 2 ? n : fib(n - 1) + fib(n - 2);\n");
+  const id = String(ordinal++);
+  if (agent === "codex") {
+    const event = payload => ({ type: "event_msg", timestamp, payload });
+    writeEvents([
+      event({ type: "item_completed", item: { type: "UserMessage", id, content: [{ type: "text", text: body }] } }),
+      event({ type: "item_completed", item: { type: "AgentMessage", id, content: [{ type: "Text", text: content }] } }),
+      event({ type: "task_complete", last_agent_message: content }),
+    ]);
+  } else if (agent === "claude") {
+    const base = { cwd: process.cwd(), timestamp, uuid: id };
+    writeEvents([
+      { ...base, type: "user", message: { role: "user", content: body } },
+      { ...base, type: "assistant", message: { role: "assistant", content: [{ type: "text", text: content }], stop_reason: "end_turn" } },
+    ]);
+  } else {
+    writeEvents([
+      { type: "USER_INPUT", step_index: Number(id) * 2, created_at: timestamp, status: "DONE", content: `<USER_REQUEST>\n${body}\n</USER_REQUEST>` },
+      { type: "PLANNER_RESPONSE", step_index: Number(id) * 2 + 1, created_at: timestamp, status: "DONE", content, tool_calls: [] },
+    ]);
+  }
 }
 
 let buffered = "";

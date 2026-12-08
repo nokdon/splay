@@ -10,7 +10,7 @@ export const syncQuery = esc + "[?2026$p";
 const syncBegin = esc + "[?2026h";
 const syncEnd = esc + "[?2026l";
 const reset = syncEnd + esc + "[?1000l" + esc + "[?1002l" + esc + "[?1003l" + esc + "[?1004l" +
-  esc + "[?1006l" + esc + "[?2004l" + esc + "[0 q" + esc + "[0m" + esc + "[?25h" + esc + "[?1049l";
+  esc + "[?1006l" + esc + "[?2004l" + esc + "[?7h" + esc + "[0 q" + esc + "[0m" + esc + "[?25h" + esc + "[?1049l";
 const recovery = 'printf 1 >&4\nIFS= read -r unused || :\nprintf "%s" "$2"\nstty "$1" <&3';
 const mousePattern = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/;
 const controls = /[\x00-\x1f\x7f-\x9f]/;
@@ -120,7 +120,7 @@ export class TerminalScreen {
     process.stdin.setRawMode(true);
     process.stdin.on("data", this.receive);
     process.stdout.on("resize", this.onResize);
-    process.stdout.write(esc + "[?1049h" + esc + "[?25l" + esc + "[?1002h" + esc + "[?1004h" +
+    process.stdout.write(esc + "[?1049h" + esc + "[?7l" + esc + "[?25l" + esc + "[?1002h" + esc + "[?1004h" +
       esc + "[?1006h" + esc + "[?2004h" + syncQuery);
   }
 

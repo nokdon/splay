@@ -20,6 +20,7 @@ Splay uses the current directory and starts `splayd` automatically. Pass a repos
 | --- | --- |
 | Ctrl+B | Open the Splay action menu. Press q here to detach |
 | Ctrl+G | Toggle the diff and checkpoint drawer |
+| Ctrl+Up / Ctrl+Down or Alt+wheel | Review one completed turn at a time in the main pane |
 | Ctrl+Left / Ctrl+Right or Alt+Left / Alt+Right | Switch sibling worktrees |
 | Click a space, branch row, or tab | Switch to that repository, task, or worktree |
 | Click + | Fork a worktree and choose its terminal |
@@ -27,7 +28,8 @@ Splay uses the current directory and starts `splayd` automatically. Pass a repos
 | Mouse wheel or PgUp / PgDn in the drawer | Scroll the diff |
 | d / m / e in the drawer | Compare with a sibling / preview Apply / Export |
 | c / f in the drawer | Record a checkpoint / fork from the selected checkpoint |
-| Esc in the drawer | Return focus to the interactive CLI |
+| d / b in turn history | Toggle the inline diff view / fork from the displayed turn |
+| Esc in history or the drawer | Return focus to the interactive CLI |
 
 In the main pane, typing, Escape, Ctrl+C, and slash commands go to the running program. Mouse reports use the pane's own coordinates. Opening the drawer or detaching keeps all PTYs alive. Reattach with `splay` to see the same sessions. When multiple clients view one pane, the most recently focused client sets the PTY size. Use `splay --shutdown` or the explicit menu action to end all daemon-owned sessions.
 
@@ -35,7 +37,9 @@ Splay looks for agents using the attaching shell's PATH and standard user bin di
 
 ## Worktrees and checkpoints
 
-Splay records checkpoints after edits settle and supports a manual capture in the drawer. It stages into a scratch index and keeps snapshots under `refs/splay/`. Historical checkpoints open as diffs and can seed new detached worktrees. A parallel race can give the same initial prompt to two or more real interactive agents in separate worktrees.
+Splay indexes completed questions from each managed CLI's local session records and uses terminal output anchors when needed. A prompt and reply get their own Z turn even when the worktree has zero changes. In the main pane, move through those turns with Ctrl+Up and Ctrl+Down. Each turn keeps its scroll position independently. Moving forward past the newest turn also returns to the live CLI.
+
+Splay stages into a scratch index and keeps each turn's snapshot under `refs/splay/`. Edits outside an agent turn also get debounced checkpoints, and the drawer supports manual capture. Historical snapshots can seed new detached worktrees. Earlier native transcripts can be recovered when a managed branch still points to its original fork checkpoint. A parallel race can give the same initial prompt to multiple agents in separate worktrees.
 
 Managed worktrees stay on the attached repository's mount. Splay tries copy-on-write hydration of portable dependencies and skips unsupported clones. Set `SPLAY_HYDRATE=copy` when starting the daemon to opt into independent copies. Create path-bound Python virtual environments in the managed worktree.
 

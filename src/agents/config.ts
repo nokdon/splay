@@ -19,6 +19,8 @@ export function currentAgentEnvironment(): AgentEnvironment {
     voltaHome: process.env.VOLTA_HOME,
     shell: process.env.SHELL,
     codexHome: process.env.CODEX_HOME,
+    claudeHome: process.env.CLAUDE_CONFIG_DIR,
+    agyHome: process.env.ANTIGRAVITY_CLI_HOME,
   };
 }
 
@@ -31,7 +33,7 @@ export function readAgentEnvironment(value: unknown): AgentEnvironment {
     throw new Error("Invalid client agent environment");
   }
   const result: AgentEnvironment = { path, cwd };
-  for (const key of ["nvmDir", "nvmBin", "npmPrefix", "pnpmHome", "voltaHome", "shell", "codexHome"] as const) {
+  for (const key of ["nvmDir", "nvmBin", "npmPrefix", "pnpmHome", "voltaHome", "shell", "codexHome", "claudeHome", "agyHome"] as const) {
     const option = environment[key];
     if (typeof option === "string" && option.length <= 4096 && !option.includes("\0") && isAbsolute(option)) {
       result[key] = option;

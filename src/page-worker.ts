@@ -1,9 +1,9 @@
 import { createReadStream } from "node:fs";
-import { open, stat } from "node:fs/promises";
+import { open, readFile, stat } from "node:fs/promises";
 import { extname } from "node:path";
 import { parentPort } from "node:worker_threads";
 import type { PatchSource } from "./types";
-import { safeText } from "./text";
+import { safeText, wrapLine } from "./text";
 
 export interface Token {
   type: string;
@@ -14,6 +14,7 @@ export interface Span {
   text: string;
   color?: number;
   bold?: boolean;
+  prompt?: boolean;
 }
 
 export interface Page {
@@ -30,6 +31,7 @@ interface Index {
 }
 
 const indexes = new Map<string, Index>();
+const replies = new Map<string, { bytes: number; rows: ReplyRow[] }>();
 const blockSize = 64;
 const maxLineBytes = 2048;
 const languages: Record<string, string> = {
@@ -116,7 +118,75 @@ function colorLine(line: string, language: string | undefined, diff: boolean): S
   }
 }
 
+interface ReplyRow {
+  text: string;
+  prompt?: boolean;
+  code?: string;
+}
+
+function markdown(row: ReplyRow): Span[] {
+  if (row.prompt) return [{ text: row.text, prompt: true }];
+  if (row.code !== undefined) {
+    try {
+      if (row.code && !prism.languages[row.code]) load(row.code);
+      if (row.code && prism.languages[row.code]) {
+        const spans: Span[] = [];
+        tokens(prism.tokenize(row.text, prism.languages[row.code]), spans);
+        return spans;
+      }
+    } catch { /* Unknown code fences are rendered in plain text. */ }
+    return [{ text: row.text, color: 250 }];
+  }
+  const heading = /^#{1,6}\s+/.exec(row.text);
+  if (heading) return [{ text: row.text.slice(heading[0].length), color: 180, bold: true }];
+  const spans: Span[] = [];
+  let start = 0;
+  for (const match of row.text.matchAll(/`([^`]+)`|\*\*([^*]+)\*\*/g)) {
+    if (match.index > start) spans.push({ text: row.text.slice(start, match.index) });
+    spans.push(match[1] ? { text: match[1], color: 222 } : { text: match[2], bold: true });
+    start = match.index + match[0].length;
+  }
+  if (start < row.text.length) spans.push({ text: row.text.slice(start) });
+  return spans;
+}
+
+async function replyPage(source: PatchSource, start: number): Promise<Page> {
+  const width = Math.max(4, source.width ?? 80);
+  const key = `${source.path}:${width}`;
+  const { size } = await stat(source.path);
+  let cached = replies.get(key);
+  if (!cached || cached.bytes !== size) {
+    const raw = await readFile(source.path, "utf8");
+    const { prompt, reply } = source.path.endsWith(".turn.json") ? JSON.parse(raw) as { prompt: string; reply: string }
+      : { prompt: "", reply: raw };
+    const rows: ReplyRow[] = [];
+    if (prompt) {
+      for (const line of prompt.split("\n")) {
+        for (const text of wrapLine(safeText(line), Math.max(2, width - 2))) {
+          rows.push({ text: (rows.length ? "  " : "› ") + text, prompt: true });
+        }
+      }
+      rows.push({ text: "" });
+    }
+    let fence: string | undefined;
+    for (const rawLine of (reply || "The agent did not record a reply for this prompt.").trimEnd().split("\n")) {
+      const line = safeText(rawLine);
+      const mark = /^\s*```\s*([\w-]*)\s*$/.exec(line);
+      if (mark) {
+        fence = fence !== undefined ? undefined : languages["." + mark[1].toLowerCase()] ?? mark[1].toLowerCase();
+        continue;
+      }
+      for (const text of wrapLine(line, width)) rows.push({ text, code: fence });
+    }
+    cached = { bytes: size, rows };
+    replies.set(key, cached);
+    if (replies.size > 24) replies.delete(replies.keys().next().value!);
+  }
+  return { start, total: cached.rows.length, rows: cached.rows.slice(start, start + blockSize).map(markdown), size };
+}
+
 async function page(source: PatchSource, start: number): Promise<Page> {
+  if (source.kind === "reply") return replyPage(source, start);
   const index = await indexFile(source);
   const { offsets, bytes } = index;
   const total = offsets.length - Number(offsets.at(-1) === bytes);

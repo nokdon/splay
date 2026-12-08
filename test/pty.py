@@ -23,7 +23,10 @@ SPLAY = ROOT / "dist/splay.js"
 ROWS, COLS = 36, 112
 ALT_UP, ALT_DOWN = b"\x1b[1;3A", b"\x1b[1;3B"
 ALT_RIGHT, ALT_LEFT = b"\x1b[1;3C", b"\x1b[1;3D"
+CTRL_UP, CTRL_DOWN = b"\x1b[1;5A", b"\x1b[1;5B"
+CTRL_RIGHT, CTRL_LEFT = b"\x1b[1;5C", b"\x1b[1;5D"
 WHEEL_DOWN, WHEEL_UP = b"\x1b[<65;62;12M", b"\x1b[<64;62;12M"
+ALT_WHEEL_DOWN, ALT_WHEEL_UP = b"\x1b[<73;62;12M", b"\x1b[<72;62;12M"
 QUERY = b"\x1b[?2026$p"
 SYNC_ON = b"\x1b[?2026h"
 SYNC_OFF = b"\x1b[?2026l"
@@ -261,8 +264,11 @@ def test_input_and_resize(env, info):
             term.press(key, has(text))
         term.resize(98, 29)
         term.wait(has("Native codex 73x28"))
+        term.press(b"edge\r", has("visualize"))
+        assert "".join(term.screen.cells[16][-9:]) == "visualize"
         term.press(b"\x02", has("Hide Sidebar"))
         term.press(click(term, "Hide Sidebar"), has("Native codex 98x28"))
+        assert "".join(term.screen.cells[16][-9:]) == "visualize"
         term.press(b"\x02", has("Show Sidebar"))
         term.press(click(term, "Show Sidebar"), has("Native codex 73x28"))
         term.resize(COLS, ROWS)
@@ -441,6 +447,89 @@ def test_race_and_shell(env, folder):
     print("Parallel interactive race, background bell, and actual Bash input and interrupt passed")
 
 
+def test_live_turns(env, folder):
+    repo = make_repo(env, folder, "live-turns")
+    term = terminal(env, repo, "--agent", "codex")
+    try:
+        term.wait(has("Native codex"))
+        assert "Ctrl+↑↓ Z" in term.screen.text() and "Ctrl+G diffs Ctrl+B menu" in term.screen.text()
+        for expected, prompt in enumerate(("hello there", "long proof", "add fib"), start=1):
+            term.press(f"ask {prompt}\r".encode(), has(f"Live reply {prompt}"))
+            term.wait(has(f"Live · Z{expected}"))
+        term.press(CTRL_UP, lambda text: "[Z3: add fib" in text and "Archived codex answer to add fib with code" in text
+                   and "+export const fib" in text)
+        term.press(b"d", lambda text: "+export const fib" in text and "Archived codex answer" not in text)
+        term.press(b"d", has("Archived codex answer"))
+        term.press(ALT_WHEEL_UP, lambda text: "[Z2: long proof]" in text and "Archived codex answer to long proof" in text
+                   and "hello there" in text and "add fib" not in text)
+        term.press(b"\x1b[6~", has("Proof row 52"))
+        top = next(line.rsplit("│", 1)[-1].strip() for line in term.screen.text().splitlines() if "Proof row " in line)
+        term.press(CTRL_UP, has("Archived codex answer to hello there"))
+        term.press(CTRL_DOWN, lambda text: "[Z2: long proof]" in text and top in text and "Proof row 52" in text)
+        term.press(ALT_WHEEL_DOWN, has("Archived codex answer to add fib"))
+        term.press(CTRL_DOWN, has("Live reply add fib"))
+        term.press(CTRL_UP, has("[Z3: add fib"))
+        term.press(CTRL_UP, has("[Z2: long proof]"))
+        term.press(CTRL_UP, has("[Z1: hello there]"))
+        term.press(b"b", has("Start a fork at Z1"))
+        term.press(click(term, "agy"), has("Native agy"))
+        snapshot = rpc(env, "snapshot")
+        workspace = next(item for item in snapshot["workspaces"] if item["root"] == str(repo))
+        fork = next(branch for branch in snapshot["branches"] if branch["workspaceId"] == workspace["id"] and branch["name"] == "fork-1")
+        assert not Path(fork["path"], "fib.js").exists()
+        term.press(CTRL_LEFT, has("Live reply add fib"))
+        term.press(CTRL_UP, has("[Z3: add fib"))
+        term.press(CTRL_RIGHT, has("[Z1: hello there]"))
+        term.press(CTRL_LEFT, has("[Z3: add fib"))
+        term.press(b"\x1b", has("Live reply add fib"))
+        term.press(CTRL_RIGHT, has("Native agy"))
+        term.press(b"ask convergence theorem\r", has("Live reply convergence theorem"))
+        term.wait(has("Live · Z2"))
+        term.press(CTRL_UP, has("Archived agy answer to convergence theorem"))
+        term.press(b"\x1b", has("Live reply convergence theorem"))
+        term.recover()
+    finally:
+        term.close()
+
+    claude = terminal(env, repo, "--task", "claude", "--agent", "claude")
+    try:
+        claude.wait(has("Native claude"))
+        claude.press(b"ask second provider\r", has("Live reply second provider"))
+        claude.wait(has("Live · Z1"))
+        claude.press(CTRL_UP, has("Archived claude answer to second provider"))
+        claude.press(b"\x1b", has("Live reply second provider"))
+        claude.press(b"screen-only terminal anchor\r", has("Screen reply terminal anchor"))
+        claude.wait(has("Live · Z2"))
+        claude.press(ALT_WHEEL_UP, lambda text: "[Z2: terminal anchor]" in text and "Screen reply terminal anchor" in text)
+        claude.press(b"\x1b", has("Native claude"))
+        claude.recover()
+    finally:
+        claude.close()
+    print("Main-pane Z passed native Codex, agy, Claude, terminal fallback, exact Y and X depth, inline diff and a historical fork")
+
+
+def test_activation(env, folder):
+    repo = make_repo(env, folder, "activation")
+    term = terminal(env, repo, "--agent", "codex")
+    try:
+        term.wait(has("Native codex"))
+        term.press(b"seed-old-log\r", has("Seeded native history"))
+        term.recover()
+    finally:
+        term.close()
+    linked = shutil.which("splay", path=env["PATH"])
+    launcher = [linked] if linked and Path(linked).resolve() == SPLAY.resolve() else ["node", str(SPLAY)]
+    command(env, *launcher, "--shutdown")
+    reopened = terminal(env, repo)
+    try:
+        reopened.wait(lambda text: "Native codex" in text and "Live · Z1 · 0 files" in text)
+        reopened.press(CTRL_UP, has("Archived codex answer to earlier question"))
+        reopened.recover()
+    finally:
+        reopened.close()
+    print("splay --shutdown followed by splay activated the rebuilt daemon and recovered a prior pure Q&A")
+
+
 def benchmark(env, info):
     assert info["turns"] == 600 and info["lines"] == 50000
     term = terminal(env, info["repos"][0]["directory"])
@@ -478,8 +567,24 @@ def benchmark(env, info):
             states.append(term.screen.text().split("pid=", 1)[1].split()[0])
         inputs = [(ALT_LEFT, 1), (ALT_LEFT, 0), (ALT_RIGHT, 1), (ALT_RIGHT, 2)] * 30
         panes = [term.press(key, has(f"pid={states[index]}")) for key, index in inputs]
+        main_z = []
+        for repo, fixture in enumerate(info["repos"], start=1):
+            term.press(click(term, f"repo-{repo}"), has("Native codex"))
+            os.write(term.master, click(term, "main", row=0))
+            term.wait(lambda text: "Live · Z119" in text and "Native codex" in text)
+            for branch, count in enumerate(fixture["depths"]):
+                def active(depth):
+                    label = f"R{repo}B{branch}T{depth:03}"
+                    return lambda text: all(marker in text for marker in (f"[Z{depth}: {label}", f"Response for {label}", "diff --git"))
+                main_z.append(term.press(CTRL_RIGHT if branch else CTRL_UP, active(count)))
+                for depth in range(count - 1, 0, -1):
+                    main_z.append(term.press(CTRL_UP, active(depth)))
+                for depth in range(2, count + 1):
+                    main_z.append(term.press(CTRL_DOWN, active(depth)))
+        term.press(b"\x1b", has("Native codex"))
         term.recover()
-        for title, values in (("Z drawer navigation", samples), ("Live PTY branch switch", panes), ("50k log scroll", log_samples)):
+        for title, values in (("Z drawer navigation", samples), ("Main-pane Z navigation", main_z),
+                              ("Live PTY branch switch", panes), ("50k log scroll", log_samples)):
             ordered = sorted(values)
             count = len(ordered)
             print(f"{title} ({count} samples) p50={ordered[count//2]:.2f} ms "
@@ -535,7 +640,9 @@ def main():
                 (bins / name).chmod(0o755)
             (bins / "splay-path-check").write_text("#!/bin/sh\nexit 0\n")
             (bins / "splay-path-check").chmod(0o755)
-            env.update(PATH=f"{bins}:{env['PATH']}", SPLAY_MOCK_CHECK_PATH="1", SHELL="/bin/bash")
+            env.update(PATH=f"{bins}:{env['PATH']}", SPLAY_MOCK_CHECK_PATH="1", SHELL="/bin/bash",
+                       CODEX_HOME=str(Path(state, "codex")), CLAUDE_CONFIG_DIR=str(Path(state, "claude")),
+                       ANTIGRAVITY_CLI_HOME=str(Path(state, "agy")))
         try:
             if args.live:
                 live(env, folder, args.live)
@@ -550,6 +657,8 @@ def main():
                     test_tmux(env, info)
                     test_git_drawer(env, folder)
                     test_race_and_shell(env, folder)
+                    test_live_turns(env, folder)
+                    test_activation(env, folder)
         finally:
             if Path(state, "splay.sock").exists():
                 rpc(env, "shutdown")

@@ -22,6 +22,8 @@ Create a detached sibling worktree at the selected checkpoint and start the chos
 
 Each managed worktree is watched for edits. After changes settle, Splay records an immutable checkpoint when the content differs from its tip. Manual checkpoints are also available. Checkpoints include untracked, non-ignored files via a scratch Git index. Source HEAD, branches, and staging remain intact. Private refs keep checkpoints reachable through Git GC. Worktrees stay on the source mount so Btrfs can use reflinks; dependency directories are skipped when safe CoW hydration is unavailable, with full copy opt-in.
 
+The daemon indexes prompts and replies from the managed Codex, Antigravity, and Claude sessions using their native local records and terminal output anchors. Each completed turn owns an immutable checkpoint even when the tree is identical to its parent. Live input and output remain in the native PTY. Historical turns occupy the main pane with stacked headers, an isolated formatted reply, and any inline diff. Scroll positions are independent per turn, and X navigation retains the requested Z depth across shorter branches.
+
 The **Diffs** drawer opens over the PTY and takes keyboard focus. Browse the checkpoint list using arrows or j/k and inspect each parent-to-child diff. Fork from any checkpoint. Compare the active worktree with a sibling, or preview, confirm, and apply the branch's net changes to the source with its staging intact. Export creates a clean Git branch from the source baseline. Apply or Export can prune an unused clean worktree. A worktree with a live PTY stays available.
 
 ## 4. Input
@@ -31,17 +33,19 @@ With the terminal focused, normal typing, arrows, slash commands, Escape, and Ct
 | Input | Action |
 | --- | --- |
 | Ctrl+Left / Ctrl+Right or Alt+Left / Alt+Right | Switch sibling worktrees |
+| Ctrl+Up / Ctrl+Down or Alt+wheel | Review turns in the main pane |
 | Ctrl+G or Diffs badge | Toggle the checkpoint drawer |
 | Ctrl+B or menu | Open Splay's action menu |
 | Up / Down or j / k in drawer | Select a checkpoint |
 | d / m / e in drawer | Compare siblings / preview Apply / Export |
 | c / f in drawer | Record a checkpoint / fork selected checkpoint |
-| Esc in a Splay view | Return focus to the CLI |
+| d / b in turn history | Toggle the diff / fork from this turn |
+| Esc or past the newest turn | Return focus to the CLI |
 
 The action menu includes Fork Worktree, New Agent Tab, Parallel Race Worktrees, Diff and Checkpoints, Apply to Main, Export Branch, Switch Space or Repo, Toggle Sidebar, Detach, and Shutdown Daemon.
 
 ## 5. Performance and Verification
 
 - Emulate the full terminal stream in the daemon. Batch screen updates to at most 60 Hz and paint changed cells with DEC 2026 synchronized output where supported. Render the visible diff rows and syntax-highlight them off the input loop.
-- Verify typed input, raw terminal controls, truecolor, mouse and wheel, exact reattach, simultaneous worktrees, and resize against a real Linux PTY. Smoke test the installed Codex, Antigravity, and Claude interactive screens in disposable worktrees.
+- Verify typed input, raw terminal controls, truecolor, mouse and wheel, right-edge rendering after resize, exact reattach, and simultaneous worktrees against a real Linux PTY. Check pure questions, editable turns, and historical forks for each supported native record format.
 - Retain the Git isolation, Btrfs reflink, Git GC, journal recovery, Apply and Export, and SIGKILL TTY guard checks. Benchmark PTY branch switching and Z navigation on the 600-checkpoint fixture against the 16 ms target.

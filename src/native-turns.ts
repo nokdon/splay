@@ -1,0 +1,93 @@
+import type { AgentName } from "./types";
+
+export type NativeEvent =
+  | { kind: "prompt"; key: string; text: string; at: number }
+  | { kind: "reply"; text: string }
+  | { kind: "end"; text?: string };
+
+type Fields = Record<string, unknown>;
+
+function fields(value: unknown): Fields {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Fields : {};
+}
+
+function text(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function content(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value)) return "";
+  return value.map(value => {
+    const block = fields(value);
+    if (["text", "Text", "input_text", "output_text"].includes(text(block.type))) return text(block.text);
+    if (["image", "input_image", "local_image"].includes(text(block.type))) return "[Image]";
+    return "";
+  }).filter(Boolean).join("\n");
+}
+
+function timestamp(value: unknown): number {
+  if (typeof value === "number") return value < 1e11 ? value * 1000 : value;
+  return Date.parse(text(value)) || 0;
+}
+
+function prompt(key: string, value: string, at: number): NativeEvent[] {
+  return value.trim() ? [{ kind: "prompt", key, text: value.trim(), at }] : [];
+}
+
+function reply(value: string, end = false): NativeEvent[] {
+  const events: NativeEvent[] = value.trim() ? [{ kind: "reply", text: value }] : [];
+  if (end) events.push({ kind: "end" });
+  return events;
+}
+
+/** Decode the authored messages and boundaries, leaving tools and injected context to the live CLI. */
+export function nativeEvents(agent: AgentName, value: unknown, cursor: number, cwd: string): NativeEvent[] {
+  const row = fields(value);
+  if (agent === "codex") {
+    if (row.type !== "event_msg") return [];
+    const payload = fields(row.payload);
+    const item = fields(payload.item);
+    const key = text(item.id) || text(payload.id) || String(row.ordinal ?? cursor);
+    if (payload.type === "item_completed" && item.type === "UserMessage") {
+      return prompt(key, content(item.content), timestamp(row.timestamp));
+    }
+    if (payload.type === "user_message") return prompt(key, text(payload.message), timestamp(row.timestamp));
+    if (payload.type === "item_completed" && item.type === "AgentMessage") return reply(content(item.content));
+    if (payload.type === "agent_message") return reply(text(payload.message));
+    if (["task_complete", "turn_completed", "task_aborted", "turn_aborted"].includes(text(payload.type))) {
+      return [{ kind: "end", text: text(payload.last_agent_message) }];
+    }
+    return [];
+  }
+  if (agent === "claude") {
+    if (row.isSidechain || row.isMeta || (row.cwd && row.cwd !== cwd)) return [];
+    const message = fields(row.message);
+    const value = content(message.content);
+    if (row.type === "user" && message.role === "user") {
+      if (/^\s*<(?:local-command-|command-(?:name|message|args)|system-reminder)\b[^>]*>/.test(value)) return [];
+      return prompt(text(row.uuid) || String(cursor), value, timestamp(row.timestamp));
+    }
+    if (row.type === "assistant" && message.role === "assistant") {
+      const stop = ["end_turn", "stop_sequence", "max_tokens", "refusal"].includes(text(message.stop_reason));
+      return reply(value, stop);
+    }
+    if (row.type === "result" || (row.type === "system" && row.subtype === "turn_duration")) {
+      return [{ kind: "end" }];
+    }
+    return [];
+  }
+
+  if (row.type === "USER_INPUT") {
+    const raw = text(row.content);
+    const request = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(raw);
+    return prompt(String(row.step_index ?? cursor), request?.[1] ?? raw, timestamp(row.created_at));
+  }
+  if (row.type === "PLANNER_RESPONSE" && (!row.status || row.status === "DONE")) {
+    const value = text(row.content);
+    const hasTools = Array.isArray(row.tool_calls) && row.tool_calls.length > 0;
+    return reply(value, !!value.trim() && !hasTools);
+  }
+  if (["FINISH", "TURN_END", "ERROR"].includes(text(row.type))) return [{ kind: "end" }];
+  return [];
+}

@@ -10,7 +10,7 @@ function git(directory, args, input) {
   }).trim();
 }
 
-async function seed(engine, directory, lengths, number) {
+async function seed(engine, directory, lengths, number, dialogueDirectory) {
   await mkdir(directory);
   git(directory, ["init", "-q"]);
   await writeFile(join(directory, "code.js"), "// fixture\n");
@@ -25,6 +25,7 @@ async function seed(engine, directory, lengths, number) {
   const importScript = [];
   const histories = [];
   const refs = [];
+  const replies = [];
   let mark = 0;
   for (let index = 0; index < branches.length; index++) {
     const branch = { ...branches[index], name: ["main", "short", "shortest"][index] };
@@ -43,8 +44,15 @@ async function seed(engine, directory, lengths, number) {
         `commit ${ref}\nmark :${commit}\ncommitter Fixture <fixture@localhost> 1700000000 +0000\n` +
         `data ${label.length}\n${label}\nfrom ${parent}\nM 100644 :${blob} code.js\n\n`,
       );
-      refs.push({ ref, turn: { id, workspaceId: workspace.id, branchId: branch.id,
-        parentId: history.at(-1)?.id ?? root.id, depth, label, logPath: null } });
+      const turn = { id, workspaceId: workspace.id, branchId: branch.id,
+        parentId: history.at(-1)?.id ?? root.id, depth, label, logPath: null };
+      if (dialogueDirectory) {
+        const path = join(dialogueDirectory, id + ".turn.json");
+        turn.dialogue = { agent: "codex", path, at: 1700000000000 + depth };
+        turn.changes = { added: 96, deleted: depth === 1 ? 1 : 96, files: 1 };
+        replies.push({ path, data: JSON.stringify({ prompt: label, reply: `Response for **${label}**` }) });
+      }
+      refs.push({ ref, turn });
       history.push(refs.at(-1).turn);
       parent = ":" + commit;
     }
@@ -58,6 +66,9 @@ async function seed(engine, directory, lengths, number) {
     for (const { ref, turn } of refs) engine.store.putTurn({ ...turn, oid: objects.get(ref) });
     for (const branch of branches) engine.store.putBranch(branch);
   });
+  for (let cursor = 0; cursor < replies.length; cursor += 16) {
+    await Promise.all(replies.slice(cursor, cursor + 16).map(reply => writeFile(reply.path, reply.data)));
+  }
   for (const branch of branches) {
     const tip = engine.store.turn(branch.tipId);
     git(branch.path, ["reset", "--hard", tip.oid]);
@@ -74,7 +85,8 @@ async function main() {
     const large = mode === "benchmark";
     const lengths = large ? [119, 100, 80] : [5, 3, 2];
     const repos = [];
-    for (let i = 1; i <= 2; i++) repos.push(await seed(engine, join(folder, `repo-${i}`), lengths, i));
+    const dialogueDirectory = large ? join(state, "logs") : undefined;
+    for (let i = 1; i <= 2; i++) repos.push(await seed(engine, join(folder, `repo-${i}`), lengths, i, dialogueDirectory));
     const turns = engine.snapshot().turns;
     for (let cursor = 0; cursor < turns.length; cursor += 6) {
       const current = turns.slice(cursor, cursor + 6);

@@ -4,6 +4,7 @@ import type { Socket } from "node:net";
 import { agentNames, codexTrustArgs, resolveAgents } from "./agents/config";
 import type { Engine } from "./engine";
 import { Pane, type PaneScreen } from "./pane";
+import { NativeTurnWatch, PaneHistory } from "./pane-history";
 import type { AgentEnvironment, PaneFrame, PaneInfo, PaneMouse, PaneSize, PaneStart } from "./types";
 import { sendFrame } from "./wire";
 
@@ -20,6 +21,7 @@ export class Panes {
   private readonly subscriptions = new Map<Socket, Subscription>();
   private readonly timers = new Map<string, NodeJS.Timeout>();
   private readonly lastPaint = new Map<string, number>();
+  private readonly transcripts = new NativeTurnWatch();
   private closing = false;
 
   constructor(private readonly engine: Engine, private readonly status: (info: PaneInfo) => void) {}
@@ -49,6 +51,8 @@ export class Panes {
         ...process.env, PATH: path, SHELL: shell, TERM: "xterm-256color", COLORTERM: "truecolor",
       };
       if (client.codexHome) environment.CODEX_HOME = client.codexHome;
+      if (client.claudeHome) environment.CLAUDE_CONFIG_DIR = client.claudeHome;
+      if (client.agyHome) environment.ANTIGRAVITY_CLI_HOME = client.agyHome;
       for (const key of ["TMUX", "TMUX_PANE", "STY", "LINES", "COLUMNS", "TERM_PROGRAM", "GIT_INDEX_FILE",
         "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) {
         delete environment[key];
@@ -63,11 +67,26 @@ export class Panes {
         else args.push("--", request.prompt);
       }
       const size = this.controller(branchId) ?? request;
+      const recoverHistory = !request.prompt && branch.program === program && branch.tipId === branch.forkTurnId;
+      const history = program === "shell" ? undefined : new PaneHistory(program,
+        active => this.engine.paneTurnActivity(branchId, active),
+        capture => {
+          void this.engine.recordDialogue(branchId, capture).catch(error => {
+            process.stderr.write(`splayd: save turn: ${error.message}\n`);
+          });
+        }, request.prompt, recoverHistory);
       const pane = new Pane(branchId, program, { cols: size.cols, rows: size.rows, cwd, environment, args, executable },
-        () => this.schedule(branchId), () => this.publishInfo(branchId), () => {
+        () => this.schedule(branchId), () => this.publishInfo(branchId), async () => {
+          await this.transcripts.flush(branchId);
+          this.transcripts.remove(branchId);
+          history?.close();
           this.engine.endPane(branchId);
           if (!this.closing) void this.engine.capture(branchId, false).catch(() => {});
-        });
+        }, history);
+      if (history && program !== "shell") this.transcripts.track({
+        id: branchId, program, cwd, codexHome: environment.CODEX_HOME,
+        claudeHome: environment.CLAUDE_CONFIG_DIR, agyHome: environment.ANTIGRAVITY_CLI_HOME,
+      }, events => history.native(events));
       existing?.dispose();
       this.panes.set(branchId, pane);
       for (const subscription of this.subscriptions.values()) {
@@ -193,6 +212,7 @@ export class Panes {
     this.closing = true;
     await Promise.allSettled(this.starting.values());
     await Promise.all([...this.panes.keys()].map(id => this.remove(id)));
+    await this.transcripts.close();
   }
 }
 

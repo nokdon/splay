@@ -140,11 +140,11 @@ export class Navigation {
     return trail.reverse();
   }
 
-  selectCheckpoint(turn: Turn): void {
+  selectCheckpoint(turn: Turn, keepDepth = false): void {
     if (this.atDepth(this.branch, turn.depth).id !== turn.id) return;
     this.position.turnId = turn.id;
-    this.position.depth = turn.depth;
-    this.position.forkTurnId = this.family(this.branch.id, turn.depth, this.position.forkTurnId);
+    if (!keepDepth) this.position.depth = turn.depth;
+    this.position.forkTurnId = this.family(this.branch.id, this.position.depth, this.position.forkTurnId);
   }
 
   next(turn = this.turn): Turn | undefined {
@@ -183,14 +183,16 @@ export class Navigation {
     this.position.turnId = target.turn.id;
   }
 
-  selectBranch(id: string, showTip = false): void {
+  selectBranch(id: string, showTip = false, keepDepth = false): void {
     const branch = this.branches.get(id);
     if (!branch || !branch.path) return;
-    const turn = this.turns.get(showTip ? branch.tipId : branch.forkTurnId)!;
+    const turn = keepDepth ? this.atDepth(branch, this.position.depth)
+      : this.turns.get(showTip ? branch.tipId : branch.forkTurnId)!;
+    const depth = keepDepth ? this.position.depth : turn.depth;
     this.state.workspaceId = branch.workspaceId;
     this.state.positions[branch.workspaceId] = {
-      branchId: branch.id, turnId: turn.id, depth: turn.depth,
-      forkTurnId: this.family(branch.id, turn.depth, showTip ? this.position?.forkTurnId : branch.forkTurnId),
+      branchId: branch.id, turnId: turn.id, depth,
+      forkTurnId: this.family(branch.id, depth, showTip ? this.position?.forkTurnId : branch.forkTurnId),
     };
   }
 }

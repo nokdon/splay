@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, open, readdir, realpath, rm } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
@@ -9,6 +9,7 @@ import { runAgent, type AdapterRequest, type AdapterResult } from "./agents/run"
 import { carryOver, makeAgentFiles, Transcript } from "./agents/transcript";
 import { Store, type JournalEntry } from "./store";
 import { WorktreeWatch } from "./worktree-watch";
+import type { DialogueCapture } from "./pane-history";
 import type { AgentEnvironment, AgentName, AgentSession, AgentTurn, ApplyPreview, ApplyResult, Approval, Branch, ExportResult, LiveTurn, PaneProgram, PatchSource, RaceEntry, Repository, Snapshot, Turn, ViewState, Workspace } from "./types";
 import { errorMessage } from "./types";
 
@@ -22,6 +23,12 @@ interface AgentJob {
   controller: AbortController;
   completion: Promise<void>;
   permissions: Map<string, { request: Approval; settle: (answer: boolean | null) => void }>;
+}
+
+interface Checkpoint {
+  tree?: string;
+  agent?: { metadata: AgentTurn; logPath: string };
+  dialogue?: NonNullable<Turn["dialogue"]> & { id: string };
 }
 
 function required<T>(value: T | undefined, what: string): T {
@@ -47,6 +54,8 @@ export class Engine {
   private readonly agentRuns = new Map<string, AgentJob>();
   private readonly sessionLocks = new Set<string>();
   private readonly interactive = new Set<string>();
+  private readonly interactiveTurn = new Set<string>();
+  private readonly deferredCaptures = new Set<string>();
   private readonly watches?: WorktreeWatch;
   private queue: Promise<unknown> = Promise.resolve();
   private revision = 0;
@@ -57,7 +66,10 @@ export class Engine {
     this.scratch = join(state, "scratch");
     this.patches = join(state, "patches");
     this.logs = join(state, "logs");
-    if (watchWorktrees) this.watches = new WorktreeWatch(id => this.capture(id, false));
+    if (watchWorktrees) this.watches = new WorktreeWatch(id => this.mutate(async () => {
+      if (this.interactiveTurn.has(id)) this.deferredCaptures.add(id);
+      else await this.captureEdits(id);
+    }));
   }
 
   async recover(): Promise<void> {
@@ -247,7 +259,7 @@ export class Engine {
       git.workingTree(branch.path, this.scratch),
       git.treeOf(workspace, tip.oid),
     ]);
-    if (tree !== previous) return this.recordCheckpoint(branch, manual ? "Manual checkpoint" : "Worktree edits", undefined, tree);
+    if (tree !== previous) return this.recordCheckpoint(branch, manual ? "Manual checkpoint" : "Worktree edits", { tree });
     if (!branch.changes) {
       const baseline = required(this.store.turn(workspace.rootTurnId), "Task baseline");
       this.store.putBranch({ ...branch, changes: await git.diffStat(workspace, baseline.oid, tip.oid) });
@@ -276,31 +288,68 @@ export class Engine {
 
   endPane(branchId: string): void {
     this.interactive.delete(branchId);
+    this.interactiveTurn.delete(branchId);
   }
 
-  private recordCheckpoint(
-    branch: Branch, label: string, agent?: { metadata: AgentTurn; logPath: string }, tree?: string,
-  ): Promise<Turn> {
+  paneTurnActivity(branchId: string, active: boolean): void {
+    if (active) this.interactiveTurn.add(branchId);
+    else {
+      this.interactiveTurn.delete(branchId);
+      if (this.deferredCaptures.delete(branchId)) void this.capture(branchId, false).catch(() => {});
+    }
+  }
+
+  recordDialogue(branchId: string, capture: DialogueCapture): Promise<Turn> {
+    const id = createHash("sha256").update(branchId).update("\0").update(capture.key).digest("hex");
+    return this.mutate(async () => {
+      const existing = this.store.turn(id);
+      if (existing) return existing;
+      const branch = required(this.store.branch(branchId), "Branch");
+      const path = join(this.logs, id + ".turn.json");
+      const prompt = capture.prompt.slice(0, 48000);
+      // Older prompts can share a known unchanged checkpoint. Never use newer
+      // worktree contents to manufacture an older diff.
+      const recoveredTree = capture.recovered
+        ? await git.treeOf(required(this.store.workspace(branch.workspaceId), "Workspace"),
+          required(this.store.turn(branch.tipId), "Branch tip").oid)
+        : undefined;
+      await writeFile(path, JSON.stringify({ prompt, reply: capture.reply }), { mode: 0o600 });
+      try {
+        return await this.recordCheckpoint(branch, prompt.replace(/\s+/gu, " ").trim().slice(0, 92), {
+          tree: recoveredTree, dialogue: { id, agent: capture.agent, path, at: capture.at },
+        });
+      } catch (error) {
+        await rm(path, { force: true });
+        throw error;
+      }
+    });
+  }
+
+  private recordCheckpoint(branch: Branch, label: string, options: Checkpoint = {}): Promise<Turn> {
     if (!branch.path) throw new Error("This branch has no worktree");
     const directory = branch.path;
     const parent = required(this.store.turn(branch.tipId), "Parent turn");
     const workspace = required(this.store.workspace(branch.workspaceId), "Workspace");
     const baseline = required(this.store.turn(workspace.rootTurnId), "Task baseline");
-    const turnId = randomUUID();
+    const { tree, agent, dialogue } = options;
+    const turnId = dialogue?.id ?? randomUUID();
     const ref = git.turnRef(workspace.id, turnId);
     const entry: JournalEntry = { id: randomUUID(), mode: "create", repo: workspace, ref };
     return this.withJournal(entry, async () => {
       const oid = tree ? await git.commitTree(directory, tree, parent.oid)
         : await git.checkpoint(directory, this.scratch, parent.oid);
       await git.pin(workspace, ref, oid);
-      const [{ path: diffPath }, changes] = await Promise.all([
+      const branchStats = git.diffStat(workspace, baseline.oid, oid);
+      const [{ path: diffPath }, changes, turnChanges] = await Promise.all([
         this.cachePatch(workspace, parent.oid, oid),
-        git.diffStat(workspace, baseline.oid, oid),
+        branchStats,
+        parent.id === baseline.id ? branchStats : git.diffStat(workspace, parent.oid, oid),
       ]);
       const turn: Turn = {
         id: turnId, workspaceId: workspace.id, branchId: branch.id, parentId: parent.id, oid,
         depth: parent.depth + 1, label: label.trim() || `Checkpoint ${parent.depth + 1}`,
-        logPath: agent?.logPath ?? null, diffPath, agent: agent?.metadata,
+        logPath: agent?.logPath ?? null, diffPath, agent: agent?.metadata, changes: turnChanges,
+        dialogue: dialogue && { agent: dialogue.agent, path: dialogue.path, at: dialogue.at },
       };
       this.store.transaction(() => {
         this.store.putTurn(turn);
@@ -425,7 +474,7 @@ export class Engine {
       }
       try {
         const label = prompt.trim().replace(/\s+/g, " ").slice(0, 72);
-        await this.recordCheckpoint(branch, label, { metadata, logPath: files.trace });
+        await this.recordCheckpoint(branch, label, { agent: { metadata, logPath: files.trace } });
       } catch (error) {
         await transcript.note(`Checkpoint failed: ${errorMessage(error)}`).catch(() => {});
         this.store.putBranch({ ...branch, live: { id: metadata.runId, agent, logPath: files.trace }, status: "error" });
