@@ -31,9 +31,18 @@ jobs:
         if: runner.os == 'macOS'
         run: command -v tmux || HOMEBREW_NO_AUTO_UPDATE=1 brew install tmux
       - run: npm ci
-      - run: npm run build
         id: build
       - run: npm test
+      - name: Install Splay from Git
+        env:
+          SPLAY_INSTALL_DIR: ${{ runner.temp }}/splay-install
+          SPLAY_INSTALL_BIN_DIR: ${{ runner.temp }}/splay-bin
+        run: |
+          export SPLAY_INSTALL_SOURCE="git+file://$GITHUB_WORKSPACE#$GITHUB_SHA"
+          sh ./install.sh
+          "$SPLAY_INSTALL_BIN_DIR/splay" --help
+          printf '%s\n' "$SPLAY_INSTALL_BIN_DIR" >> "$GITHUB_PATH"
+          printf 'SPLAY_TEST_CLI=%s/splay\n' "$SPLAY_INSTALL_BIN_DIR" >> "$GITHUB_ENV"
       - run: npm run test:tty
       - name: Benchmark navigation
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

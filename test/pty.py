@@ -23,7 +23,7 @@ import unicodedata
 
 
 ROOT = Path(__file__).resolve().parent.parent
-SPLAY = ROOT / "dist/splay.js"
+SPLAY = Path(os.environ.get("SPLAY_TEST_CLI", ROOT / "dist/splay.js")).resolve()
 ROWS, COLS = 36, 112
 SIDEBAR = 28
 RIGHT_WARNING = "▲ 1 warning · f2 to view"

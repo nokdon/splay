@@ -11,8 +11,13 @@
     "splay": "dist/splay.js",
     "splayd": "dist/splayd.js"
   },
+  "files": [
+    "dist/",
+    "scripts/fix-darwin-pty.cjs"
+  ],
   "scripts": {
     "postinstall": "node scripts/fix-darwin-pty.cjs",
+    "prepare": "npm run build",
     "build": "tsc -p tsconfig.json",
     "splay": "node dist/splay.js",
     "test": "node --test --test-concurrency=1 test/*.test.cjs",
