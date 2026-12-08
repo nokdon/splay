@@ -1,8 +1,8 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, createWriteStream } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, rmdir } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { lstat, mkdir, mkdtemp, open, opendir, readFile, readlink, realpath, rename, rm, rmdir } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import type { Repository } from "./types";
 
@@ -155,7 +155,19 @@ export async function removeWorktree(repo: Repository, path: string): Promise<vo
   });
 }
 
-export async function hydrate(source: string, worktree: string): Promise<void> {
+const cannotReflink = /Operation not supported|Invalid cross-device link|Function not implemented|Inappropriate ioctl|Invalid argument/;
+
+async function relocatable(copy: string, target: string, worktree: string): Promise<boolean> {
+  for await (const entry of await opendir(copy, { recursive: true })) {
+    if (!entry.isSymbolicLink()) continue;
+    const link = await readlink(join(entry.parentPath, entry.name));
+    const destination = resolve(target, relative(copy, entry.parentPath), link);
+    if (isAbsolute(link) || (destination !== worktree && !destination.startsWith(worktree + "/"))) return false;
+  }
+  return true;
+}
+
+export async function hydrate(source: string, worktree: string, allowFullCopy = false): Promise<void> {
   for (const name of ["node_modules", ".venv"]) {
     const origin = join(source, name);
     const target = join(worktree, name);
@@ -168,19 +180,31 @@ export async function hydrate(source: string, worktree: string): Promise<void> {
       if (error.code !== "ENOENT") throw error;
       return false;
     })) continue;
-    if (await mountId(origin) !== await mountId(worktree)) continue;
+    if (name === ".venv" && await lstat(join(origin, "pyvenv.cfg")).then(() => true, error => {
+      if (error.code !== "ENOENT") throw error;
+      return false;
+    })) continue;
+    const sameMount = await mountId(origin) === await mountId(worktree);
+    if (!sameMount && !allowFullCopy) continue;
     const staging = await mkdtemp(join(worktree, ".splay-hydration-"));
     try {
       const copy = join(staging, name);
-      try {
-        await execute("cp", ["-a", "--reflink=always", "--", origin, copy], worktree, {
-          ...process.env, LC_ALL: "C",
-        });
-      } catch (error) {
-        if (/Operation not supported|Invalid cross-device link|Function not implemented|Inappropriate ioctl|Invalid argument/.test((error as Error).message)) continue;
-        throw error;
+      const copyWith = (policy: "always" | "never") => execute("cp", [
+        "-a", `--reflink=${policy}`, "--", origin, copy,
+      ], worktree, { ...process.env, LC_ALL: "C" });
+      if (sameMount) {
+        try {
+          await copyWith("always");
+        } catch (error) {
+          if (!cannotReflink.test((error as Error).message)) throw error;
+          if (!allowFullCopy) continue;
+          await rm(copy, { recursive: true, force: true });
+          await copyWith("never");
+        }
+      } else {
+        await copyWith("never");
       }
-      await rename(copy, target);
+      if (await relocatable(copy, target, worktree)) await rename(copy, target);
     } finally {
       await rm(staging, { recursive: true, force: true });
     }
