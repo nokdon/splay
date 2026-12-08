@@ -12,17 +12,19 @@ async function main(): Promise<void> {
       help: { type: "boolean", short: "h" },
       task: { type: "string" },
       agent: { type: "string" },
+      opaque: { type: "boolean" },
       worktree: { type: "boolean" },
       shutdown: { type: "boolean" },
     },
   });
   if (values.help) {
-    process.stdout.write(`Usage: splay [--task NAME] [--agent codex|agy|claude|shell] [REPOSITORY]
+    process.stdout.write(`Usage: splay [--task NAME] [--agent codex|agy|claude|shell] [--opaque] [REPOSITORY]
        splay --worktree [--task NAME] [REPOSITORY]
        splay --shutdown
 
 Open or reattach to interactive worktree terminals. The current directory
 is used when no repository is given.
+--opaque uses a solid espresso background for this launch.
 Ctrl+B opens the command palette, including Detach and keyboard shortcuts.
 Ctrl+G opens Diffs.
 Ctrl+Up/Down, Alt+Up/Down, or Alt+wheel visits turns. Esc returns to Live.
@@ -56,7 +58,7 @@ Ctrl+Shift+Up/Down cycles spaces. Alt+1 through Alt+9 selects a space.
       return;
     }
     const { runTui } = await import("./tui.js");
-    await runTui(daemon, snapshot, workspace.id, values.agent as PaneProgram | undefined);
+    await runTui(daemon, snapshot, workspace.id, values.agent as PaneProgram | undefined, values.opaque);
   } finally {
     daemon.close();
   }

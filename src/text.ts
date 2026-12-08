@@ -1,7 +1,8 @@
 type WidthTools = { stringWidth(text: string): number; truncateString(text: string, width: number): string };
+let widthTools: WidthTools | undefined;
 
 function tools(): WidthTools {
-  return require("terminal-kit/lib/misc.js") as WidthTools;
+  return widthTools ??= require("terminal-kit/lib/misc.js") as WidthTools;
 }
 
 export function cellWidth(text: string): number {

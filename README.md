@@ -63,6 +63,8 @@ Splay looks for agents using the attaching shell's PATH and standard bin directo
 
 Each managed PTY advertises truecolor and uses a UTF-8 locale. Native RGB, palette indices, and text attributes survive the PTY renderer and are reused where captured lines match the archived reply. OSC 52 copying requires clipboard support in the host terminal.
 
+The canvas uses your terminal's default background, including any translucency set in the terminal profile. Tabs, selections, diff highlights, and menus retain their espresso tints. Use **Toggle Transparent / Solid Background** in the command palette to save your choice in `~/.config/splay/config.json` or `$XDG_CONFIG_HOME/splay/config.json` if set. `splay --opaque` uses solid espresso for the current launch.
+
 ## Worktrees and checkpoints
 
 Splay indexes completed questions from each managed CLI's local session records and uses terminal output anchors when needed. A prompt and reply get their own Z turn even when the worktree has zero changes. Each turn keeps its scroll position independently. Moving forward past the newest turn returns to the live CLI.
@@ -73,7 +75,7 @@ Managed worktrees stay on the attached repository's filesystem. Splay uses APFS 
 
 Apply previews the net changes, rechecks touched paths against the source baseline, and preserves source staging. Export produces a regular Git commit with the branch's net changes. A successful operation can prune an unused clean worktree. Live panes keep their worktrees.
 
-Spaces keep their own branch, checkpoint, and scroll position. A new chat gets a separate root worktree. Forks start from the selected checkpoint and take a name from their first prompt. Rename actions in the palette and sidebar context menus open a field prefilled with the current name.
+Spaces keep their own branch, checkpoint, and scroll position. A new chat gets a separate root worktree. Forks start from the selected checkpoint and take a name from their first prompt. The sidebar lights the active branch's lineage, and the top bar shows the originating checkpoint's short hash for historical forks when space permits. Rename actions in the palette and sidebar context menus open a field prefilled with the current name.
 
 **Delete branch** stops that terminal and removes its managed worktree, including unmerged edits. Splay selects a surviving parent or sibling when the active branch is deleted. **Delete space** stops all of its terminals and removes its managed worktrees, saved history, and private checkpoint refs. Each action asks for confirmation. The source checkout, staging area, Git branches, and other spaces are preserved. **Switch branch agent** asks before replacing a live terminal in the same worktree.
 
@@ -89,4 +91,6 @@ npm run bench
 npm run test:live:pty -- codex agy claude
 ```
 
-The terminal suite uses disposable Git repositories, private Unix sockets, Python 3, and an isolated tmux server. GitHub Actions runs the suite and benchmark on Linux, Apple Silicon, and Intel macOS. The benchmark drives the compiled client through a 112×36 PTY and measures input through the completed frame with the requested content. The live smoke test launches installed interactive CLIs and exercises redraw and resize without submitting model prompts. The headless adapter smoke test is available as `npm run test:live -- codex agy`.
+The terminal suite uses disposable Git repositories, private Unix sockets, Python 3, and an isolated tmux server. The benchmark drives the compiled client through a 112×36 PTY and measures input through the completed frame with the requested content. It reports p99, maximum latency, and the count of samples under 16 ms. CI requires p99 under 16 ms on Linux, Apple Silicon, and Intel macOS, with a strict maximum under 16 ms on Linux and Apple Silicon. Local runs use the strict maximum by default.
+
+The live smoke test launches installed interactive CLIs and exercises redraw and resize without submitting model prompts. The headless adapter smoke test is available as `npm run test:live -- codex agy`.

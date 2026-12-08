@@ -3,11 +3,11 @@ import { palette, rgbSgr } from "./theme";
 import type { CellRun } from "./types";
 
 export const defaultFg = rgbSgr(38, palette.foreground);
-export const defaultBg = rgbSgr(48, palette.canvas);
+export const defaultBg = "49";
 export const paneStyle = defaultFg + ";" + defaultBg;
 
 export function cells(text: string, sgr: string, limit = Infinity): CellRun {
-  const clipped = clip(text, limit);
+  const clipped = limit === Infinity ? text : clip(text, limit);
   return [clipped, cellWidth(clipped), sgr];
 }
 

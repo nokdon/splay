@@ -34,6 +34,7 @@ export class Pager {
   private readonly loading = new Set<string>();
   private readonly failures = new Set<string>();
   private readonly callbacks = new Map<number, (page?: Page, error?: string) => void>();
+  private readPage?: { key: string; start: number; page?: Page };
   private nextId = 0;
   private closed = false;
 
@@ -52,11 +53,17 @@ export class Pager {
 
   line(document: Document, index: number): RenderLine | undefined {
     const start = Math.floor(index / pageSize) * pageSize;
-    return this.pages.get(`${document.key}:${start}`)?.page.rows[index - start];
+    let cached = this.readPage;
+    if (cached?.key !== document.key || cached.start !== start) {
+      cached = { key: document.key, start, page: this.pages.get(`${document.key}:${start}`)?.page };
+      this.readPage = cached;
+    }
+    return cached.page?.rows[index - start];
   }
 
   beginFrame(): void {
     this.requiredPages.clear();
+    this.readPage = undefined;
   }
 
   source(document: Document): Promise<PatchSource> {

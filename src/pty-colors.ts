@@ -1,5 +1,5 @@
 import type { IBufferCell, IBufferLine, Terminal } from "@xterm/headless";
-import { paneStyle } from "./cells";
+import { defaultBg, paneStyle } from "./cells";
 import { palette, rgbSgr } from "./theme";
 import type { CellRun } from "./types";
 
@@ -46,15 +46,15 @@ function report(color: number): string {
 export class PtyColors {
   private readonly colors = new Map<number, number>();
   private foreground: number = palette.foreground;
-  private background: number = palette.canvas;
+  private background?: number;
   private cursor: number = palette.foreground;
   private fg = rgbSgr(38, palette.foreground);
-  private bg = rgbSgr(48, palette.canvas);
+  private bg = defaultBg;
   private defaults = paneStyle;
 
   private syncDefaults(): void {
     this.fg = rgbSgr(38, this.foreground);
-    this.bg = rgbSgr(48, this.background);
+    this.bg = this.background === undefined ? defaultBg : rgbSgr(48, this.background);
     this.defaults = this.fg + ";" + this.bg;
   }
 
@@ -87,14 +87,15 @@ export class PtyColors {
           const field = keys[index + offset];
           if (!field) break;
           const value = parseColor(spec);
-          if (spec === "?") this.send(10 + index + offset, "", this[field], write);
+          if (spec === "?") this.send(10 + index + offset, "", this[field] ?? palette.canvas, write);
           else if (value !== undefined) this[field] = value;
         }
         this.syncDefaults();
         return true;
       });
       terminal.parser.registerOscHandler(110 + index, () => {
-        this[key] = key === "background" ? palette.canvas : palette.foreground;
+        if (key === "background") this.background = undefined;
+        else this[key] = palette.foreground;
         this.syncDefaults();
         return true;
       });

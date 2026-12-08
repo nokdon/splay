@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { Readable } from "node:stream";
 import { paneStyle } from "./cells";
+import { palette, rgbSgr } from "./theme";
 import type { CellRun, PaneCursor, PaneMouse } from "./types";
 
 const esc = "\x1b";
@@ -15,6 +16,8 @@ const reset = syncEnd + esc + "[?1000l" + esc + "[?1002l" + esc + "[?1003l" + es
 const mousePattern = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/;
 const controls = /[\x00-\x1f\x7f-\x9f]/;
 const pureAscii = /^[\x20-\x7e]*$/;
+const defaultBackground = /^((?:3[0-7]|9[0-7]|39|38;5;\d+|38;2;\d+;\d+;\d+);)49(?=;|$)/;
+const solidBackground = rgbSgr(48, palette.canvas);
 const pasteEnd = esc + "[201~";
 
 async function guardTTY(): Promise<ChildProcess> {
@@ -47,6 +50,7 @@ export class TerminalScreen {
   private previous: CellRun[][] = [];
   private cursor?: PaneCursor | null;
   private motion = false;
+  private opaque = false;
 
   constructor(
     private readonly onKey: (data: string, paste?: boolean) => void,
@@ -136,6 +140,12 @@ export class TerminalScreen {
     process.stdout.write(`${esc}]52;c;${bytes.toString("base64")}\x07`);
   }
 
+  setOpaque(opaque: boolean): void {
+    if (this.opaque === opaque) return;
+    this.opaque = opaque;
+    this.previous = [];
+  }
+
   paint(rows: CellRun[][], cursor: PaneCursor | null = null, motion = false): boolean {
     if (!this.open || process.stdout.writableNeedDrain) return false;
     const { width, height } = this.dimensions();
@@ -175,7 +185,8 @@ export class TerminalScreen {
           const adjacent = x + start;
           if (paintX !== adjacent || paintY !== y) output += move(adjacent, y);
           if (style !== sgr) {
-            output += `\x1b[0;${sgr}m`;
+            const resolved = this.opaque ? sgr.replace(defaultBackground, (_, foreground: string) => foreground + solidBackground) : sgr;
+            output += `\x1b[0;${resolved}m`;
             style = sgr;
           }
           const content = start === 0 && end === text.length ? text : text.slice(start, end);

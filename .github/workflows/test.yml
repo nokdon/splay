@@ -10,7 +10,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, macos-26-intel]
+        include:
+          - os: ubuntu-24.04
+            latency_gate: max
+          - os: macos-15
+            latency_gate: max
+          - os: macos-26-intel
+            latency_gate: p99
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -31,4 +37,6 @@ jobs:
       - run: npm run test:tty
       - name: Benchmark navigation
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: npm run bench
+        env:
+          SPLAY_LATENCY_GATE: ${{ matrix.latency_gate }}
+        run: npm run bench -- --latency-gate "$SPLAY_LATENCY_GATE"

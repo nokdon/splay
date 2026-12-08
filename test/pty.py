@@ -4,6 +4,7 @@ import base64
 import codecs
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -780,6 +781,105 @@ def test_management(env, folder):
     print("Command palette, sidebar context menus, rename, agent switch, deletion, and empty space recovery passed")
 
 
+def test_tree_and_background(env, folder):
+    repo = make_repo(env, folder, "lineage")
+    state = Path(env["SPLAY_STATE_DIR"], "lineage")
+    config = state / "config" / "splay" / "config.json"
+    env = dict(env, SPLAY_STATE_DIR=str(state), XDG_CONFIG_HOME=str(state / "config"),
+               SPLAY_SOCKET=str(Path(env["SPLAY_SOCKET"]).with_name("lineage.sock")))
+    command(env, "node", str(SPLAY), "--worktree", str(repo))
+    workspace = rpc(env, "snapshot", {"metadata": True})["workspaces"][0]
+
+    def fork(branch, turn, name):
+        return rpc(env, "fork", {"branchId": branch, "turnId": turn, "name": name})["id"]
+
+    def checkpoint(branch, label):
+        return rpc(env, "checkpoint", {"branchId": branch, "label": label})
+
+    def launch(*args):
+        return terminal(env, repo, *args, track_colors=True)
+
+    try:
+        root = workspace["mainBranchId"]
+        parent = fork(root, workspace["rootTurnId"], "parent")
+        fork(root, workspace["rootTurnId"], "side")
+        parent_tip = checkpoint(parent, "Parent checkpoint")["id"]
+        fork(parent, parent_tip, "other-child")
+        middle = fork(parent, parent_tip, "ddd")
+        origin = checkpoint(middle, "Fork origin")
+        fork(middle, origin["id"], "fork-3")
+        checkpoint(middle, "Parent moved on")
+
+        term = launch()
+        try:
+            term.wait(has("Ready"))
+            assert term.screen.style_at("Ready").endswith(";49")
+            assert not config.exists()
+            term.press(click(term, "fork-3", sidebar=True), has("from " + origin["oid"][:6]))
+            term.wait(has("Ready"))
+
+            def branch_row(name):
+                return next(y for y, line in enumerate(term.screen.text().splitlines()) if name in line[:SIDEBAR])
+
+            amber = "0;38;2;224;177;125;"
+            stone = "0;38;2;110;94;82;"
+
+            def stroke(y, x, glyph, color):
+                assert term.screen.cells[y][x] == glyph, term.screen.text()
+                assert term.screen.styles[y][x].startswith(color), term.screen.styles[y][x]
+
+            p = branch_row("parent")
+            sibling = branch_row("other-child")
+            ddd = branch_row("ddd")
+            leaf = branch_row("fork-3")
+            stroke(p, 2, "├", amber)
+            stroke(sibling, 4, "├", amber)
+            stroke(sibling, 5, "─", stone)
+            for y in (p + 1, p + 2, sibling + 1, sibling + 2):
+                stroke(y, 4, "│", amber)
+                stroke(y, 2, "│", stone)
+            stroke(ddd, 4, "└", amber)
+            stroke(ddd + 1, 6, "│", amber)
+            stroke(ddd + 2, 6, "│", amber)
+            stroke(leaf, 6, "└", amber)
+            for y in (leaf, leaf + 1, leaf + 2):
+                stroke(y, 2, "│", stone)
+                assert "…" not in "".join(term.screen.cells[y][:8])
+
+            term.press(b"\x02", has("Type a command..."))
+            term.press(b"background\r", has("Solid espresso background"))
+            assert term.screen.style_at("Ready").endswith(";48;2;22;19;17")
+            assert term.screen.style_at("Native codex").endswith(";48;2;49;27;11")
+            assert json.loads(config.read_text())["background"] == "opaque"
+            term.recover()
+        finally:
+            term.close()
+
+        term = launch()
+        try:
+            term.wait(has("Ready"))
+            assert term.screen.style_at("Ready").endswith(";48;2;22;19;17")
+            term.press(b"\x02", has("Type a command..."))
+            term.press(b"background\r", has("Transparent background"))
+            assert term.screen.style_at("Ready").endswith(";49")
+            assert json.loads(config.read_text())["background"] == "transparent"
+            term.recover()
+        finally:
+            term.close()
+
+        term = launch("--opaque")
+        try:
+            term.wait(has("Ready"))
+            assert term.screen.style_at("Ready").endswith(";48;2;22;19;17")
+            assert json.loads(config.read_text())["background"] == "transparent"
+            term.recover()
+        finally:
+            term.close()
+    finally:
+        rpc(env, "shutdown")
+    print("Worktree lineage, historical origin, native transparency, and persisted background controls passed")
+
+
 def test_activation(env, folder, shell_job):
     repo = make_repo(env, folder, "activation")
     term = terminal(env, repo, "--agent", "codex")
@@ -809,7 +909,7 @@ def test_activation(env, folder, shell_job):
     print("Shutdown reaped a detached pane's separate job group, and restart recovered a prior Q&A")
 
 
-def benchmark(env, info):
+def benchmark(env, info, gate):
     assert info["turns"] == 600 and info["lines"] == 50000
     term = terminal(env, info["repos"][0]["directory"])
     term.slow_navigation = []
@@ -871,19 +971,21 @@ def benchmark(env, info):
         term.press(b"\x1b", has("Native codex"))
         term.recover()
         slowed = []
+        print(f"Navigation gate requires {gate} < 16 ms", flush=True)
         for title, values in (("Z drawer navigation", samples), ("Main-pane Z navigation", main_z),
                               ("Live PTY branch switch", panes), ("W space switch", spaces), ("50k log scroll", log_samples)):
             ordered = sorted(values)
             count = len(ordered)
+            p99 = ordered[math.ceil(count * .99) - 1]
             print(f"{title} ({count} samples) p50={ordered[count//2]:.2f} ms "
-                  f"p95={ordered[int(count*.95)]:.2f} ms p99={ordered[int(count*.99)]:.2f} ms "
+                  f"p95={ordered[math.ceil(count * .95) - 1]:.2f} ms p99={p99:.2f} ms "
                   f"max={ordered[-1]:.2f} ms under16={sum(value < 16 for value in values)}/{count}", flush=True)
-            if not all(value < 16 for value in values):
+            if p99 >= 16 or (gate == "max" and ordered[-1] >= 16):
                 slowed.append(title)
         if slowed:
             for elapsed, keys, reads, frames in sorted(term.slow_navigation, reverse=True)[:8]:
                 print(f"Slow navigation {keys!r} in {elapsed:.2f} ms, {frames} frames, PTY reads (ms, bytes): {reads}", flush=True)
-        assert not slowed, ", ".join(slowed) + " exceeded 16 ms"
+        assert not slowed, ", ".join(slowed) + f" exceeded the {gate} gate of 16 ms"
         print(f"Warm daemon to first native terminal: {(started - term.started) / 1e6:.2f} ms")
     finally:
         term.close()
@@ -907,8 +1009,8 @@ def live(env, folder, providers):
             foreground = re.compile(r"(?:^|;)(38;2;\d+;\d+;\d+|38;5;\d+|9[0-7]|3[0-7])(?:;|$)")
             def native_palette():
                 return {match[1] for y, row in enumerate(term.screen.styles[1:-1], start=1)
-                        for x, style in enumerate(row[25:], start=25) if term.screen.cells[y][x].strip()
-                        for match in [foreground.search(style)] if match and match[1] != "38;2;224;212;200"}
+                        for x, style in enumerate(row[SIDEBAR:], start=SIDEBAR) if term.screen.cells[y][x].strip()
+                        for match in [foreground.search(style)] if match and match[1] != "38;2;222;211;202"}
             colors = until(native_palette, timeout=6)
             term.resize(97, 30)
             term.wait(native, timeout=12)
@@ -924,13 +1026,15 @@ def live(env, folder, providers):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument("--latency-gate", choices=("max", "p99"), default="max")
     parser.add_argument("--live", choices=("codex", "agy", "claude"), nargs="+")
     args = parser.parse_args()
     mode = "benchmark" if args.benchmark else "test"
     with (tempfile.TemporaryDirectory(prefix=".splay-test-", dir=ROOT) as folder,
           tempfile.TemporaryDirectory(prefix="splay-") as state,
           tempfile.TemporaryDirectory(prefix="splay-test-", dir="/tmp") as sockets):
-        env = dict(os.environ, SPLAY_STATE_DIR=state, SPLAY_SOCKET=str(Path(sockets, "splay.sock")), TERM="xterm-256color")
+        env = dict(os.environ, SPLAY_STATE_DIR=state, SPLAY_SOCKET=str(Path(sockets, "splay.sock")),
+                   XDG_CONFIG_HOME=str(Path(state, "config")), TERM="xterm-256color")
         env.pop("TMUX", None)
         if not args.live:
             bins = Path(state, "bin")
@@ -952,7 +1056,7 @@ def main():
                 command(dict(env, PATH="/usr/bin:/bin", NO_COLOR="1", FORCE_COLOR="0", LC_ALL="C"),
                         shutil.which("node"), str(SPLAY), "--worktree", info["repos"][0]["directory"])
                 if args.benchmark:
-                    benchmark(env, info)
+                    benchmark(env, info, args.latency_gate)
                 else:
                     test_daemon_lock(env)
                     test_input_and_resize(env, info)
@@ -963,6 +1067,7 @@ def main():
                     test_live_turns(env, folder)
                     test_color_and_spaces(env, folder)
                     test_management(env, folder)
+                    test_tree_and_background(env, folder)
                     test_activation(env, folder, shell_job)
         finally:
             if Path(env["SPLAY_SOCKET"]).exists():
