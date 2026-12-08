@@ -13,6 +13,52 @@ export interface Workspace extends Repository {
 
 export type BranchStatus = "done" | "running" | "approval" | "error" | "removed";
 
+export type AgentName = "claude" | "codex" | "agy";
+export type AgentTransport = "jsonl" | "acp";
+
+export interface AgentSession {
+  agent: AgentName;
+  transport: AgentTransport;
+  id: string;
+  cwd: string;
+}
+
+export interface AgentTurn {
+  agent: AgentName;
+  transport: AgentTransport;
+  runId: string;
+  prompt: string;
+  reply: string;
+  outcome: "completed" | "failed" | "cancelled";
+  continuity: "new" | "resumed" | "forked" | "transcript";
+  session?: AgentSession;
+  error?: string;
+  stdout: string;
+  stderr: string;
+  events: string;
+}
+
+export interface Approval {
+  id: string;
+  title: string;
+  canAllow: boolean;
+}
+
+export interface LiveTurn {
+  id: string;
+  agent: AgentName;
+  logPath: string;
+  approval?: Approval;
+}
+
+export type AgentEvent =
+  | { type: "session"; id: string }
+  | { type: "started" }
+  | { type: "answer" | "reasoning" | "diagnostic"; text: string }
+  | { type: "tool"; id: string; label: string; status: "running" | "done" | "error"; output?: string }
+  | { type: "edit"; path: string; action: string }
+  | { type: "finished"; ok: boolean; answer?: string; error?: string };
+
 export interface Branch {
   id: string;
   workspaceId: string;
@@ -22,6 +68,7 @@ export interface Branch {
   name: string;
   path: string | null;
   status: BranchStatus;
+  live?: LiveTurn;
 }
 
 export interface Turn {
@@ -34,6 +81,7 @@ export interface Turn {
   label: string;
   logPath: string | null;
   diffPath?: string;
+  agent?: AgentTurn;
 }
 
 export interface Position {
@@ -63,6 +111,26 @@ export interface PatchSource {
   kind: "diff" | "log";
 }
 
+export interface ApplyPreview {
+  turnId: string;
+  source: string;
+  paths: string[];
+  conflicts: string[];
+}
+
+export interface ApplyResult {
+  paths: string[];
+  pruned: boolean;
+  warning?: string;
+}
+
+export interface ExportResult {
+  ref: string;
+  oid: string;
+  pruned: boolean;
+  warning?: string;
+}
+
 export interface RequestMap {
   attach: { params: { directory: string; name?: string }; result: Workspace };
   snapshot: { params: null; result: Snapshot };
@@ -73,6 +141,12 @@ export interface RequestMap {
   delete: { params: { branchId: string }; result: null };
   cancel: { params: { branchId: string }; result: null };
   shutdown: { params: null; result: null };
+  agents: { params: null; result: AgentName[] };
+  prompt: { params: { branchId: string; agent: AgentName; prompt: string }; result: LiveTurn };
+  permission: { params: { branchId: string; id: string; allow: boolean }; result: null };
+  previewApply: { params: { branchId: string }; result: ApplyPreview };
+  apply: { params: { branchId: string; turnId: string }; result: ApplyResult };
+  export: { params: { branchId: string; turnId: string; name: string }; result: ExportResult };
   fixture: { params: { branchId: string; lines: number; delay: number }; result: null };
 }
 

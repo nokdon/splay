@@ -1,17 +1,26 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, open, readdir, rm } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import * as git from "./git";
+import { installedAgents } from "./agents/config";
+import { runAgent, type AdapterRequest, type AdapterResult } from "./agents/run";
+import { carryOver, makeAgentFiles, Transcript } from "./agents/transcript";
 import { Store, type JournalEntry } from "./store";
-import type { Branch, PatchSource, Repository, Snapshot, Turn, ViewState, Workspace } from "./types";
+import type { AgentName, AgentSession, AgentTurn, ApplyPreview, ApplyResult, Approval, Branch, ExportResult, LiveTurn, PatchSource, Repository, Snapshot, Turn, ViewState, Workspace } from "./types";
 import { errorMessage } from "./types";
 
 interface Run {
   child: ChildProcess;
   closed: Promise<void>;
   stopping: boolean;
+}
+
+interface AgentJob {
+  controller: AbortController;
+  completion: Promise<void>;
+  permissions: Map<string, { request: Approval; settle: (answer: boolean | null) => void }>;
 }
 
 function required<T>(value: T | undefined, what: string): T {
@@ -34,6 +43,8 @@ export class Engine {
   private readonly logs: string;
   private readonly pendingPatches = new Map<string, Promise<void>>();
   private readonly runs = new Map<string, Run>();
+  private readonly agentRuns = new Map<string, AgentJob>();
+  private readonly sessionLocks = new Set<string>();
   private queue: Promise<unknown> = Promise.resolve();
   private revision = 0;
   private closing = false;
@@ -52,7 +63,9 @@ export class Engine {
       if (name.startsWith("index-")) await rm(join(this.scratch, name), { recursive: true, force: true });
     }
     for (const branch of this.store.snapshot(this.revision).branches) {
-      if (branch.status === "running") this.store.putBranch({ ...branch, status: "error" });
+      if (branch.status === "running" || branch.status === "approval") {
+        this.store.putBranch({ ...branch, status: "error", live: undefined });
+      }
     }
   }
 
@@ -62,13 +75,35 @@ export class Engine {
 
   private mutate<T>(callback: () => Promise<T>): Promise<T> {
     if (this.closing) return Promise.reject(new Error("Splay is shutting down"));
+    return this.enqueue(callback);
+  }
+
+  private enqueue<T>(callback: () => Promise<T>): Promise<T> {
     const result = this.queue.then(callback);
     this.queue = result.catch(() => {});
     return result;
   }
 
-  private async reconcile(entry: JournalEntry): Promise<void> {
-    if (entry.path) await git.removeWorktree(entry.repo, entry.path);
+  private async reconcile(entry: JournalEntry): Promise<boolean> {
+    if (entry.path) {
+      if (entry.pruneTree) {
+        const info = await lstat(entry.path).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+          return null;
+        });
+        if (info) {
+          if (!info.isDirectory() || await realpath(entry.path) !== entry.path ||
+              await git.mountId(entry.path) !== await git.mountId(entry.repo.root)) {
+            throw new Error("The managed worktree path changed before cleanup");
+          }
+          if (await git.workingTree(entry.path, this.scratch) !== entry.pruneTree) {
+            this.store.finish(entry.id);
+            return false;
+          }
+        }
+      }
+      await git.removeWorktree(entry.repo, entry.path);
+    }
     if (entry.ref) await git.unpin(entry.repo, entry.ref);
     this.store.transaction(() => {
       if (entry.mode === "delete") {
@@ -77,6 +112,7 @@ export class Engine {
       }
       this.store.finish(entry.id);
     });
+    return true;
   }
 
   private async withJournal<T>(entry: JournalEntry, action: () => Promise<T>): Promise<T> {
@@ -170,30 +206,158 @@ export class Engine {
   checkpoint(branchId: string, label: string): Promise<Turn> {
     return this.mutate(async () => {
       const branch = required(this.store.branch(branchId), "Branch");
-      if (!branch.path) throw new Error("This branch has no worktree");
-      if (this.runs.has(branchId)) throw new Error("Wait for the current run before recording a checkpoint");
-      const parent = required(this.store.turn(branch.tipId), "Parent turn");
-      const workspace = required(this.store.workspace(branch.workspaceId), "Workspace");
-      const turnId = randomUUID();
-      const ref = git.turnRef(workspace.id, turnId);
-      const entry: JournalEntry = { id: randomUUID(), mode: "create", repo: workspace, ref };
-      return this.withJournal(entry, async () => {
-        const oid = await git.checkpoint(branch.path!, this.scratch, parent.oid);
-        await git.pin(workspace, ref, oid);
-        const { path: diffPath } = await this.cachePatch(workspace, parent.oid, oid);
-        const turn: Turn = {
-          id: turnId, workspaceId: workspace.id, branchId, parentId: parent.id, oid,
-          depth: parent.depth + 1, label: label.trim() || `Checkpoint ${parent.depth + 1}`, logPath: null, diffPath,
-        };
-        this.store.transaction(() => {
-          this.store.putTurn(turn);
-          this.store.putBranch({ ...branch, tipId: turn.id, status: "done" });
-          this.store.finish(entry.id);
-        });
-        this.changed();
-        return turn;
-      });
+      if (this.runs.has(branchId) || this.agentRuns.has(branchId)) {
+        throw new Error("Wait for the current run before recording a checkpoint");
+      }
+      return this.recordCheckpoint(branch, label);
     });
+  }
+
+  private recordCheckpoint(branch: Branch, label: string, agent?: { metadata: AgentTurn; logPath: string }): Promise<Turn> {
+    if (!branch.path) throw new Error("This branch has no worktree");
+    const directory = branch.path;
+    const parent = required(this.store.turn(branch.tipId), "Parent turn");
+    const workspace = required(this.store.workspace(branch.workspaceId), "Workspace");
+    const turnId = randomUUID();
+    const ref = git.turnRef(workspace.id, turnId);
+    const entry: JournalEntry = { id: randomUUID(), mode: "create", repo: workspace, ref };
+    return this.withJournal(entry, async () => {
+      const oid = await git.checkpoint(directory, this.scratch, parent.oid);
+      await git.pin(workspace, ref, oid);
+      const { path: diffPath } = await this.cachePatch(workspace, parent.oid, oid);
+      const turn: Turn = {
+        id: turnId, workspaceId: workspace.id, branchId: branch.id, parentId: parent.id, oid,
+        depth: parent.depth + 1, label: label.trim() || `Checkpoint ${parent.depth + 1}`,
+        logPath: agent?.logPath ?? null, diffPath, agent: agent?.metadata,
+      };
+      this.store.transaction(() => {
+        this.store.putTurn(turn);
+        this.store.putBranch({ ...branch, tipId: turn.id, live: undefined,
+          status: agent?.metadata.outcome === "failed" ? "error" : "done" });
+        if (agent?.metadata.session) this.store.putSessionAnchor(agent.metadata.session, turn.id);
+        this.store.finish(entry.id);
+      });
+      this.changed();
+      return turn;
+    });
+  }
+
+  agents(): Promise<AgentName[]> {
+    return installedAgents();
+  }
+
+  private recentSession(tip: Turn, agent: AgentName): AgentSession | undefined {
+    let turn: Turn | undefined = tip;
+    for (let visited = 0; turn && visited < 128; visited++) {
+      if (turn.agent) {
+        const session = turn.agent.session;
+        if (session?.agent === agent && this.store.sessionAnchor(session) === turn.id &&
+            !this.sessionLocks.has(`${session.agent}:${session.id}`)) return session;
+        return undefined;
+      }
+      turn = turn.parentId ? this.store.turn(turn.parentId) : undefined;
+    }
+    return undefined;
+  }
+
+  startAgent(branchId: string, agent: AgentName, prompt: string): Promise<LiveTurn> {
+    return this.mutate(async () => {
+      if (!(await installedAgents()).includes(agent)) throw new Error(`${agent} is not available on PATH`);
+      if (!prompt.trim()) throw new Error("Enter a prompt before starting an agent");
+      const branch = required(this.store.branch(branchId), "Branch");
+      if (!branch.path) throw new Error("This branch has no worktree");
+      if (this.runs.has(branchId) || this.agentRuns.has(branchId)) throw new Error("This branch already has an active run");
+      const workspace = required(this.store.workspace(branch.workspaceId), "Workspace");
+      const parent = required(this.store.turn(branch.tipId), "Branch tip");
+      const id = randomUUID();
+      const files = await makeAgentFiles(this.logs, id);
+      const transcript = new Transcript(files);
+      await transcript.start(agent, prompt);
+      const live: LiveTurn = { id, agent, logPath: files.trace };
+      const session = this.recentSession(parent, agent);
+      const native: AdapterRequest["native"] = session
+        ? { session, mode: session.cwd === branch.path ? "resume" : "fork" } : undefined;
+      const lock = session ? `${session.agent}:${session.id}` : "";
+      const job: AgentJob = { controller: new AbortController(), completion: Promise.resolve(), permissions: new Map() };
+      this.store.transaction(() => {
+        if (native?.mode === "resume") this.store.putSessionAnchor(native.session, null);
+        this.store.putBranch({ ...branch, live, status: "running" });
+      });
+      if (lock) this.sessionLocks.add(lock);
+      this.agentRuns.set(branchId, job);
+      this.changed();
+      job.completion = this.finishAgent(branchId, agent, prompt, transcript, job, lock, {
+        agent, cwd: branch.path, sourceRoot: workspace.root, pool: workspace.pool, prompt, native,
+        handoff: carryOver(parent, turnId => this.store.turn(turnId)), files, signal: job.controller.signal,
+        emit: event => transcript.emit(event), permission: approval => this.requestPermission(branchId, job, approval),
+      });
+      return live;
+    });
+  }
+
+  private async finishAgent(
+    branchId: string, agent: AgentName, prompt: string, transcript: Transcript,
+    job: AgentJob, lock: string, request: AdapterRequest,
+  ): Promise<void> {
+    let result: AdapterResult;
+    try {
+      result = await runAgent(request);
+    } catch (error) {
+      result = { ok: false, transport: "jsonl", error: errorMessage(error), continuity: "new" };
+    }
+    for (const permission of job.permissions.values()) permission.settle(null);
+    job.permissions.clear();
+    const outcome = job.controller.signal.aborted ? "cancelled" : result.ok ? "completed" : "failed";
+    await transcript.note(outcome === "completed" ? "[turn completed]"
+      : outcome === "cancelled" ? "[turn cancelled]" : `[turn failed] ${result.error ?? "Unknown error"}`).catch(() => {});
+    await this.enqueue(async () => {
+      const branch = required(this.store.branch(branchId), "Branch");
+      const files = transcript.files;
+      const metadata: AgentTurn = {
+        agent, runId: branch.live!.id, prompt, reply: transcript.reply, outcome, transport: result.transport,
+        continuity: result.continuity, error: result.error?.slice(0, 4000), stdout: files.stdout,
+        stderr: files.stderr, events: files.events,
+      };
+      if (outcome === "completed" && result.sessionId) {
+        metadata.session = { agent, transport: result.transport, id: result.sessionId, cwd: request.cwd };
+      }
+      try {
+        const label = prompt.trim().replace(/\s+/g, " ").slice(0, 72);
+        await this.recordCheckpoint(branch, label, { metadata, logPath: files.trace });
+      } catch (error) {
+        await transcript.note(`Checkpoint failed: ${errorMessage(error)}`).catch(() => {});
+        this.store.putBranch({ ...branch, live: { id: metadata.runId, agent, logPath: files.trace }, status: "error" });
+        this.changed();
+      } finally {
+        if (lock) this.sessionLocks.delete(lock);
+        this.agentRuns.delete(branchId);
+      }
+    });
+  }
+
+  private requestPermission(branchId: string, job: AgentJob, request: Approval): Promise<boolean | null> {
+    if (job.controller.signal.aborted) return Promise.resolve(null);
+    return new Promise(resolve => {
+      job.permissions.set(request.id, { request, settle: resolve });
+      this.showApproval(branchId, job);
+    });
+  }
+
+  private showApproval(branchId: string, job: AgentJob): void {
+    const branch = required(this.store.branch(branchId), "Branch");
+    const approval = job.permissions.values().next().value?.request;
+    if (!branch.live) return;
+    this.store.putBranch({ ...branch, live: { ...branch.live, approval }, status: approval ? "approval" : "running" });
+    this.changed();
+  }
+
+  approve(branchId: string, id: string, allow: boolean): void {
+    const job = required(this.agentRuns.get(branchId), "Run");
+    const permission = required(job.permissions.get(id), "Permission request");
+    if (allow && !permission.request.canAllow) throw new Error("This permission has no allow-once option");
+    job.permissions.delete(id);
+    permission.settle(allow);
+    this.showApproval(branchId, job);
   }
 
   async patch(turnId: string): Promise<PatchSource> {
@@ -222,18 +386,72 @@ export class Engine {
     return { path, kind: "diff" };
   }
 
-  deleteBranch(branchId: string): Promise<void> {
+  async deleteBranch(branchId: string): Promise<void> {
+    if (this.agentRuns.has(branchId)) await this.cancel(branchId);
     return this.mutate(async () => {
+      if (this.agentRuns.has(branchId)) throw new Error("A new run started on this branch");
       const branch = required(this.store.branch(branchId), "Branch");
       if (!branch.path) return;
-      const workspace = required(this.store.workspace(branch.workspaceId), "Workspace");
       await this.stopRun(branchId);
-      const entry: JournalEntry = {
-        id: randomUUID(), mode: "delete", repo: workspace, path: branch.path, branchId,
-      };
-      this.store.begin(entry);
-      await this.reconcile(entry);
-      this.changed();
+      await this.prune(branch, required(this.store.workspace(branch.workspaceId), "Workspace"));
+    });
+  }
+
+  private async prune(branch: Branch, workspace: Workspace, pruneTree?: string): Promise<boolean> {
+    if (!branch.path) return false;
+    const entry: JournalEntry = {
+      id: randomUUID(), mode: "delete", repo: workspace, path: branch.path, branchId: branch.id, pruneTree,
+    };
+    this.store.begin(entry);
+    const pruned = await this.reconcile(entry);
+    if (pruned) this.changed();
+    return pruned;
+  }
+
+  private winner(branchId: string, expected?: string): { branch: Branch; workspace: Workspace; baseline: Turn; tip: Turn } {
+    const branch = required(this.store.branch(branchId), "Branch");
+    if (expected && expected !== branch.tipId) throw new Error("The branch advanced since the preview. Open a new preview.");
+    if (this.runs.has(branchId) || this.agentRuns.has(branchId)) throw new Error("Wait for the branch run to finish first");
+    const workspace = required(this.store.workspace(branch.workspaceId), "Workspace");
+    const baseline = required(this.store.turn(workspace.rootTurnId), "Task baseline");
+    const tip = required(this.store.turn(branch.tipId), "Branch tip");
+    return { branch, workspace, baseline, tip };
+  }
+
+  previewApply(branchId: string): Promise<ApplyPreview> {
+    return this.mutate(async () => {
+      const { workspace, baseline, tip } = this.winner(branchId);
+      return { turnId: tip.id, source: workspace.root,
+        ...await git.previewApply(workspace, baseline.oid, tip.oid, this.scratch) };
+    });
+  }
+
+  private async pruneWinner(branch: Branch, workspace: Workspace, tip: Turn): Promise<{ pruned: boolean; warning?: string }> {
+    if (!branch.path) return { pruned: false };
+    try {
+      if (!await this.prune(branch, workspace, await git.treeOf(workspace, tip.oid))) {
+        return { pruned: false, warning: "The managed worktree still contains unrecorded edits." };
+      }
+      return { pruned: true };
+    } catch (error) {
+      return { pruned: false, warning: `Managed worktree cleanup failed: ${errorMessage(error)}` };
+    }
+  }
+
+  apply(branchId: string, expected: string): Promise<ApplyResult> {
+    return this.mutate(async () => {
+      const { branch, workspace, baseline, tip } = this.winner(branchId, expected);
+      const paths = await git.applyChanges(workspace, baseline.oid, tip.oid, this.scratch);
+      if (!paths.length) return { paths, pruned: false };
+      return { paths, ...await this.pruneWinner(branch, workspace, tip) };
+    });
+  }
+
+  exportBranch(branchId: string, expected: string, name: string): Promise<ExportResult> {
+    return this.mutate(async () => {
+      const { branch, workspace, baseline, tip } = this.winner(branchId, expected);
+      const exported = await git.exportChanges(workspace, baseline.oid, tip.oid, this.scratch, name);
+      return { ...exported, ...await this.pruneWinner(branch, workspace, tip) };
     });
   }
 
@@ -242,7 +460,7 @@ export class Engine {
     return this.mutate(async () => {
       const branch = required(this.store.branch(branchId), "Branch");
       if (!branch.path) throw new Error("This branch has no worktree");
-      if (this.runs.has(branchId)) throw new Error("This branch is already running");
+      if (this.runs.has(branchId) || this.agentRuns.has(branchId)) throw new Error("This branch is already running");
       const turn = required(this.store.turn(branch.tipId), "Turn");
       const logPath = join(this.logs, `${randomUUID()}.log`);
       const log = await open(logPath, "wx", 0o600);
@@ -286,13 +504,28 @@ export class Engine {
     this.changed();
   }
 
-  cancel(branchId: string): Promise<void> {
-    return this.mutate(() => this.stopRun(branchId));
+  private abortJob(job: AgentJob): void {
+    job.controller.abort();
+    for (const permission of job.permissions.values()) permission.settle(null);
+    job.permissions.clear();
+  }
+
+  async cancel(branchId: string): Promise<void> {
+    const job = await this.mutate(async () => {
+      const active = this.agentRuns.get(branchId);
+      if (active) this.abortJob(active);
+      else await this.stopRun(branchId);
+      return active;
+    });
+    await job?.completion;
   }
 
   async close(): Promise<void> {
     this.closing = true;
     await this.queue;
+    const jobs = [...this.agentRuns.values()];
+    for (const job of jobs) this.abortJob(job);
+    await Promise.allSettled(jobs.map(job => job.completion));
     await Promise.all([...this.runs.keys()].map(id => this.stopRun(id)));
     await Promise.allSettled([...this.pendingPatches.values()]);
     this.store.close();

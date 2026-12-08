@@ -3,7 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "description": "A terminal cockpit for Git worktrees and coding-agent turns",
-  "engines": { "node": ">=22.13" },
+  "engines": {
+    "node": ">=22.13"
+  },
   "bin": {
     "splay": "dist/splay.js",
     "splayd": "dist/splayd.js"
@@ -13,10 +15,12 @@
     "splay": "node dist/splay.js",
     "test": "node --test --test-concurrency=1 test/*.test.cjs",
     "test:tty": "python3 test/pty.py",
+    "test:live": "node test/live-agents.cjs",
     "bench": "python3 test/pty.py --benchmark"
   },
   "dependencies": {
     "prismjs": "1.30.0",
+    "smol-toml": "1.6.1",
     "terminal-kit": "3.1.4"
   },
   "devDependencies": {

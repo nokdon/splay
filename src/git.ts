@@ -72,22 +72,119 @@ export async function head(repo: Repository): Promise<string | null> {
   }
 }
 
-export async function checkpoint(directory: string, scratchRoot: string, parent: string | null): Promise<string> {
+async function scratchIndex<T>(
+  scratchRoot: string, callback: (env: NodeJS.ProcessEnv, scratch: string) => Promise<T>,
+): Promise<T> {
   const scratch = await mkdtemp(join(scratchRoot, "index-"));
-  const env = { GIT_INDEX_FILE: join(scratch, "index") };
   try {
+    return await callback({ GIT_INDEX_FILE: join(scratch, "index") }, scratch);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+export async function workingTree(directory: string, scratchRoot: string): Promise<string> {
+  return scratchIndex(scratchRoot, async env => {
     const tracked = await git(directory, ["ls-files", "--stage", "-z"]);
     await git(directory, ["read-tree", "--empty"], env);
     if (tracked.length) await git(directory, ["update-index", "-z", "--index-info"], env, tracked);
     await git(directory, ["add", "-A", "--", "."], env);
-    const tree = (await git(directory, ["write-tree"], env)).toString().trim();
-    return (await git(directory, [
-      "-c", "user.name=Splay", "-c", "user.email=splay@localhost",
-      "commit-tree", tree, ...(parent ? ["-p", parent] : []), "-m", "Splay checkpoint",
-    ])).toString().trim();
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
+    return (await git(directory, ["write-tree"], env)).toString().trim();
+  });
+}
+
+export async function checkpoint(directory: string, scratchRoot: string, parent: string | null): Promise<string> {
+  const tree = await workingTree(directory, scratchRoot);
+  return (await git(directory, [
+    "-c", "user.name=Splay", "-c", "user.email=splay@localhost",
+    "commit-tree", tree, ...(parent ? ["-p", parent] : []), "-m", "Splay checkpoint",
+  ])).toString().trim();
+}
+
+export async function treeOf(repo: Repository, oid: string): Promise<string> {
+  return (await git(repo.root, ["rev-parse", "--verify", `${oid}^{tree}`])).toString().trim();
+}
+
+async function sourceParent(repo: Repository, baseline: string): Promise<string | null> {
+  const chain = (await git(repo.root, ["rev-list", "--parents", "-1", baseline])).toString().trim().split(" ");
+  return chain[1] || null;
+}
+
+async function diffPaths(repo: Repository, from: string, to: string): Promise<string[]> {
+  return (await git(repo.root, ["diff", "--name-only", "--no-renames", "-z", from, to, "--"]))
+    .toString().split("\0").filter(Boolean);
+}
+
+function parentPaths(path: string): string[] {
+  const parents: string[] = [];
+  let end = path.lastIndexOf("/");
+  while (end !== -1) {
+    parents.push(path.slice(0, end));
+    end = path.lastIndexOf("/", end - 1);
   }
+  return parents;
+}
+
+async function conflictsWith(repo: Repository, baseline: string, paths: string[], scratchRoot: string): Promise<string[]> {
+  if (!paths.length) return [];
+  const current = await workingTree(repo.root, scratchRoot);
+  const changed = await diffPaths(repo, baseline, current);
+  const files = new Set(changed);
+  const directories = new Set(changed.flatMap(parentPaths));
+  return paths.filter(path => files.has(path) || directories.has(path) ||
+    parentPaths(path).some(parent => files.has(parent)));
+}
+
+export async function previewApply(repo: Repository, baseline: string, winner: string, scratchRoot: string) {
+  const paths = await diffPaths(repo, baseline, winner);
+  const conflicts = await conflictsWith(repo, baseline, paths, scratchRoot);
+  return { paths, conflicts };
+}
+
+export async function applyChanges(repo: Repository, baseline: string, winner: string, scratchRoot: string): Promise<string[]> {
+  return scratchIndex(scratchRoot, async (_env, scratch) => {
+    const patch = join(scratch, "apply.patch");
+    const paths = await diffPaths(repo, baseline, winner);
+    if (!paths.length) return paths;
+    await writePatch(repo, baseline, winner, patch, true);
+    const conflicts = await conflictsWith(repo, baseline, paths, scratchRoot);
+    if (conflicts.length) throw new Error(`The source checkout changed on: ${conflicts.slice(0, 5).join(", ")}`);
+    const diff = (await git(repo.root, ["diff", "--raw", "--no-renames", "--no-abbrev", baseline, winner, "--"])).toString();
+    if (/^:(?:160000 \d{6}|\d{6} 160000) /m.test(diff)) {
+      throw new Error("The changes include a submodule pointer. Export a Git branch to carry the pointer.");
+    }
+    await git(repo.root, ["apply", "--check", "--whitespace=nowarn", "--", patch]);
+    // Git performs its applicability checks again during the working-tree-only application.
+    await git(repo.root, ["apply", "--whitespace=nowarn", "--", patch]);
+    return paths;
+  });
+}
+
+export async function exportChanges(
+  repo: Repository, baseline: string, winner: string, scratchRoot: string, name: string,
+): Promise<{ ref: string; oid: string }> {
+  if (!name || name.startsWith("-") || name === "HEAD") throw new Error("Enter a valid Git branch name");
+  const ref = `refs/heads/${name}`;
+  await git(repo.root, ["check-ref-format", ref]);
+  return scratchIndex(scratchRoot, async (env, scratch) => {
+    const clean = await sourceParent(repo, baseline);
+    const patch = join(scratch, "export.patch");
+    await writePatch(repo, baseline, winner, patch, true);
+    await git(repo.root, ["read-tree", ...(clean ? [clean] : ["--empty"])], env);
+    const before = (await git(repo.root, ["write-tree"], env)).toString().trim();
+    try {
+      await git(repo.root, ["apply", "--cached", "--3way", "--whitespace=nowarn", "--", patch], env);
+    } catch (error) {
+      throw new Error(`The net changes cannot be applied to the clean export base. ${(error as Error).message}`);
+    }
+    const tree = (await git(repo.root, ["write-tree"], env)).toString().trim();
+    if (tree === before) throw new Error("There are no branch changes to export");
+    const oid = (await git(repo.root, [
+      "commit-tree", tree, ...(clean ? ["-p", clean] : []), "-m", `Apply Splay changes for ${name}`,
+    ])).toString().trim();
+    await git(repo.root, ["update-ref", ref, oid, "0".repeat(oid.length)]);
+    return { ref, oid };
+  });
 }
 
 export function turnRef(workspaceId: string, turnId: string): string {
@@ -211,9 +308,12 @@ export async function hydrate(source: string, worktree: string, allowFullCopy = 
   }
 }
 
-export async function writePatch(repo: Repository, from: string | null, to: string, destination: string): Promise<void> {
+export async function writePatch(
+  repo: Repository, from: string | null, to: string, destination: string, binary = false,
+): Promise<void> {
   const temporary = `${destination}.${randomUUID()}`;
-  const args = ["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--no-relative"];
+  const args = ["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--no-relative",
+    ...(binary ? ["--binary", "--full-index"] : [])];
   const command = from
     ? ["diff", ...args, from, to, "--"]
     : ["diff-tree", "--root", "--no-commit-id", "-r", "-p", ...args, to, "--"];

@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import type { Branch, Repository, Snapshot, Turn, ViewState, Workspace } from "./types";
+import type { AgentSession, Branch, Repository, Snapshot, Turn, ViewState, Workspace } from "./types";
 
 export interface JournalEntry {
   id: string;
@@ -8,6 +8,7 @@ export interface JournalEntry {
   path?: string;
   ref?: string;
   branchId?: string;
+  pruneTree?: string;
 }
 
 function decode<T>(row: Record<string, unknown> | undefined): T | undefined {
@@ -32,6 +33,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS turns (id TEXT PRIMARY KEY, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS journal (id TEXT PRIMARY KEY, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS view_state (id INTEGER PRIMARY KEY CHECK(id = 1), data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS session_anchors (id TEXT PRIMARY KEY, turn_id TEXT);
     `);
   }
 
@@ -87,6 +89,17 @@ export class Store {
   putTurn(turn: Turn): void {
     this.db.prepare(`INSERT INTO turns VALUES (?, ?)
       ON CONFLICT(id) DO UPDATE SET data = excluded.data`).run(turn.id, JSON.stringify(turn));
+  }
+
+  sessionAnchor(session: AgentSession): string | undefined {
+    const row = this.db.prepare("SELECT turn_id FROM session_anchors WHERE id = ?")
+      .get(`${session.agent}:${session.id}`);
+    return typeof row?.turn_id === "string" ? row.turn_id : undefined;
+  }
+
+  putSessionAnchor(session: AgentSession, turnId: string | null): void {
+    this.db.prepare(`INSERT INTO session_anchors VALUES (?, ?)
+      ON CONFLICT(id) DO UPDATE SET turn_id = excluded.turn_id`).run(`${session.agent}:${session.id}`, turnId);
   }
 
   journalEntries(): JournalEntry[] {

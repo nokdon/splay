@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { chmod, lstat, unlink } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
-import { errorMessage, type ViewState } from "./types";
+import { errorMessage, type ViewState, type AgentName } from "./types";
 import { runtime, prepareRuntime } from "./runtime";
 import { listenFrames, sendFrame, type Call } from "./wire";
 import type { Engine } from "./engine";
@@ -106,6 +106,28 @@ async function main(): Promise<void> {
           break;
         case "cancel":
           await engine.cancel(text(parameters.branchId));
+          break;
+        case "agents":
+          result = await engine.agents();
+          break;
+        case "prompt":
+          if (typeof parameters.prompt !== "string" || parameters.prompt.length > 24000) {
+            throw new Error("Agent prompts may contain up to 24,000 characters");
+          }
+          result = await engine.startAgent(text(parameters.branchId), text(parameters.agent) as AgentName, parameters.prompt);
+          break;
+        case "permission":
+          if (typeof parameters.allow !== "boolean") throw new Error("Invalid permission decision");
+          engine.approve(text(parameters.branchId), text(parameters.id), parameters.allow);
+          break;
+        case "previewApply":
+          result = await engine.previewApply(text(parameters.branchId));
+          break;
+        case "apply":
+          result = await engine.apply(text(parameters.branchId), text(parameters.turnId));
+          break;
+        case "export":
+          result = await engine.exportBranch(text(parameters.branchId), text(parameters.turnId), text(parameters.name));
           break;
         case "fixture": {
           const job = process.env.SPLAY_FIXTURE_JOB;
