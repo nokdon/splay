@@ -191,6 +191,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   let drawer = false;
   let drawerDirection: -1 | 1 = -1;
   let history = false;
+  let historyDirection: -1 | 1 = -1;
   let historyMode: SpaceView["mode"] = "full";
   let historyLastOffset: number | undefined;
   let overlay: Menu | Field | undefined;
@@ -206,6 +207,8 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   let treeAt = 0;
   let treeSize = 0;
   let hit: Hit[] = [];
+  let sidebarCache: { key: string; rows: CellRun[][]; hit: Hit[] } | undefined;
+  let paneInfoRevision = 0;
   let revision = snapshot.revision;
   let refreshing: Promise<void> | undefined;
   let dirty = false;
@@ -327,6 +330,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       const { cols, rows } = geometry();
       const info = await client.call("paneOpen", { branchId, program, prompt, replace, cols, rows });
       infos.set(branchId, info);
+      paneInfoRevision++;
       if (queued?.branchId === branchId) {
         if (focus?.branchId === branchId) for (const key of queued.keys) sendInput(branchId, key.data, key.paste);
         queued = undefined;
@@ -458,6 +462,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   }
 
   function moveHistory(delta: -1 | 1): void {
+    historyDirection = delta;
     const trail = historyTrail();
     const index = history ? trail.findIndex(turn => turn.id === nav.turn.id) : trail.length;
     const next = index + delta;
@@ -686,9 +691,10 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       pager.request(diff, Math.max(0, from - (replyCount ?? 0) - divider), room + 5);
     }
 
-    // Warm adjacent turns after the active document is readable.
+    // Warm the next pages in the direction of travel after the active document is readable.
     if (replyCount !== undefined && diffCount !== undefined) {
-      for (const neighbor of [trail[index - 1], trail[index + 1]]) {
+      for (const step of [historyDirection, 2 * historyDirection, -historyDirection]) {
+        const neighbor = trail[index + step];
         if (!neighbor) continue;
         if (historyMode !== "diff" && neighbor.dialogue) pager.request(fileDocument(neighbor.dialogue.path, format, inner - 1), 0, room);
         if (historyMode === "diff" || !neighbor.dialogue || neighbor.changes?.files !== 0) pager.request(diffDocument(neighbor), 0, room);
@@ -741,8 +747,12 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     if (!conflict) {
       pager.request(doc, offset, rows + 8);
       if (!alternate && total !== undefined) {
-        const upcoming = drawerDirection < 0 ? nav.previous() : nav.next();
-        if (upcoming) pager.request(diffDocument(upcoming), nav.state.offsets[upcoming.id] ?? 0, rows + 8);
+        const neighbor = drawerDirection < 0 ? (turn: Turn) => nav.previous(turn) : (turn: Turn) => nav.next(turn);
+        let upcoming = neighbor(nav.turn);
+        for (let count = 0; upcoming && count < 2; count++) {
+          pager.request(diffDocument(upcoming), nav.state.offsets[upcoming.id] ?? 0, rows + 8);
+          upcoming = neighbor(upcoming);
+        }
       }
     }
     const start = visibleWindow(trail.length, chosen, count - 2);
@@ -856,9 +866,14 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     const { width, height, left, cols, rows } = geometry();
     const paneWidth = width - left;
     hit = [];
-    const side = sidebarRows(height, left);
-    const top = topRow(paneWidth, left);
     const branch = nav.hasSpace ? nav.branch : undefined;
+    const sidebarKey = `${height}:${left}:${revision}:${paneInfoRevision}:${spinner}:${nav.state.workspaceId}:${branch?.id}`;
+    if (sidebarCache?.key !== sidebarKey) {
+      const sidebar = sidebarRows(height, left);
+      sidebarCache = { key: sidebarKey, rows: sidebar, hit: hit.slice() };
+    } else hit.push(...sidebarCache.hit);
+    const side = sidebarCache.rows;
+    const top = topRow(paneWidth, left);
     const cached = branch ? frames.get(branch.id) : undefined;
     const frame = cached?.cols === cols && cached.rows === rows ? cached : undefined;
     const info = branch ? infos.get(branch.id) : undefined;
@@ -1477,6 +1492,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   client.onChange = () => { if (!stopped) void reload().catch(error => notice(errorMessage(error))); };
   client.onPaneInfo = info => {
     infos.set(info.branchId, info);
+    paneInfoRevision++;
     schedule();
   };
   client.onPaneFrame = frame => {

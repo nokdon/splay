@@ -1,5 +1,4 @@
-import { createReadStream } from "node:fs";
-import { open, readFile, stat } from "node:fs/promises";
+import { closeSync, fstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { extname } from "node:path";
 import { parentPort } from "node:worker_threads";
 import { sliceCells } from "./cells";
@@ -146,8 +145,8 @@ function indexDiff(index: DiffIndex, line: string): void {
   index.rows.push(row);
 }
 
-async function indexFile(source: PatchSource): Promise<Index> {
-  const { size } = await stat(source.path);
+function indexFile(source: PatchSource, fd: number): Index {
+  const { size } = fstatSync(fd);
   let index = indexes.get(source.path);
   if (!index || size < index.bytes) {
     index = { bytes: 0, offsets: [0] };
@@ -156,8 +155,11 @@ async function indexFile(source: PatchSource): Promise<Index> {
   if (size > index.bytes) {
     let base = index.bytes;
     let ending = Buffer.alloc(0);
-    for await (const chunk of createReadStream(source.path, { start: base, end: size - 1 })) {
-      const buffer = chunk as Buffer;
+    const chunk = Buffer.allocUnsafe(Math.min(size - base, 64 * 1024));
+    while (base < size) {
+      const count = readSync(fd, chunk, 0, Math.min(chunk.length, size - base), base);
+      if (!count) break;
+      const buffer = chunk.subarray(0, count);
       let start = 0;
       for (let newline = buffer.indexOf(10); newline !== -1; newline = buffer.indexOf(10, start)) {
         if (index.diff) {
@@ -255,10 +257,10 @@ async function replyPage(source: PatchSource, start: number): Promise<Page> {
   const width = Math.max(4, source.width ?? 80);
   const codeOnly = source.kind === "code";
   const key = `${source.kind}:${source.path}:${width}`;
-  const { size } = await stat(source.path);
+  const { size } = statSync(source.path);
   let cached = replies.get(key);
   if (!cached || cached.bytes !== size) {
-    const { prompt, reply, rendered } = readDialogue(source.path, await readFile(source.path, "utf8"));
+    const { prompt, reply, rendered } = readDialogue(source.path, readFileSync(source.path, "utf8"));
     const styled = new Map<string, CellRun[][]>();
     for (const line of [...(rendered ?? []), ...await ansiLines(reply)]) {
       if (!validStyle(line)) continue;
@@ -302,17 +304,18 @@ async function replyPage(source: PatchSource, start: number): Promise<Page> {
 
 async function page(source: PatchSource, start: number): Promise<Page> {
   if (source.kind === "reply" || source.kind === "code") return replyPage(source, start);
-  const index = await indexFile(source);
-  const { offsets, bytes } = index;
-  const total = offsets.length - Number(offsets.at(-1) === bytes);
-  const end = Math.min(start + blockSize, total);
-  const rows: RenderLine[] = [];
-  if (start >= end) return { start, total, rows, size: bytes };
-  const file = await open(source.path);
+  // Keep the index and viewport reads on one descriptor in this dedicated worker.
+  const fd = openSync(source.path, "r");
   try {
+    const index = indexFile(source, fd);
+    const { offsets, bytes } = index;
+    const total = offsets.length - Number(offsets.at(-1) === bytes);
+    const end = Math.min(start + blockSize, total);
+    const rows: RenderLine[] = [];
+    if (start >= end) return { start, total, rows, size: bytes };
     const length = (offsets[end] ?? bytes) - offsets[start];
     const chunk = length <= 256 * 1024 ? Buffer.allocUnsafe(length) : null;
-    const actual = chunk ? (await file.read(chunk, 0, length, offsets[start])).bytesRead : 0;
+    const actual = chunk ? readSync(fd, chunk, 0, length, offsets[start]) : 0;
     for (let i = start; i < end; i++) {
       const lineLength = Math.min(maxLineBytes, (offsets[i + 1] ?? bytes) - offsets[i]);
       const relative = offsets[i] - offsets[start];
@@ -321,15 +324,15 @@ async function page(source: PatchSource, start: number): Promise<Page> {
         line = chunk.toString("utf8", relative, Math.min(actual, relative + lineLength));
       } else {
         const lineBuffer = Buffer.allocUnsafe(lineLength);
-        const { bytesRead } = await file.read(lineBuffer, 0, lineLength, offsets[i]);
+        const bytesRead = readSync(fd, lineBuffer, 0, lineLength, offsets[i]);
         line = lineBuffer.toString("utf8", 0, bytesRead);
       }
       rows.push(index.diff ? diffLine(line, index.diff.rows[i] ?? {}) : { spans: [{ text: safeText(line) }] });
     }
+    return { start, total, rows, size: bytes };
   } finally {
-    await file.close();
+    closeSync(fd);
   }
-  return { start, total, rows, size: bytes };
 }
 
 let queue = Promise.resolve();
