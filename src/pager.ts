@@ -11,6 +11,19 @@ interface CachedPage {
   at: number;
 }
 
+export type Document =
+  | { kind: "diff"; key: string; turnId: string; path?: string }
+  | { kind: "compare"; key: string; from: string; to: string }
+  | { kind: "log" | "conversation"; key: string; path: string; width?: number };
+
+export function diffDocument(turn: Turn): Document {
+  return { kind: "diff", key: turn.id, turnId: turn.id, path: turn.diffPath };
+}
+
+export function fileDocument(path: string, kind: "log" | "conversation", width?: number): Document {
+  return { kind, key: `${kind}:${path}:${width ?? ""}`, path, width };
+}
+
 export class Pager {
   private readonly worker = new Worker(join(__dirname, "page-worker.js"));
   private readonly descriptors = new Map<string, Promise<PatchSource>>();
@@ -31,28 +44,35 @@ export class Pager {
     this.worker.on("error", error => this.ready(error.message));
   }
 
-  key(turn: Turn, log: boolean): string {
-    return log ? turn.logPath ?? "" : turn.id;
+  total(document: Document): number | undefined {
+    return this.totals.get(document.key);
   }
 
-  total(turn: Turn, log: boolean): number | undefined {
-    return this.totals.get(this.key(turn, log));
-  }
-
-  line(turn: Turn, log: boolean, index: number): Span[] | undefined {
+  line(document: Document, index: number): Span[] | undefined {
     const start = Math.floor(index / pageSize) * pageSize;
-    return this.pages.get(`${this.key(turn, log)}:${start}`)?.page.rows[index - start];
+    return this.pages.get(`${document.key}:${start}`)?.page.rows[index - start];
   }
 
-  request(turn: Turn, log: boolean, offset: number, rows: number, live = false): void {
-    const key = this.key(turn, log);
-    if (!key || this.closed) return;
-    const source = this.descriptors.get(key) ?? (log
-      ? Promise.resolve<PatchSource>({ path: key, kind: "log" })
-      : turn.diffPath && !this.failures.has(key)
-        ? Promise.resolve<PatchSource>({ path: turn.diffPath, kind: "diff" })
-        : this.client.call("patch", { turnId: turn.id }));
+  source(document: Document): Promise<PatchSource> {
+    const key = document.key;
+    const cached = this.descriptors.get(key);
+    if (cached) return cached;
+    const source = document.kind === "compare"
+      ? this.client.call("compare", { from: document.from, to: document.to })
+      : document.kind === "diff"
+        ? (document.path && !this.failures.has(key)
+          ? Promise.resolve<PatchSource>({ path: document.path, kind: "diff" })
+          : this.client.call("patch", { turnId: document.turnId }))
+        : Promise.resolve<PatchSource>({ path: document.path, kind: document.kind, width: document.width });
     this.descriptors.set(key, source);
+    void source.catch(() => this.descriptors.delete(key));
+    return source;
+  }
+
+  request(document: Document, offset: number, rows: number, live = false): void {
+    const key = document.key;
+    if (!key || this.closed || rows < 1) return;
+    const source = this.source(document);
     const total = this.totals.get(key);
     const from = Math.floor(offset / pageSize) * pageSize;
     for (let start = from; start < offset + rows; start += pageSize) {
@@ -68,7 +88,7 @@ export class Pager {
         this.callbacks.set(id, (page, error) => {
           this.loading.delete(pageKey);
           if (!page) {
-            if (!log && turn.diffPath && !this.failures.has(key)) {
+            if (document.kind === "diff" && document.path && !this.failures.has(key)) {
               this.failures.add(key);
               this.descriptors.delete(key);
               this.ready();

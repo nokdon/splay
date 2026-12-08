@@ -2,7 +2,8 @@
 import { createHash } from "node:crypto";
 import { chmod, lstat, unlink } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
-import { errorMessage, type ViewState, type AgentName } from "./types";
+import { readAgentEnvironment } from "./agents/config";
+import { errorMessage, type ViewState, type AgentName, type AgentEnvironment } from "./types";
 import { runtime, prepareRuntime } from "./runtime";
 import { listenFrames, sendFrame, type Call } from "./wire";
 import type { Engine } from "./engine";
@@ -40,6 +41,7 @@ async function main(): Promise<void> {
   }
 
   const clients = new Set<Socket>();
+  const agentEnvironments = new WeakMap<Socket, AgentEnvironment>();
   const { Engine: LocalEngine } = await import("./engine.js");
   const engine: Engine = new LocalEngine(paths.state, revision => {
     for (const client of clients) sendFrame(client, { revision });
@@ -82,6 +84,7 @@ async function main(): Promise<void> {
       let result: unknown = null;
       switch (call.method) {
         case "attach":
+          agentEnvironments.set(socket, readAgentEnvironment(parameters.environment));
           result = await engine.attach(text(parameters.directory),
             parameters.name === undefined ? undefined : text(parameters.name));
           break;
@@ -97,6 +100,9 @@ async function main(): Promise<void> {
         case "patch":
           result = await engine.patch(text(parameters.turnId));
           break;
+        case "compare":
+          result = await engine.compare(text(parameters.from), text(parameters.to));
+          break;
         case "view":
           if (!call.params || typeof call.params !== "object") throw new Error("Invalid view state");
           engine.saveView(call.params as ViewState);
@@ -108,13 +114,21 @@ async function main(): Promise<void> {
           await engine.cancel(text(parameters.branchId));
           break;
         case "agents":
-          result = await engine.agents();
+          result = await engine.agents(agentEnvironments.get(socket));
           break;
         case "prompt":
           if (typeof parameters.prompt !== "string" || parameters.prompt.length > 24000) {
             throw new Error("Agent prompts may contain up to 24,000 characters");
           }
-          result = await engine.startAgent(text(parameters.branchId), text(parameters.agent) as AgentName, parameters.prompt);
+          result = await engine.startAgent(text(parameters.branchId), text(parameters.agent) as AgentName,
+            parameters.prompt, agentEnvironments.get(socket));
+          break;
+        case "race":
+          if (!Array.isArray(parameters.agents) || typeof parameters.prompt !== "string") {
+            throw new Error("Invalid race request");
+          }
+          result = await engine.race(text(parameters.branchId), text(parameters.turnId),
+            parameters.agents.map(item => text(item) as AgentName), parameters.prompt, agentEnvironments.get(socket));
           break;
         case "permission":
           if (typeof parameters.allow !== "boolean") throw new Error("Invalid permission decision");

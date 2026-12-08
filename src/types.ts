@@ -16,6 +16,16 @@ export type BranchStatus = "done" | "running" | "approval" | "error" | "removed"
 export type AgentName = "claude" | "codex" | "agy";
 export type AgentTransport = "jsonl" | "acp";
 
+export interface AgentEnvironment {
+  path: string;
+  cwd: string;
+  nvmDir?: string;
+  nvmBin?: string;
+  npmPrefix?: string;
+  pnpmHome?: string;
+  voltaHome?: string;
+}
+
 export interface AgentSession {
   agent: AgentName;
   transport: AgentTransport;
@@ -36,6 +46,8 @@ export interface AgentTurn {
   stdout: string;
   stderr: string;
   events: string;
+  displayPath?: string;
+  replyPath?: string;
 }
 
 export interface Approval {
@@ -48,6 +60,10 @@ export interface LiveTurn {
   id: string;
   agent: AgentName;
   logPath: string;
+  prompt?: string;
+  startedAt?: number;
+  displayPath?: string;
+  replyPath?: string;
   approval?: Approval;
 }
 
@@ -108,7 +124,14 @@ export interface Snapshot {
 
 export interface PatchSource {
   path: string;
-  kind: "diff" | "log";
+  kind: "diff" | "log" | "conversation";
+  width?: number;
+}
+
+export interface RaceEntry {
+  agent: AgentName;
+  branch?: Branch;
+  error?: string;
 }
 
 export interface ApplyPreview {
@@ -132,17 +155,19 @@ export interface ExportResult {
 }
 
 export interface RequestMap {
-  attach: { params: { directory: string; name?: string }; result: Workspace };
+  attach: { params: { directory: string; name?: string; environment?: AgentEnvironment }; result: Workspace };
   snapshot: { params: null; result: Snapshot };
   fork: { params: { turnId: string; branchId: string }; result: Branch };
   checkpoint: { params: { branchId: string; label: string }; result: Turn };
   patch: { params: { turnId: string }; result: PatchSource };
+  compare: { params: { from: string; to: string }; result: PatchSource };
   view: { params: ViewState; result: null };
   delete: { params: { branchId: string }; result: null };
   cancel: { params: { branchId: string }; result: null };
   shutdown: { params: null; result: null };
   agents: { params: null; result: AgentName[] };
   prompt: { params: { branchId: string; agent: AgentName; prompt: string }; result: LiveTurn };
+  race: { params: { branchId: string; turnId: string; agents: AgentName[]; prompt: string }; result: RaceEntry[] };
   permission: { params: { branchId: string; id: string; allow: boolean }; result: null };
   previewApply: { params: { branchId: string }; result: ApplyPreview };
   apply: { params: { branchId: string; turnId: string }; result: ApplyResult };

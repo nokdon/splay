@@ -1,26 +1,113 @@
+import { execFile } from "node:child_process";
 import { constants } from "node:fs";
-import { access, readFile, realpath, stat } from "node:fs/promises";
+import { access, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import type { AgentName } from "../types";
+import { delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import type { AgentEnvironment, AgentName } from "../types";
 import { object } from "./events";
 
-export const agentNames: AgentName[] = ["codex", "claude", "agy"];
+export const agentNames: readonly AgentName[] = ["codex", "claude", "agy"];
 
-export async function installedAgents(): Promise<AgentName[]> {
-  const search = (process.env.PATH ?? "").split(":");
-  const found = await Promise.all(agentNames.map(async agent => {
-    for (const dir of search) {
-      try {
-        const path = join(dir, agent);
-        await access(path, constants.X_OK);
-        if ((await stat(path)).isFile()) return agent;
-      } catch {
-        // Continue through the user's PATH.
-      }
+export function currentAgentEnvironment(): AgentEnvironment {
+  return {
+    path: process.env.PATH ?? "",
+    cwd: process.cwd(),
+    nvmDir: process.env.NVM_DIR,
+    nvmBin: process.env.NVM_BIN,
+    npmPrefix: process.env.npm_config_prefix || process.env.NPM_CONFIG_PREFIX,
+    pnpmHome: process.env.PNPM_HOME,
+    voltaHome: process.env.VOLTA_HOME,
+  };
+}
+
+export function readAgentEnvironment(value: unknown): AgentEnvironment {
+  if (value === undefined) return currentAgentEnvironment();
+  const environment = object(value);
+  const { path, cwd } = environment;
+  if (typeof path !== "string" || path.length > 65536 || path.includes("\0") ||
+      typeof cwd !== "string" || cwd.length > 4096 || cwd.includes("\0") || !isAbsolute(cwd)) {
+    throw new Error("Invalid client agent environment");
+  }
+  const result: AgentEnvironment = { path, cwd };
+  for (const key of ["nvmDir", "nvmBin", "npmPrefix", "pnpmHome", "voltaHome"] as const) {
+    const option = environment[key];
+    if (typeof option === "string" && option.length <= 4096 && !option.includes("\0") && isAbsolute(option)) {
+      result[key] = option;
     }
+  }
+  return result;
+}
+
+async function executableOn(search: string[], name: string): Promise<string | undefined> {
+  for (const dir of search) {
+    const path = join(dir, name);
+    try {
+      await access(path, constants.X_OK);
+      if ((await stat(path)).isFile()) return path;
+    } catch {
+      // Try the next directory.
+    }
+  }
+}
+
+async function nvmBins(directory: string): Promise<string[]> {
+  const versions = join(directory, "versions", "node");
+  const entries = await readdir(versions).catch(() => []);
+  return entries.filter(name => /^v\d+\.\d+\.\d+$/.test(name))
+    .sort((a, b) => b.localeCompare(a, "en", { numeric: true }))
+    .map(name => join(versions, name, "bin"));
+}
+
+async function configuredNpmBin(search: string[], home: string): Promise<string | undefined> {
+  const npm = await executableOn(search, "npm");
+  if (!npm) return;
+  return new Promise(resolve => {
+    execFile(npm, ["prefix", "-g"], {
+      cwd: home, timeout: 1000, maxBuffer: 4096,
+      env: { ...process.env, PATH: search.join(delimiter) },
+    }, (error, stdout) => {
+      const prefix = stdout.trim();
+      resolve(!error && isAbsolute(prefix) && !/[\n\r\0]/.test(prefix) ? join(prefix, "bin") : undefined);
+    });
+  });
+}
+
+export async function resolveAgents(
+  environment = currentAgentEnvironment(), names: readonly AgentName[] = agentNames, home = homedir(),
+): Promise<{ binaries: Partial<Record<AgentName, string>>; path: string }> {
+  const options = [
+    environment.nvmBin, environment.npmPrefix && join(environment.npmPrefix, "bin"),
+    environment.pnpmHome, join(environment.voltaHome ?? join(home, ".volta"), "bin"),
+  ].filter((path): path is string => !!path);
+  // Resolve relative PATH entries against the attaching shell, before changing to a worktree.
+  const clientPath = environment.path ? environment.path.split(delimiter).map(dir => resolve(environment.cwd, dir)) : [];
+  const search = [...new Set([
+    ...clientPath, ...options, join(home, ".local", "bin"), join(home, "bin"),
+    join(home, ".local", "npm", "bin"), join(home, ".npm-global", "bin"), join(home, ".npm-packages", "bin"),
+    join(home, ".local", "share", "pnpm"), join(home, ".cargo", "bin"),
+    ...await nvmBins(environment.nvmDir ?? join(home, ".nvm")),
+    "/usr/local/bin", "/usr/bin", "/bin",
+  ])];
+  const binaries: Partial<Record<AgentName, string>> = {};
+  await Promise.all(names.map(async name => {
+    binaries[name] = await executableOn(search, name);
   }));
-  return found.filter((agent): agent is AgentName => !!agent);
+  const missing = names.filter(name => !binaries[name]);
+  if (missing.length) {
+    const npmBin = await configuredNpmBin(search, home);
+    if (npmBin && !search.includes(npmBin)) {
+      search.push(npmBin);
+      await Promise.all(missing.map(async name => {
+        binaries[name] = await executableOn([npmBin], name);
+      }));
+    }
+  }
+  return { binaries, path: search.join(delimiter) };
+}
+
+export async function installedAgents(environment?: AgentEnvironment): Promise<AgentName[]> {
+  const { binaries } = await resolveAgents(environment);
+  return agentNames.filter(agent => !!binaries[agent]);
 }
 
 export async function inheritedTrust(root: string, pool: string, cwd: string, configFile?: string): Promise<boolean> {

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
+import { currentAgentEnvironment } from "./agents/config";
 import { Client, connectOrStart } from "./wire";
 import { runtime } from "./runtime";
 import { errorMessage } from "./types";
@@ -20,8 +21,9 @@ async function main(): Promise<void> {
        splay --shutdown
 
 Open the Splay terminal UI. REPOSITORY defaults to the current directory.
-Press i to prompt a local agent, a to choose the agent, b to fork,
-m to preview Apply, or q to detach. Press s to record manual edits.
+Type a prompt and press Enter. Type / to open commands or press Ctrl+P
+to switch tasks. Use Alt+Up/Down for turns and Alt+Left/Right for branches.
+Esc cancels an active turn. Ctrl+C or /quit detaches.
 `);
     return;
   }
@@ -36,7 +38,8 @@ m to preview Apply, or q to detach. Press s to record manual edits.
   }
   const daemon = await connectOrStart();
   try {
-    const workspace = await daemon.call("attach", { directory: positionals[0] ?? process.cwd(), name: values.task });
+    const environment = currentAgentEnvironment();
+    const workspace = await daemon.call("attach", { directory: positionals[0] ?? environment.cwd, name: values.task, environment });
     const snapshot = await daemon.call("snapshot", null);
     if (values.worktree) {
       const selected = snapshot.view?.positions[workspace.id]?.branchId;

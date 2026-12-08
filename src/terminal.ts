@@ -21,11 +21,24 @@ interface KitTerminal {
 
 interface ScreenBuffer {
   cx: number;
-  fill(options: { attr: { color: number } }): void;
-  put(options: { x?: number; y?: number; attr: { color: number }; wrap: boolean }, text: string): void;
+  fill(options: { attr: CellStyle; region?: { x: number; y: number; width: number; height: number } }): void;
+  put(options: { x?: number; y?: number; attr: CellStyle; wrap: boolean }, text: string): void;
   draw(options: { delta: boolean }): void;
 }
 
+interface CellStyle {
+  color: number;
+  bgColor: number;
+  bold?: boolean;
+}
+
+export interface ScreenRow {
+  spans: Span[];
+  bgColor?: number;
+  pad?: number;
+}
+
+const canvas = 234;
 export const syncQuery = "\x1b[?2026$p";
 const syncBegin = "\x1b[?2026h";
 const syncEnd = "\x1b[?2026l";
@@ -124,6 +137,7 @@ export class TerminalScreen {
       }
       const mode = /^\x1b\[\?2026;([0-4])\$y$/.exec(key);
       if (key === "\x1b[200~") this.paste = "";
+      else if (key === "\x1b[13;2u" || key === "\x1b[27;2;13~") this.onKey("SHIFT_ENTER", false);
       else if (mode) this.synchronized = mode[1] === "1" || mode[1] === "2";
       else parse(Buffer.from(key));
       this.keyBuffer = this.keyBuffer.slice(key.length);
@@ -142,7 +156,14 @@ export class TerminalScreen {
     return { width: process.stdout.columns || 80, height: process.stdout.rows || 24 };
   }
 
-  paint(rows: Span[][]): void {
+  copy(text: string): void {
+    const bytes = Buffer.from(text);
+    if (bytes.length > 75000) throw new Error("This content is too large for terminal clipboard transfer");
+    if (!bytes.length) throw new Error("There is no content to copy");
+    process.stdout.write(`\x1b]52;c;${bytes.toString("base64")}\x07`);
+  }
+
+  paint(rows: ScreenRow[]): void {
     if (!this.open || process.stdout.writableNeedDrain) return;
     const { width, height } = this.dimensions();
     this.terminal.width = width;
@@ -152,13 +173,18 @@ export class TerminalScreen {
       this.width = width;
       this.height = height;
     }
-    this.screen.fill({ attr: { color: 252 } });
+    this.screen.fill({ attr: { color: 252, bgColor: canvas } });
     for (let y = 0; y < Math.min(rows.length, height); y++) {
-      let x = 0;
-      for (const span of rows[y] ?? []) {
+      const row = rows[y];
+      const bgColor = row.bgColor ?? canvas;
+      if (bgColor !== canvas) {
+        this.screen.fill({ attr: { color: 252, bgColor }, region: { x: 0, y, width, height: 1 } });
+      }
+      let x = Math.min(row.pad ?? 2, Math.max(0, width - 1));
+      for (const span of row.spans) {
         if (x >= width) break;
         this.screen.put({
-          x, y, wrap: false, attr: { color: span.color ?? 252 },
+          x, y, wrap: false, attr: { color: span.color ?? 252, bgColor: span.bgColor ?? bgColor, bold: span.bold },
         }, span.text.replace(/[\x00-\x1f\x7f-\x9f]/g, ""));
         x = this.screen.cx;
       }

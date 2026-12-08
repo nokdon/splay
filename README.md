@@ -16,27 +16,24 @@ splay
 
 The client uses the current directory by default and starts `splayd` automatically. Pass a repo path to open it from elsewhere, or `--task NAME` to open a separate task. Run `splay --worktree` from the attached repo with the same task name to get the active managed worktree path.
 
-| Key | Action |
+| Input | Action |
 |---|---|
-| `j` / `k`, up / down, wheel | Scroll the active turn |
-| `J` / `K`, `]` / `[` | Walk forward and backward through turns |
-| `l` / `h`, right / left | Switch sibling worktrees at the requested depth |
-| `Tab` / `Shift+Tab` | Switch tasks or repositories |
-| `a` | Cycle the installed coding agents |
-| `i` / `Enter` | Prompt the selected agent at the branch tip |
-| `s` | Record the active worktree as a labeled checkpoint |
-| `b` | Fork from the checkpoint on screen |
-| `m` | Preview the branch's net changes and confirm Apply |
-| `e` | Export a clean Git branch with the net changes |
-| `D` | Confirm deletion of the managed worktree |
-| `v` | Toggle the current turn's tool log when available |
-| `Ctrl+X` | Cancel the active run |
-| `q` | Detach |
+| Type, then `Enter` | Send a prompt at the branch tip |
+| `Shift+Enter` or `Alt+Enter` | Insert a newline. Bracketed paste also keeps multiline text intact |
+| Wheel, `PgUp` / `PgDn`, `Ctrl+U` / `Ctrl+D` | Scroll the active turn |
+| `Alt+↑↓` or `Ctrl+↑↓` | Move through checkpoints |
+| `Alt+←→` or `Ctrl+←→` | Switch sibling worktrees at the requested depth |
+| `Ctrl+P` or `/tasks` | Find a repository or task |
+| `Esc` | Close a picker or cancel the current branch's run |
+| `Ctrl+C`, `/quit` | Detach. `Ctrl+D` also detaches at the bottom with an empty composer |
+
+Type `/` to open the command picker. Use `/agent` to choose a provider, `/fork` to branch from the checkpoint on screen, or `/race` to choose several agents and send one prompt to their sibling worktrees. `/code` shows diffs on their own, `/diff` compares a sibling checkpoint, and `/tree` shows the checkpoint graph. `/copy` uses OSC 52 to copy the reply or diff. `/log` opens the full tool log.
+
+Use `/apply` to preview and confirm changes and `/export` to create a clean Git branch. `/checkpoint` records manual edits, `/delete` confirms worktree removal, and `/help` shows keyboard controls.
 
 `splay --shutdown` explicitly shuts down the daemon. Closing or detaching the TUI leaves daemon-owned runs active.
-If you are upgrading an already running Phase 1 daemon, use `splay --shutdown` after its runs finish so the next launch starts the updated daemon.
 
-Splay detects `claude`, `codex`, and `agy` on PATH and uses their existing logins. Antigravity uses ACP when available. Choose `y` or `n` on its permission line to allow the current request once or deny it. Codex edits with its workspace-write sandbox. Splay passes Codex's trust flag only when it can verify that the source repo already has an explicit trust grant.
+Splay looks for `claude`, `codex`, and `agy` using each attaching shell's PATH and standard user bin directories. The adapters use their existing logins. Antigravity uses ACP when available. Its approval strip offers `1` to allow once, `2` to deny, and `3` to jump to the requesting worktree. Add `Alt` when you have a draft. Codex edits with its workspace-write sandbox. Splay passes Codex's trust flag only when it can verify that the source repo already has an explicit trust grant.
 
 Each agent turn writes raw stdout, stderr, and normalized events under the daemon's state directory. The TUI displays output from disk and creates a Git checkpoint when the turn ends. Native continuation and forks are used when the saved provider session still matches the selected checkpoint. If a native session is unavailable, the new session receives a bounded transcript through that checkpoint.
 

@@ -4,11 +4,11 @@ import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import * as git from "./git";
-import { installedAgents } from "./agents/config";
+import { agentNames, installedAgents, resolveAgents } from "./agents/config";
 import { runAgent, type AdapterRequest, type AdapterResult } from "./agents/run";
 import { carryOver, makeAgentFiles, Transcript } from "./agents/transcript";
 import { Store, type JournalEntry } from "./store";
-import type { AgentName, AgentSession, AgentTurn, ApplyPreview, ApplyResult, Approval, Branch, ExportResult, LiveTurn, PatchSource, Repository, Snapshot, Turn, ViewState, Workspace } from "./types";
+import type { AgentEnvironment, AgentName, AgentSession, AgentTurn, ApplyPreview, ApplyResult, Approval, Branch, ExportResult, LiveTurn, PatchSource, RaceEntry, Repository, Snapshot, Turn, ViewState, Workspace } from "./types";
 import { errorMessage } from "./types";
 
 interface Run {
@@ -242,8 +242,8 @@ export class Engine {
     });
   }
 
-  agents(): Promise<AgentName[]> {
-    return installedAgents();
+  agents(environment?: AgentEnvironment): Promise<AgentName[]> {
+    return installedAgents(environment);
   }
 
   private recentSession(tip: Turn, agent: AgentName): AgentSession | undefined {
@@ -260,9 +260,12 @@ export class Engine {
     return undefined;
   }
 
-  startAgent(branchId: string, agent: AgentName, prompt: string): Promise<LiveTurn> {
+  async startAgent(branchId: string, agent: AgentName, prompt: string, environment?: AgentEnvironment): Promise<LiveTurn> {
+    if (!agentNames.includes(agent)) throw new Error("Unknown coding agent");
+    const { binaries, path } = await resolveAgents(environment, [agent]);
+    const executable = binaries[agent];
+    if (!executable) throw new Error(`${agent} was not found in the attaching shell's PATH or standard bin directories`);
     return this.mutate(async () => {
-      if (!(await installedAgents()).includes(agent)) throw new Error(`${agent} is not available on PATH`);
       if (!prompt.trim()) throw new Error("Enter a prompt before starting an agent");
       const branch = required(this.store.branch(branchId), "Branch");
       if (!branch.path) throw new Error("This branch has no worktree");
@@ -273,7 +276,8 @@ export class Engine {
       const files = await makeAgentFiles(this.logs, id);
       const transcript = new Transcript(files);
       await transcript.start(agent, prompt);
-      const live: LiveTurn = { id, agent, logPath: files.trace };
+      const live: LiveTurn = { id, agent, logPath: files.trace, displayPath: files.display, replyPath: files.reply,
+        prompt, startedAt: Date.now() };
       const session = this.recentSession(parent, agent);
       const native: AdapterRequest["native"] = session
         ? { session, mode: session.cwd === branch.path ? "resume" : "fork" } : undefined;
@@ -287,12 +291,36 @@ export class Engine {
       this.agentRuns.set(branchId, job);
       this.changed();
       job.completion = this.finishAgent(branchId, agent, prompt, transcript, job, lock, {
-        agent, cwd: branch.path, sourceRoot: workspace.root, pool: workspace.pool, prompt, native,
+        agent, executable, path, cwd: branch.path, sourceRoot: workspace.root, pool: workspace.pool, prompt, native,
         handoff: carryOver(parent, turnId => this.store.turn(turnId)), files, signal: job.controller.signal,
         emit: event => transcript.emit(event), permission: approval => this.requestPermission(branchId, job, approval),
       });
       return live;
     });
+  }
+
+  async race(
+    branchId: string, turnId: string, agents: AgentName[], prompt: string, environment?: AgentEnvironment,
+  ): Promise<RaceEntry[]> {
+    const selected = [...new Set(agents)];
+    if (selected.length < 2 || !selected.every(agent => agentNames.includes(agent))) {
+      throw new Error("Choose at least two different coding agents");
+    }
+    if (!prompt.trim() || prompt.length > 24000) throw new Error("Enter a prompt before starting the race");
+    const available = await this.agents(environment);
+    if (!selected.every(agent => available.includes(agent))) throw new Error("A selected agent is no longer available");
+    const forks = await Promise.allSettled(selected.map(() => this.fork(turnId, branchId)));
+    return Promise.all(forks.map(async (result, index) => {
+      const agent = selected[index];
+      if (result.status === "rejected") return { agent, error: errorMessage(result.reason) };
+      const branch = result.value;
+      try {
+        await this.startAgent(branch.id, agent, prompt, environment);
+        return { agent, branch };
+      } catch (error) {
+        return { agent, branch, error: errorMessage(error) };
+      }
+    }));
   }
 
   private async finishAgent(
@@ -316,7 +344,7 @@ export class Engine {
       const metadata: AgentTurn = {
         agent, runId: branch.live!.id, prompt, reply: transcript.reply, outcome, transport: result.transport,
         continuity: result.continuity, error: result.error?.slice(0, 4000), stdout: files.stdout,
-        stderr: files.stderr, events: files.events,
+        stderr: files.stderr, events: files.events, displayPath: files.display, replyPath: files.reply,
       };
       if (outcome === "completed" && result.sessionId) {
         metadata.session = { agent, transport: result.transport, id: result.sessionId, cwd: request.cwd };
@@ -365,6 +393,13 @@ export class Engine {
     const workspace = required(this.store.workspace(turn.workspaceId), "Workspace");
     const parent = turn.parentId ? required(this.store.turn(turn.parentId), "Parent turn") : null;
     return this.cachePatch(workspace, parent?.oid ?? null, turn.oid);
+  }
+
+  compare(fromId: string, toId: string): Promise<PatchSource> {
+    const from = required(this.store.turn(fromId), "Base checkpoint");
+    const to = required(this.store.turn(toId), "Target checkpoint");
+    if (from.workspaceId !== to.workspaceId) throw new Error("Compare checkpoints in the same workspace");
+    return this.cachePatch(required(this.store.workspace(to.workspaceId), "Workspace"), from.oid, to.oid);
   }
 
   private async cachePatch(repo: Repository, from: string | null, oid: string): Promise<PatchSource> {

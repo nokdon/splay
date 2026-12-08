@@ -29,7 +29,7 @@ export async function runAcp(options: AdapterRequest): Promise<AdapterResult> {
   let settled = false;
   let prompted = false;
 
-  const child = new AgentProcess("agy", ["acp", "--stdio", "--sandbox"], options.cwd, options.files,
+  const child = new AgentProcess(options.executable, ["acp", "--stdio", "--sandbox"], options.cwd, options.path, options.files,
     async message => {
       if (typeof message.id === "number" && (message.result !== undefined || message.error !== undefined)) {
         const request = pending.get(message.id);

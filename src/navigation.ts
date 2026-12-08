@@ -62,6 +62,18 @@ export class Navigation {
     return this.branches.get(this.position.branchId)!;
   }
 
+  tasks(): Workspace[] {
+    return [...this.workspaces.values()];
+  }
+
+  checkpoint(id: string): Turn | undefined {
+    return this.turns.get(id);
+  }
+
+  workspaceBranches(): Branch[] {
+    return [...this.branches.values()].filter(branch => branch.workspaceId === this.workspace.id);
+  }
+
   get offset(): number {
     return this.state.offsets[this.turn.id] ?? 0;
   }

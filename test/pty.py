@@ -21,6 +21,9 @@ import unicodedata
 ROOT = Path(__file__).resolve().parent.parent
 SPLAY = ROOT / "dist/splay.js"
 ROWS, COLS = 36, 112
+ALT_UP, ALT_DOWN = b"\x1b[1;3A", b"\x1b[1;3B"
+ALT_RIGHT, ALT_LEFT = b"\x1b[1;3C", b"\x1b[1;3D"
+WHEEL_DOWN, WHEEL_UP = b"\x1b[<65;10;12M", b"\x1b[<64;10;12M"
 QUERY = b"\x1b[?2026$p"
 SYNC_ON = b"\x1b[?2026h"
 SYNC_OFF = b"\x1b[?2026l"
@@ -44,6 +47,12 @@ class Screen:
             if char == "\x1b":
                 if i + 1 == len(text):
                     break
+                if text[i + 1] == "]":
+                    end = text.find("\x07", i + 2)
+                    if end == -1:
+                        break
+                    i = end + 1
+                    continue
                 if text[i + 1] == "[":
                     match = CSI.match(text, i)
                     if not match:
@@ -138,7 +147,7 @@ class Pty:
 
     def recover(self, sig=None):
         if sig is None:
-            os.write(self.master, b"q")
+            os.write(self.master, b"\x03")
         else:
             self.process.send_signal(sig)
         expected = 0 if sig is None else (-sig if sig == signal.SIGKILL else 128 + sig)
@@ -183,7 +192,7 @@ def rpc(env, method, params=None):
 
 
 def ready(label):
-    return lambda text: (any(row.startswith(label) for row in text.splitlines())
+    return lambda text: (f"[{label.replace('  ', ' ', 1)}]" in text
                          and ("diff --git" in text or "source row" in text)
                          and "Loading…" not in text)
 
@@ -193,31 +202,32 @@ def test_inputs(env, info):
     terminal = Pty(["node", str(SPLAY), repo], env)
     try:
         terminal.wait(ready("Z5  R1B0T005"))
-        terminal.press(b"j", lambda text: "Y 2/" in text and "Z5  R1B0T005" in text)
-        terminal.press(b"k", lambda text: "Y 1/" in text)
-        terminal.press(b"\x1b[B", lambda text: "Y 2/" in text)
-        terminal.press(b"\x1b[A", lambda text: "Y 1/" in text)
-        terminal.press(b"\x1b[<65;10;12M", lambda text: "Y 2/" in text)
-        terminal.press(b"\x1b[<64;10;12M", lambda text: "Y 1/" in text)
-        terminal.press(b"jjj", lambda text: "Y 4/" in text)
-        terminal.press(b"K", ready("Z4  R1B0T004"))
-        terminal.press(b"J", lambda text: "Z5  R1B0T005" in text and "Y 4/" in text)
-        terminal.press(b"\x1b[C", ready("Z3  R1B1T003"))
-        terminal.press(b"\x1b[D", lambda text: "Z5  R1B0T005" in text and "Y 4/" in text)
-        terminal.press(b"\t", ready("Z5  R2B0T005"))
-        terminal.press(b"\t", lambda text: "Z5  R1B0T005" in text and "Y 4/" in text)
-        terminal.press(b"s", lambda text: "Checkpoint label" in text)
-        terminal.press(b"jK", lambda text: "Checkpoint label  jK" in text and "Z5  R1B0T005" in text)
-        terminal.press(b"\x1b", lambda text: "Checkpoint label" not in text)
-        terminal.press(b"b", lambda text: "[ ● fork " in text)
+        terminal.press(b"jkaq", lambda text: "› jkaq" in text and "[Z5 R1B0T005]" in text)
+        terminal.press(b"\x7f" * 4, lambda text: "› jkaq" not in text)
+        terminal.press(WHEEL_DOWN, lambda text: "Y 2/" in text and "[Z5 R1B0T005]" in text)
+        terminal.press(WHEEL_UP, lambda text: "Y 1/" in text)
+        terminal.press(b"\x1b[6~", lambda text: "Y 1/" not in text and "[Z5 R1B0T005]" in text)
+        terminal.press(b"\x1b[5~", lambda text: "Y 1/" in text)
+        for expected in (2, 3, 4):
+            terminal.press(WHEEL_DOWN, lambda text, expected=expected: f"Y {expected}/" in text)
+        terminal.press(ALT_UP, ready("Z4  R1B0T004"))
+        terminal.press(b"\x1b[1;5B", lambda text: "[Z5 R1B0T005]" in text and "Y 4/" in text)
+        terminal.press(ALT_RIGHT, ready("Z3  R1B1T003"))
+        terminal.press(ALT_LEFT, lambda text: "[Z5 R1B0T005]" in text and "Y 4/" in text)
+        terminal.press(b"\x10", lambda text: "Tasks" in text and "repo-2" in text)
+        terminal.press(b"repo2\r", ready("Z5  R2B0T005"))
+        terminal.press(b"/tasks\rrepo1\r", lambda text: "[Z5 R1B0T005]" in text and "Y 4/" in text)
+        terminal.press(b"/help\r", lambda text: "Splay shortcuts" in text)
+        terminal.press(b"\x1b", lambda text: "Splay shortcuts" not in text)
+        terminal.press(b"/fork\r", lambda text: "○ fork " in text)
         snapshot = rpc(env, "snapshot")
         fork = next(branch for branch in snapshot["branches"] if branch["name"].startswith("fork "))
         worktree = Path(fork["path"])
         assert worktree.is_dir()
         (worktree / "code.js").write_text("const manualCheckpoint = true;\n")
-        terminal.press(b"s", lambda text: "Checkpoint label" in text)
+        terminal.press(b"/checkpoint\r", lambda text: "Label this checkpoint" in text)
         terminal.press(b"Manual checkpoint\r", lambda text: ready("Z6  Manual checkpoint")(text))
-        terminal.press(b"D", lambda text: "Delete worktree for" in text)
+        terminal.press(b"/delete\r", lambda text: "Remove the fork" in text)
         terminal.press(b"y", lambda text: ready("Z5  R1B0T005")(text) and "Y 4/" in text)
         assert not worktree.exists()
         assert terminal.screen.completed_frames >= 16
@@ -275,14 +285,14 @@ def test_tmux(env, info):
             return tmux(env, "capture-pane", "-p", "-t", target)
 
         until(lambda: ready("Z5  R1B0T005")(screen()))
-        tmux(env, "send-keys", "-t", target, "j", "Down")
-        until(lambda: "Y 6/" in screen())
+        tmux(env, "send-keys", "-t", target, "C-u")
+        until(lambda: "Y 1/" in screen())
         os.write(attached.master, b"\x1b[<65;10;12M")
-        until(lambda: "Y 7/" in screen())
+        until(lambda: "Y 2/" in screen())
         os.write(attached.master, b"\x1b[<64;10;12M")
-        until(lambda: "Y 6/" in screen())
-        for key, label in (("K", "Z4  R1B0T004"), ("J", "Z5  R1B0T005"),
-                           ("Right", "Z3  R1B1T003"), ("Left", "Z5  R1B0T005")):
+        until(lambda: "Y 1/" in screen())
+        for key, label in (("M-Up", "Z4  R1B0T004"), ("M-Down", "Z5  R1B0T005"),
+                           ("M-Right", "Z3  R1B1T003"), ("M-Left", "Z5  R1B0T005")):
             tmux(env, "send-keys", "-t", target, key)
             until(lambda: ready(label)(screen()))
         until(lambda: attached.output.count(SYNC_ON) > 0 and
@@ -301,8 +311,8 @@ def test_tmux(env, info):
     live = Pty(["node", str(SPLAY), fixture["directory"]], env)
     try:
         live.wait(ready("Z5  R1B0T005"))
-        assert "⠋" in live.screen.text()
-        live.press(b"v", lambda text: "live fixture line" in text and "Log" in text)
+        assert "● main" in live.screen.text()
+        live.press(b"/log\r", lambda text: "live fixture line" in text)
         live.recover()
     finally:
         live.close()
@@ -324,20 +334,33 @@ def test_prompt_apply_and_export(env, folder):
     (repo / "baseline.txt").write_text("baseline\n")
     command(env, "git", "-C", str(repo), "add", "baseline.txt")
     command(env, "git", "-C", str(repo), "-c", "commit.gpgSign=false", "commit", "-qm", "Start")
-    terminal = Pty(["node", str(SPLAY), str(repo)], env)
+    linked = shutil.which("splay", path=env["PATH"])
+    launcher = [linked] if linked and Path(linked).resolve() == SPLAY.resolve() else ["node", str(SPLAY)]
+    terminal = Pty([*launcher, str(repo)], env)
     try:
-        terminal.wait(lambda text: "No file changes" in text and "a codex" in text)
-        terminal.press(b"i", lambda text: "Prompt [codex]" in text)
+        terminal.wait(lambda text: "› Ask codex…" in text and "Alt+↑↓ turns" in text)
+        assert b"\x1b[48;5;234m" in terminal.output or b";48;5;234m" in terminal.output
         terminal.press(b"\x1b[200~Give me CONTEXT_PTY\nwith a pasted second line\x1b[201~",
-                       lambda text: "Prompt [codex]" in text and "with a pasted second line" in text)
-        terminal.press(b"\r", lambda text: "Z1  Give me CONTEXT_PTY" in text and "agent-output.txt" in text)
+                       lambda text: "› Give me CONTEXT_PTY" in text and "with a pasted second line" in text)
+        terminal.press(b"\r", lambda text: "[Z1 Give me CONTEXT_PTY" in text and
+                       "• CONTEXT_PTY" in text and "agent-output.txt" in text)
         assert not (repo / "agent-output.txt").exists()
-        terminal.press(b"v", lambda text: "[assistant] CONTEXT_PTY" in text and " Log " in text)
-        terminal.press(b"m", lambda text: "Apply 1 paths?" in text)
+        terminal.press(b"fixture q&a\r", lambda text: "[Z2 fixture q&a]" in text and
+                       "A readable reply with inline code" in text)
+        assert "**A readable reply**" not in terminal.screen.text()
+        terminal.press(b"/copy\r", lambda text: "Copy to clipboard" in text)
+        terminal.press(b"\r", lambda text: "Sent reply to the clipboard" in text)
+        assert b"\x1b]52;c;" in terminal.output
+        terminal.press(ALT_UP, lambda text: "[Z1 Give me CONTEXT_PTY" in text)
+        terminal.press(b"/log\r", lambda text: "[assistant] CONTEXT_PTY" in text)
+        terminal.press(ALT_DOWN, lambda text: "[Z2 fixture q&a]" in text)
+        terminal.press(b"/code\r", lambda text: "No file changes" in text and "A readable reply" not in text)
+        terminal.press(b"/code\r", lambda text: "A readable reply" in text)
+        terminal.press(b"/apply\r", lambda text: "Apply 1 paths?" in text)
         assert not (repo / "agent-output.txt").exists()
         terminal.press(b"y", lambda text: "Applied 1 paths" in text)
         assert (repo / "agent-output.txt").read_text() == "written by fixture\n"
-        terminal.press(b"e", lambda text: "Export branch" in text)
+        terminal.press(b"/export\r", lambda text: "Name the Git branch" in text)
         terminal.press(b"splay/fixture\r", lambda text: "Exported refs/heads/splay/fixture" in text)
         assert command(env, "git", "-C", str(repo), "show", "splay/fixture:agent-output.txt") == "written by fixture\n"
         terminal.recover()
@@ -346,33 +369,59 @@ def test_prompt_apply_and_export(env, folder):
     print("TUI prompt paste, tool log, Apply confirmation, and clean branch export passed")
 
 
+def test_race_and_background_approval(env, folder):
+    repo = Path(folder, "race")
+    repo.mkdir()
+    command(env, "git", "init", "-q", str(repo))
+    terminal = Pty(["node", str(SPLAY), str(repo)], env)
+    try:
+        terminal.wait(lambda text: "› Ask codex…" in text)
+        terminal.press(b"/agent\r", lambda text: "Select an agent" in text and "agy" in text)
+        terminal.press(b"\x1b[B\x1b[B\r", lambda text: "› Ask agy…" in text)
+        terminal.press(b"/race\r", lambda text: "Choose agents" in text)
+        terminal.press(b"\x1b[B \x1b[B \r", lambda text: "› Ask codex + agy…" in text)
+        terminal.press(b"CONTEXT_RACE\r", lambda text: "Write fixture file" in text and
+                       "1 Allow" in text and "Started 2 sibling runs" in text)
+        assert "› Ask codex…" in terminal.screen.text(), "background approval changed the selected branch"
+        terminal.press(b"3", lambda text: "› Ask agy…" in text and "1 Allow" in text)
+        terminal.press(b"1", lambda text: "[Z1 CONTEXT_RACE]" in text and "• CONTEXT_RACE" in text)
+        terminal.press(b"/diff\r", lambda text: " → fork " in text)
+        terminal.press(b"/tree\r", lambda text: "Checkpoint graph" in text)
+        terminal.press(b"/tree\r", lambda text: "Checkpoint graph" not in text)
+        terminal.recover()
+    finally:
+        terminal.close()
+    print("Agent picker, two-worktree race, background approval, sibling diff, and checkpoint graph passed")
+
+
 def benchmark(env, info):
     assert info["turns"] == 600 and info["lines"] == 50000
     terminal = Pty(["node", str(SPLAY), info["repos"][0]["directory"]], env)
     try:
         warm_start = (terminal.wait(ready("Z119  R1B0T119")) - terminal.started) / 1e6
-        terminal.press(b"v", lambda text: "Y 1/50000" in text and "fixture tool output line 00001" in text)
-        terminal.press(b"G", lambda text: "fixture tool output line 50000" in text)
+        terminal.press(b"/log\r", lambda text: "Y 1/50000" in text and "fixture tool output line 00001" in text)
+        terminal.press(b"\x1b[1;5F", lambda text: "fixture tool output line 50000" in text)
+        last = int(re.search(r"Y (\d+)/50000", terminal.screen.text())[1])
         log_samples = [
-            terminal.press(b"k" if i % 2 == 0 else b"j",
-                           lambda text, expected=49971 + i % 2: f"Y {expected}/50000" in text)
+            terminal.press(WHEEL_UP if i % 2 == 0 else WHEEL_DOWN,
+                           lambda text, expected=last - 1 + i % 2: f"Y {expected}/50000" in text)
             for i in range(40)
         ]
-        terminal.press(b"v", ready("Z119  R1B0T119"))
+        terminal.press(b"/log\r", ready("Z119  R1B0T119"))
         samples = []
         for repo in range(1, 3):
             if repo == 2:
-                samples.append(terminal.press(b"\t", ready("Z119  R2B0T119")))
+                samples.append(terminal.press(b"\x10repo2\r", ready("Z119  R2B0T119")))
             for branch, depth_count in enumerate(info["repos"][repo - 1]["depths"]):
                 if branch:
-                    samples.append(terminal.press(b"l", ready(f"Z{depth_count}  R{repo}B{branch}T{depth_count:03}")))
+                    samples.append(terminal.press(ALT_RIGHT, ready(f"Z{depth_count}  R{repo}B{branch}T{depth_count:03}")))
                 for depth in range(depth_count - 1, 0, -1):
-                    samples.append(terminal.press(b"K", ready(f"Z{depth}  R{repo}B{branch}T{depth:03}")))
+                    samples.append(terminal.press(ALT_UP, ready(f"Z{depth}  R{repo}B{branch}T{depth:03}")))
                 for depth in range(2, depth_count + 1):
-                    samples.append(terminal.press(b"J", ready(f"Z{depth}  R{repo}B{branch}T{depth:03}")))
-            terminal.press(b"hh", ready(f"Z80  R{repo}B0T080"))
+                    samples.append(terminal.press(ALT_DOWN, ready(f"Z{depth}  R{repo}B{branch}T{depth:03}")))
+            terminal.press(ALT_LEFT * 2, ready(f"Z80  R{repo}B0T080"))
             for depth in range(81, 120):
-                samples.append(terminal.press(b"J", ready(f"Z{depth}  R{repo}B0T{depth:03}")))
+                samples.append(terminal.press(ALT_DOWN, ready(f"Z{depth}  R{repo}B0T{depth:03}")))
         terminal.recover()
         for title, values in (("Navigation", samples), ("50k log scroll", log_samples)):
             ordered = sorted(values)
@@ -400,11 +449,14 @@ def main():
             bins, sessions = Path(state, "bin"), Path(state, "sessions")
             bins.mkdir()
             sessions.mkdir()
-            shutil.copyfile(ROOT / "test/agent-cli.cjs", bins / "codex")
-            (bins / "codex").chmod(0o755)
-            env.update(PATH=f"{bins}:{env['PATH']}", SPLAY_MOCK_SESSIONS=str(sessions))
+            for name in ("codex", "claude", "agy"):
+                shutil.copyfile(ROOT / "test/agent-cli.cjs", bins / name)
+                (bins / name).chmod(0o755)
+            (bins / "splay-path-check").write_text("#!/bin/sh\nexit 0\n")
+            (bins / "splay-path-check").chmod(0o755)
+            env.update(PATH=f"{bins}:{env['PATH']}", SPLAY_MOCK_SESSIONS=str(sessions), SPLAY_MOCK_CHECK_PATH="1")
         info = json.loads(command(env, "node", str(ROOT / "test/fixture.cjs"), folder, state, mode))
-        command(env, "node", str(SPLAY), "--worktree", info["repos"][0]["directory"])
+        command(dict(env, PATH="/usr/bin:/bin"), "node", str(SPLAY), "--worktree", info["repos"][0]["directory"])
         try:
             if args.benchmark:
                 benchmark(env, info)
@@ -413,6 +465,7 @@ def main():
                 test_recovery(env, info)
                 test_tmux(env, info)
                 test_prompt_apply_and_export(env, folder)
+                test_race_and_background_approval(env, folder)
         finally:
             rpc(env, "shutdown")
             until(lambda: not Path(state, "splay.sock").exists())

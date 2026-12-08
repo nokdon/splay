@@ -6,7 +6,7 @@ const { join } = require("node:path");
 const { test } = require("node:test");
 const { setTimeout: delay } = require("node:timers/promises");
 const { Engine } = require("../dist/engine");
-const { inheritedTrust } = require("../dist/agents/config");
+const { inheritedTrust, resolveAgents } = require("../dist/agents/config");
 
 async function fixture(t) {
   const root = await mkdtemp(join(__dirname, "..", ".splay-test-agents-"));
@@ -118,4 +118,32 @@ test("Codex worktree trust requires a source grant and respects an explicit deni
   assert.equal(await inheritedTrust(workspace.root, workspace.pool, workspace.root, path), false);
   await writeFile(path, source + `[projects.${JSON.stringify(branch.path)}]\ntrust_level = "untrusted"\n`);
   assert.equal(await inheritedTrust(workspace.root, workspace.pool, branch.path, path), false);
+});
+
+test("resolves attached-shell PATH first and finds user, NVM, and npm global bins", async t => {
+  const root = await mkdtemp(join(__dirname, "..", ".splay-test-path-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const home = join(root, "home");
+  const client = join(root, "client");
+  const path = join(client, "bin");
+  const nvm = join(home, ".nvm", "versions", "node");
+  const npmGlobal = join(home, "custom-npm");
+  async function executable(file, contents = "#!/bin/sh\nexit 0\n") {
+    await mkdir(require("node:path").dirname(file), { recursive: true });
+    await writeFile(file, contents, { mode: 0o700 });
+    return file;
+  }
+  const clientCodex = await executable(join(path, "codex"));
+  const homeCodex = await executable(join(home, ".local", "bin", "codex"));
+  const claude = await executable(join(nvm, "v22.10.0", "bin", "claude"));
+  await executable(join(nvm, "v22.2.0", "bin", "claude"));
+  const agy = await executable(join(npmGlobal, "bin", "agy"));
+  await executable(join(path, "npm"), `#!/bin/sh\nprintf '%s\\n' '${npmGlobal}'\n`);
+
+  const found = await resolveAgents({ cwd: client, path: "bin" }, undefined, home);
+  assert.deepEqual(found.binaries, { codex: clientCodex, claude, agy });
+  assert.equal(found.path.split(":")[0], path);
+  assert.ok(found.path.split(":").includes(join(npmGlobal, "bin")));
+  const second = await resolveAgents({ cwd: client, path: "/usr/bin" }, ["codex"], home);
+  assert.equal(second.binaries.codex, homeCodex);
 });

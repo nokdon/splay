@@ -10,6 +10,8 @@ export interface AgentFiles {
   stderr: string;
   events: string;
   trace: string;
+  display: string;
+  reply: string;
 }
 
 export interface Exit {
@@ -65,12 +67,15 @@ export class AgentProcess {
     executable: string,
     args: string[],
     cwd: string,
+    path: string,
     files: AgentFiles,
     receive: (message: Json) => Promise<void>,
     signal: AbortSignal,
     cancel?: () => void,
   ) {
-    const child = this.child = spawn(executable, args, { cwd, detached: true, stdio: "pipe" });
+    const child = this.child = spawn(executable, args, {
+      cwd, env: { ...process.env, PATH: path }, detached: true, stdio: "pipe",
+    });
     child.stdin.on("error", () => {});
     const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
       child.once("error", reject);

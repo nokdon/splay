@@ -6,6 +6,8 @@ import { AgentProcess, type AgentFiles } from "./process";
 
 export interface AdapterRequest {
   agent: AgentName;
+  executable: string;
+  path: string;
   cwd: string;
   sourceRoot: string;
   pool: string;
@@ -65,7 +67,7 @@ async function printMode(options: AdapterRequest, allowNative: boolean): Promise
   let sessionId = "";
   let finished: Extract<AgentEvent, { type: "finished" }> | undefined;
   let diagnostic = "";
-  const process = new AgentProcess(options.agent, args, options.cwd, options.files, async message => {
+  const process = new AgentProcess(options.executable, args, options.cwd, options.path, options.files, async message => {
     for (const event of normalizer.read(message)) {
       if (event.type === "session") sessionId = event.id || sessionId;
       if (event.type === "finished") finished = event;

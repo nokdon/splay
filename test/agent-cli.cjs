@@ -108,14 +108,20 @@ async function main() {
   const saved = session(mode < 0 ? undefined : args[mode + 1], args[mode] === "fork");
   send({ type: "thread.started", thread_id: saved.id });
   send({ type: "turn.started" });
-  writeFileSync(join(cwd, outputName), "written by fixture\n");
+  if (prompt.includes("CONTEXT_PTY") && process.env.SPLAY_MOCK_CHECK_PATH) {
+    require("node:child_process").execFileSync("splay-path-check", []);
+  }
+  const qna = prompt.includes("fixture q&a");
+  if (!qna) writeFileSync(join(cwd, outputName), "written by fixture\n");
   if (prompt.includes("large fixture")) {
     const log = Array.from({ length: 50000 }, (_, i) => `tool row ${i + 1}\n`).join("");
     send({ type: "item.completed", item: { id: "tool-1", type: "command_execution", status: "completed",
       command: "fixture output", aggregated_output: log } });
   }
-  send({ type: "item.completed", item: { type: "file_change", changes: [{ path: outputName, kind: "add" }] } });
-  send({ type: "item.completed", item: { type: "agent_message", text: advance(saved, prompt) } });
+  if (!qna) send({ type: "item.completed", item: { type: "file_change", changes: [{ path: outputName, kind: "add" }] } });
+  const reply = advance(saved, prompt);
+  send({ type: "item.completed", item: { type: "agent_message",
+    text: qna ? "**A readable reply** with `inline code` and no file changes.\n\n" + reply : reply } });
   send({ type: "turn.completed" });
 }
 
