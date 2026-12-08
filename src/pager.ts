@@ -30,6 +30,7 @@ export class Pager {
   private readonly descriptors = new Map<string, Promise<PatchSource>>();
   private readonly pages = new Map<string, CachedPage>();
   private readonly totals = new Map<string, number>();
+  private readonly requiredPages = new Set<string>();
   private readonly loading = new Set<string>();
   private readonly failures = new Set<string>();
   private readonly callbacks = new Map<number, (page?: Page, error?: string) => void>();
@@ -54,6 +55,10 @@ export class Pager {
     return this.pages.get(`${document.key}:${start}`)?.page.rows[index - start];
   }
 
+  beginFrame(): void {
+    this.requiredPages.clear();
+  }
+
   source(document: Document): Promise<PatchSource> {
     const key = document.key;
     const cached = this.descriptors.get(key);
@@ -70,7 +75,7 @@ export class Pager {
     return source;
   }
 
-  request(document: Document, offset: number, rows: number, live = false): void {
+  request(document: Document, offset: number, rows: number, { live = false, prefetch = false } = {}): void {
     const key = document.key;
     if (!key || this.closed || rows < 1) return;
     const source = this.source(document);
@@ -79,6 +84,7 @@ export class Pager {
     for (let start = from; start < offset + rows; start += pageSize) {
       if (start > 0 && total !== undefined && start >= total && !live) break;
       const pageKey = `${key}:${start}`;
+      if (!prefetch) this.requiredPages.add(pageKey);
       const cached = this.pages.get(pageKey);
       if (cached && (!live || Date.now() - cached.at < 32)) {
         this.pages.delete(pageKey);
@@ -92,12 +98,13 @@ export class Pager {
         const id = ++this.nextId;
         this.callbacks.set(id, (page, error) => {
           this.loading.delete(pageKey);
+          const required = this.requiredPages.has(pageKey);
           if (!page) {
             if (document.kind === "diff" && document.path && !this.failures.has(key)) {
               this.failures.add(key);
               this.descriptors.delete(key);
-              this.ready();
-            } else {
+              if (required) this.ready();
+            } else if (required) {
               this.failures.add(pageKey);
               this.ready(error);
             }
@@ -108,14 +115,16 @@ export class Pager {
           this.pages.delete(pageKey);
           this.pages.set(pageKey, { page, at: Date.now() });
           if (this.pages.size > pageCacheSize) this.pages.delete(this.pages.keys().next().value!);
-          if (!previous || previous.size !== page.size) this.ready();
+          if (required && (!previous || previous.size !== page.size)) this.ready();
         });
         this.worker.postMessage({ id, source: descriptor, start });
       }).catch((error: Error) => {
         this.descriptors.delete(key);
         this.loading.delete(pageKey);
-        this.failures.add(pageKey);
-        this.ready(error.message);
+        if (this.requiredPages.has(pageKey)) {
+          this.failures.add(pageKey);
+          this.ready(error.message);
+        }
       });
     }
   }

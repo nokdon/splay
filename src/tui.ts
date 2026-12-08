@@ -700,8 +700,12 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     for (const step of [historyDirection, 2 * historyDirection, 3 * historyDirection, -historyDirection]) {
       const neighbor = trail[index + step];
       if (!neighbor) continue;
-      if (historyMode !== "diff" && neighbor.dialogue) pager.request(fileDocument(neighbor.dialogue.path, format, inner - 1), 0, room);
-      if (historyMode === "diff" || !neighbor.dialogue || neighbor.changes?.files !== 0) pager.request(diffDocument(neighbor), 0, room);
+      if (historyMode !== "diff" && neighbor.dialogue) {
+        pager.request(fileDocument(neighbor.dialogue.path, format, inner - 1), 0, room, { prefetch: true });
+      }
+      if (historyMode === "diff" || !neighbor.dialogue || neighbor.changes?.files !== 0) {
+        pager.request(diffDocument(neighbor), 0, room, { prefetch: true });
+      }
     }
     if (waitForPage) {
       const needsReply = reply && (replyCount === undefined || (from < replyCount && !pager.line(reply, from)));
@@ -761,7 +765,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
         const neighbor = drawerDirection < 0 ? (turn: Turn) => nav.previous(turn) : (turn: Turn) => nav.next(turn);
         let upcoming = neighbor(nav.turn);
         for (let count = 0; upcoming && count < 3; count++) {
-          pager.request(diffDocument(upcoming), nav.state.offsets[upcoming.id] ?? 0, rows + 8);
+          pager.request(diffDocument(upcoming), nav.state.offsets[upcoming.id] ?? 0, rows + 8, { prefetch: true });
           upcoming = neighbor(upcoming);
         }
       }
@@ -875,6 +879,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   }
 
   function draw(): void {
+    pager.beginFrame();
     const { width, height, left, cols, rows } = geometry();
     const paneWidth = width - left;
     const previousHit = hit;

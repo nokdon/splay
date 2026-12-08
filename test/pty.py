@@ -143,10 +143,19 @@ class Pty:
         )
 
     def next_output(self, seconds):
-        if not select.select([self.master], [], [], max(0, seconds))[0]:
+        seconds = max(0, seconds)
+        deadline = time.monotonic() + seconds
+        if not select.select([self.master], [], [], seconds)[0]:
             return None
         data = bytearray(os.read(self.master, 65536))
-        while len(data) < 65536 and select.select([self.master], [], [], 0)[0]:
+        while len(data) < 65536:
+            # Keep draining a synchronized frame while the writer is blocked by a small PTY buffer.
+            closing = data.rfind(SYNC_OFF) if self.decode_screen else -1
+            partial = self.decode_screen and (data.rfind(SYNC_ON) > closing or
+                                               (closing < 0 and self.screen.inside_frame))
+            delay = max(0, deadline - time.monotonic()) if partial else 0
+            if not select.select([self.master], [], [], delay)[0]:
+                break
             chunk = os.read(self.master, 65536 - len(data))
             if not chunk:
                 break
@@ -747,8 +756,11 @@ def test_management(env, folder):
         assert not Path(fork["path"]).exists() and Path(root["path"]).exists()
         assert all(pane["branchId"] != fork["id"] for pane in rpc(env, "panes"))
 
+        native_codex = re.compile(r"Native codex \d+x\d+ pid=\d+")
+        current_pane = native_codex.search(term.screen.text()).group()
         run_command("attach another", "Repository path")
-        term.press(str(secondary).encode() + b"\r", lambda text: "another repo · 1 branch" in text and "Native codex" in text)
+        term.press(str(secondary).encode() + b"\r", lambda text: "another repo · 1 branch" in text and
+                   (pane := native_codex.search(text)) and pane.group() != current_pane)
         term.press(click(term, "ops · 1 branch", button=2, sidebar=True), has("Delete Space"))
         term.press(click(term, "Delete Space"), has("Keep space"))
         term.press(b"\x1b[B\r", lambda text: "Deleted space Release notes" in text and "Native codex" in text)
