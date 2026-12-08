@@ -20,8 +20,8 @@ async function main(): Promise<void> {
        splay --shutdown
 
 Open the Splay terminal UI. REPOSITORY defaults to the current directory.
-Edit files in the managed worktree and press
-s to record a checkpoint, b to fork, Tab to switch tasks, or q to detach.
+Press i to prompt a local agent, a to choose the agent, b to fork,
+m to preview Apply, or q to detach. Press s to record manual edits.
 `);
     return;
   }

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -314,6 +315,37 @@ def test_tmux(env, info):
     print("tmux pane close and reattach preserved the 50,000-line live run. Explicit cancel stopped parent and child.")
 
 
+def test_prompt_apply_and_export(env, folder):
+    repo = Path(folder, "phase-two")
+    repo.mkdir()
+    command(env, "git", "init", "-q", str(repo))
+    command(env, "git", "-C", str(repo), "config", "user.name", "Fixture")
+    command(env, "git", "-C", str(repo), "config", "user.email", "fixture@localhost")
+    (repo / "baseline.txt").write_text("baseline\n")
+    command(env, "git", "-C", str(repo), "add", "baseline.txt")
+    command(env, "git", "-C", str(repo), "-c", "commit.gpgSign=false", "commit", "-qm", "Start")
+    terminal = Pty(["node", str(SPLAY), str(repo)], env)
+    try:
+        terminal.wait(lambda text: "No file changes" in text and "a codex" in text)
+        terminal.press(b"i", lambda text: "Prompt [codex]" in text)
+        terminal.press(b"\x1b[200~Give me CONTEXT_PTY\nwith a pasted second line\x1b[201~",
+                       lambda text: "Prompt [codex]" in text and "with a pasted second line" in text)
+        terminal.press(b"\r", lambda text: "Z1  Give me CONTEXT_PTY" in text and "agent-output.txt" in text)
+        assert not (repo / "agent-output.txt").exists()
+        terminal.press(b"v", lambda text: "[assistant] CONTEXT_PTY" in text and " Log " in text)
+        terminal.press(b"m", lambda text: "Apply 1 paths?" in text)
+        assert not (repo / "agent-output.txt").exists()
+        terminal.press(b"y", lambda text: "Applied 1 paths" in text)
+        assert (repo / "agent-output.txt").read_text() == "written by fixture\n"
+        terminal.press(b"e", lambda text: "Export branch" in text)
+        terminal.press(b"splay/fixture\r", lambda text: "Exported refs/heads/splay/fixture" in text)
+        assert command(env, "git", "-C", str(repo), "show", "splay/fixture:agent-output.txt") == "written by fixture\n"
+        terminal.recover()
+    finally:
+        terminal.close()
+    print("TUI prompt paste, tool log, Apply confirmation, and clean branch export passed")
+
+
 def benchmark(env, info):
     assert info["turns"] == 600 and info["lines"] == 50000
     terminal = Pty(["node", str(SPLAY), info["repos"][0]["directory"]], env)
@@ -364,6 +396,13 @@ def main():
                    SPLAY_FIXTURE_JOB=str(ROOT / "test/job.cjs"))
         env.pop("SPLAY_SOCKET", None)
         env.pop("TMUX", None)
+        if not args.benchmark:
+            bins, sessions = Path(state, "bin"), Path(state, "sessions")
+            bins.mkdir()
+            sessions.mkdir()
+            shutil.copyfile(ROOT / "test/agent-cli.cjs", bins / "codex")
+            (bins / "codex").chmod(0o755)
+            env.update(PATH=f"{bins}:{env['PATH']}", SPLAY_MOCK_SESSIONS=str(sessions))
         info = json.loads(command(env, "node", str(ROOT / "test/fixture.cjs"), folder, state, mode))
         command(env, "node", str(SPLAY), "--worktree", info["repos"][0]["directory"])
         try:
@@ -373,6 +412,7 @@ def main():
                 test_inputs(env, info)
                 test_recovery(env, info)
                 test_tmux(env, info)
+                test_prompt_apply_and_export(env, folder)
         finally:
             rpc(env, "shutdown")
             until(lambda: not Path(state, "splay.sock").exists())

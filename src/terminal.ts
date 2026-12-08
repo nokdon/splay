@@ -57,11 +57,12 @@ export class TerminalScreen {
   private synchronized = false;
   private readonly decoder = new StringDecoder("utf8");
   private keyBuffer = "";
+  private paste: string | null = null;
   private escapeTimer?: NodeJS.Timeout;
   private open = false;
 
   constructor(
-    onKey: (key: string, character: boolean) => void,
+    private readonly onKey: (key: string, character: boolean, pasted?: string) => void,
     onWheel: (delta: -1 | 1, alt: boolean) => void,
     onResize: () => void,
   ) {
@@ -81,6 +82,21 @@ export class TerminalScreen {
     clearTimeout(this.escapeTimer);
     this.keyBuffer += chunk;
     while (this.keyBuffer.length) {
+      if (this.paste !== null) {
+        const close = this.keyBuffer.indexOf("\x1b[201~");
+        if (close === -1) {
+          const keep = Math.max(0, this.keyBuffer.length - 5);
+          this.paste = (this.paste + this.keyBuffer.slice(0, keep)).slice(0, 24000);
+          this.keyBuffer = this.keyBuffer.slice(keep);
+          break;
+        }
+        const text = (this.paste + this.keyBuffer.slice(0, close)).slice(0, 24000)
+          .replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+        this.paste = null;
+        this.keyBuffer = this.keyBuffer.slice(close + 6);
+        this.onKey("PASTE", false, text);
+        continue;
+      }
       if (this.keyBuffer[0] !== "\x1b") {
         const nextEscape = this.keyBuffer.indexOf("\x1b");
         const count = nextEscape < 0 ? this.keyBuffer.length : nextEscape;
@@ -107,7 +123,8 @@ export class TerminalScreen {
         break;
       }
       const mode = /^\x1b\[\?2026;([0-4])\$y$/.exec(key);
-      if (mode) this.synchronized = mode[1] === "1" || mode[1] === "2";
+      if (key === "\x1b[200~") this.paste = "";
+      else if (mode) this.synchronized = mode[1] === "1" || mode[1] === "2";
       else parse(Buffer.from(key));
       this.keyBuffer = this.keyBuffer.slice(key.length);
     }
@@ -116,7 +133,7 @@ export class TerminalScreen {
   async enter(): Promise<void> {
     this.guard = await guardTTY();
     this.open = true;
-    process.stdout.write("\x1b[?1049h\x1b[?25l");
+    process.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?2004h");
     this.terminal.grabInput({ mouse: "button" });
     process.stdout.write(syncQuery);
   }

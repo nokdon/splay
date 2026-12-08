@@ -60,7 +60,7 @@ export class Pager {
       const pageKey = `${key}:${start}`;
       const cached = this.pages.get(pageKey);
       if (this.loading.has(pageKey) || this.failures.has(pageKey) ||
-          (cached && (!live || Date.now() - cached.at < 125))) continue;
+          (cached && (!live || Date.now() - cached.at < 32))) continue;
       this.loading.add(pageKey);
       void source.then(descriptor => {
         if (this.closed) return;
