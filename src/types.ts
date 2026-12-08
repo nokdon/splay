@@ -224,6 +224,8 @@ export interface RequestMap {
   snapshotIfChanged: { params: { revision: number }; result: Snapshot | null };
   fork: { params: { turnId: string; branchId: string; name?: string }; result: Branch };
   rename: { params: { branchId: string; name: string }; result: Branch };
+  renameSpace: { params: { workspaceId: string; name: string }; result: Workspace };
+  deleteSpace: { params: { workspaceId: string }; result: null };
   previewPrune: { params: { workspaceId: string; branchId: string }; result: PrunePreview };
   prune: { params: { workspaceId: string; branchId: string; token: string }; result: PruneResult };
   checkpoint: { params: { branchId: string; label: string }; result: Turn };
@@ -242,7 +244,7 @@ export interface RequestMap {
   export: { params: { branchId: string; turnId: string; name: string; live?: boolean }; result: ExportResult };
   fixture: { params: { branchId: string; lines: number; delay: number }; result: null };
   panes: { params: null; result: PaneInfo[] };
-  paneOpen: { params: PaneStart; result: PaneInfo };
+  paneOpen: { params: PaneStart & { replace?: boolean }; result: PaneInfo };
   paneFocus: { params: ({ branchId: string } & PaneSize) | null; result: null };
   paneInput: { params: { branchId: string; data: string; paste?: boolean }; result: null };
   paneMouse: { params: { branchId: string; event: PaneMouse }; result: null };

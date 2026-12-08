@@ -3,11 +3,12 @@ import type { AgentSession, Branch, Repository, Snapshot, Turn, ViewState, Works
 
 export interface JournalEntry {
   id: string;
-  mode: "create" | "delete" | "prune";
+  mode: "create" | "delete" | "prune" | "close-space";
   repo: Repository;
   path?: string;
   ref?: string;
   branchId?: string;
+  workspaceId?: string;
   pruneTree?: string;
   unusedAt?: string;
   pruned?: { workspaceId: string; branches: string[]; turns: { id: string; oid: string }[] };
@@ -59,8 +60,16 @@ export class Store {
     return decode(this.db.prepare("SELECT data FROM workspaces WHERE id = ?").get(id));
   }
 
+  workspaces(): Workspace[] {
+    return this.db.prepare("SELECT data FROM workspaces ORDER BY rowid").all().map(row => decode<Workspace>(row)!);
+  }
+
   findWorkspace(root: string, name: string): Workspace | undefined {
     return decode(this.db.prepare("SELECT data FROM workspaces WHERE root = ? AND name = ?").get(root, name));
+  }
+
+  defaultWorkspace(root: string): Workspace | undefined {
+    return decode(this.db.prepare("SELECT data FROM workspaces WHERE root = ? ORDER BY name != 'main', rowid LIMIT 1").get(root));
   }
 
   taskNames(root: string): Set<string> {
@@ -68,7 +77,8 @@ export class Store {
   }
 
   putWorkspace(workspace: Workspace): void {
-    this.db.prepare("INSERT INTO workspaces VALUES (?, ?, ?, ?)")
+    this.db.prepare(`INSERT INTO workspaces VALUES (?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET name = excluded.name, data = excluded.data`)
       .run(workspace.id, workspace.root, workspace.name, JSON.stringify(workspace));
   }
 
@@ -111,7 +121,7 @@ export class Store {
       ON CONFLICT(id) DO UPDATE SET data = excluded.data`).run(turn.id, JSON.stringify(turn));
   }
 
-  removePruned(branches: string[], turns: { id: string }[]): void {
+  removePruned(branches: string[], turns: { id: string }[], workspaceId?: string): void {
     const removed = new Set(turns.map(turn => turn.id));
     const deleteTurn = this.db.prepare("DELETE FROM turns WHERE id = ?");
     const deleteAnchor = this.db.prepare("DELETE FROM session_anchors WHERE turn_id = ?");
@@ -121,11 +131,17 @@ export class Store {
       deleteTurn.run(id);
     }
     for (const id of branches) deleteBranch.run(id);
+    if (workspaceId) this.db.prepare("DELETE FROM workspaces WHERE id = ?").run(workspaceId);
     const view = decode<ViewState>(this.db.prepare("SELECT data FROM view_state WHERE id = 1").get());
     if (!view) return;
     const gone = new Set(branches);
     for (const [space, position] of Object.entries(view.positions)) {
       if (gone.has(position.branchId) || removed.has(position.turnId)) delete view.positions[space];
+    }
+    if (workspaceId) {
+      delete view.positions[workspaceId];
+      delete view.spaceViews?.[workspaceId];
+      if (view.workspaceId === workspaceId) view.workspaceId = "";
     }
     for (const [parent, child] of Object.entries(view.lastChild)) {
       if (removed.has(parent) || removed.has(child)) delete view.lastChild[parent];
@@ -170,7 +186,7 @@ export class Store {
       : "SELECT data FROM turns ORDER BY rowid");
     return {
       revision,
-      workspaces: this.db.prepare("SELECT data FROM workspaces ORDER BY rowid").all().map(row => decode<Workspace>(row)!),
+      workspaces: this.workspaces(),
       branches: this.db.prepare("SELECT data FROM branches ORDER BY rowid").all().map(row => decode<Branch>(row)!),
       turns: turns.all().map(row => decode<Turn>(row)!),
       view: decode<ViewState>(this.db.prepare("SELECT data FROM view_state WHERE id = 1").get()) ?? null,

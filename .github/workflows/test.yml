@@ -28,6 +28,5 @@ jobs:
       - run: npm run build
       - run: npm test
       - run: npm run test:tty
-      - name: Benchmark Linux navigation
-        if: runner.os == 'Linux'
+      - name: Benchmark navigation
         run: npm run bench

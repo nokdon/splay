@@ -69,6 +69,8 @@ export class Engine {
   private readonly interactive = new Set<string>();
   private readonly interactiveTurn = new Set<string>();
   private readonly deferredCaptures = new Set<string>();
+  private readonly removing = new Set<string>();
+  private readonly closingSpaces = new Map<string, JournalEntry>();
   private readonly watches?: WorktreeWatch;
   private queue: Promise<unknown> = Promise.resolve();
   private revision = 0;
@@ -87,7 +89,12 @@ export class Engine {
 
   async recover(): Promise<void> {
     await Promise.all([this.scratch, this.patches, this.logs].map(path => mkdir(path, { mode: 0o700, recursive: true })));
-    for (const entry of this.store.journalEntries()) await this.reconcile(entry);
+    for (const entry of this.store.journalEntries()) {
+      if (entry.mode === "close-space") {
+        this.closingSpaces.set(entry.workspaceId!, entry);
+        await this.reconcile(entry).catch(error => process.stderr.write(`splayd: close space: ${errorMessage(error)}\n`));
+      } else await this.reconcile(entry);
+    }
     for (const name of await readdir(this.scratch)) {
       if (name.startsWith("index-")) await rm(join(this.scratch, name), { recursive: true, force: true });
     }
@@ -95,7 +102,7 @@ export class Engine {
       if (branch.status === "running" || branch.status === "approval") {
         this.store.putBranch({ ...branch, status: "error", live: undefined });
       }
-      if (branch.path) this.watches?.add(branch.id, branch.path);
+      if (branch.path && !this.closingSpaces.has(branch.workspaceId)) this.watches?.add(branch.id, branch.path);
     }
   }
 
@@ -115,6 +122,26 @@ export class Engine {
   }
 
   private async reconcile(entry: JournalEntry): Promise<boolean> {
+    if (entry.mode === "close-space") {
+      const workspaceId = entry.workspaceId!;
+      const snapshot = this.snapshot(true);
+      const branches = snapshot.branches.filter(branch => branch.workspaceId === workspaceId);
+      const turns = snapshot.turns.filter(turn => turn.workspaceId === workspaceId);
+      for (const branch of branches) this.checkWorktreeSources(branch, snapshot.workspaces);
+      for (const branch of branches) {
+        if (!branch.path) continue;
+        await this.watches?.remove(branch.id);
+        await git.removeWorktree(entry.repo, branch.path);
+        this.store.putBranch({ ...branch, path: null, status: "removed" });
+      }
+      await git.unpinCheckpoints(entry.repo, workspaceId, turns);
+      this.store.transaction(() => {
+        this.store.removePruned(branches.map(branch => branch.id), turns, workspaceId);
+        this.store.finish(entry.id);
+      });
+      this.closingSpaces.delete(workspaceId);
+      return true;
+    }
     if (entry.pruned) {
       await git.unpinCheckpoints(entry.repo, entry.pruned.workspaceId, entry.pruned.turns);
       this.store.transaction(() => {
@@ -124,6 +151,14 @@ export class Engine {
       return true;
     }
     if (entry.path) {
+      if (entry.mode === "delete") {
+        const branch = this.store.branch(entry.branchId!);
+        if (branch?.path !== entry.path) {
+          this.store.finish(entry.id);
+          return true;
+        }
+        this.checkWorktreeSources(branch);
+      }
       if (entry.pruneTree || entry.unusedAt) {
         const info = await lstat(entry.path).catch((error: NodeJS.ErrnoException) => {
           if (error.code !== "ENOENT") throw error;
@@ -182,6 +217,25 @@ export class Engine {
     this.store.saveView(view);
   }
 
+  private checkSpaceOpen(workspaceId: string): void {
+    if (this.removing.has(workspaceId) || this.closingSpaces.has(workspaceId)) {
+      throw new Error("This space is closing");
+    }
+  }
+
+  private checkBranchOpen(branch: Branch): void {
+    this.checkSpaceOpen(branch.workspaceId);
+    if (this.removing.has(branch.id)) throw new Error("This worktree is closing");
+  }
+
+  private checkWorktreeSources(branch: Branch, workspaces = this.store.workspaces()): void {
+    const path = branch.path;
+    if (!path) return;
+    const dependent = workspaces.find(space => space.id !== branch.workspaceId &&
+      [space.root, space.gitDir, space.pool].some(directory => directory === path || directory.startsWith(path + "/")));
+    if (dependent) throw new Error(`Space ${dependent.name} uses this worktree as its repository. Close it first.`);
+  }
+
   attach(directory: string, requestedName?: string, newTask = false): Promise<Workspace> {
     return this.mutate(async () => {
       const repo = await git.inspectRepository(directory);
@@ -196,7 +250,8 @@ export class Engine {
         }
         if (!validName(name) || names.has(name)) throw new Error("Enter a unique chat name of up to 64 characters");
       }
-      const existing = this.store.findWorkspace(repo.root, name);
+      const existing = !newTask && requestedName === undefined
+        ? this.store.defaultWorkspace(repo.root) : this.store.findWorkspace(repo.root, name);
       if (existing) return existing;
 
       const workspace: Workspace = {
@@ -238,6 +293,7 @@ export class Engine {
       const workspace = required(this.store.workspace(turn.workspaceId), "Workspace");
       const from = required(this.store.branch(fromBranchId), "Branch");
       if (from.workspaceId !== workspace.id) throw new Error("Branch and turn are from different workspaces");
+      this.checkBranchOpen(from);
       const names = this.store.branchNames(workspace.id);
       const requested = requestedName?.trim();
       if (requested && (!validName(requested) || names.has(requested))) {
@@ -272,6 +328,7 @@ export class Engine {
   rename(branchId: string, value: string): Promise<Branch> {
     return this.mutate(async () => {
       const branch = required(this.store.branch(branchId), "Branch");
+      this.checkBranchOpen(branch);
       if (!branch.path) throw new Error("This branch has no worktree");
       const name = value.trim();
       if (!validName(name) || (name !== branch.name && this.store.branchNames(branch.workspaceId).has(name))) {
@@ -279,6 +336,21 @@ export class Engine {
       }
       const named: Branch = { ...branch, name, nameSource: "manual" };
       this.store.putBranch(named);
+      this.changed();
+      return named;
+    });
+  }
+
+  renameSpace(workspaceId: string, value: string): Promise<Workspace> {
+    return this.mutate(async () => {
+      const workspace = required(this.store.workspace(workspaceId), "Space");
+      this.checkSpaceOpen(workspaceId);
+      const name = value.trim();
+      if (!validName(name) || (name !== workspace.name && this.store.taskNames(workspace.root).has(name))) {
+        throw new Error("Enter a unique space name of up to 64 characters");
+      }
+      const named = { ...workspace, name };
+      this.store.putWorkspace(named);
       this.changed();
       return named;
     });
@@ -357,6 +429,7 @@ export class Engine {
   startPane<T>(branchId: string, start: (branch: Branch, workspace: Workspace) => Promise<{ program: PaneProgram; pane: T }>): Promise<T> {
     return this.mutate(async () => {
       const branch = required(this.store.branch(branchId), "Branch");
+      this.checkBranchOpen(branch);
       if (!branch.path) throw new Error("This branch has no worktree");
       if (this.runs.has(branchId) || this.agentRuns.has(branchId) || this.interactive.has(branchId)) {
         throw new Error("This branch already has a running process");
@@ -475,6 +548,7 @@ export class Engine {
     return this.mutate(async () => {
       if (!prompt.trim()) throw new Error("Enter a prompt before starting an agent");
       const branch = required(this.store.branch(branchId), "Branch");
+      this.checkBranchOpen(branch);
       if (!branch.path) throw new Error("This branch has no worktree");
       if (this.runs.has(branchId) || this.agentRuns.has(branchId) || this.interactive.has(branchId)) {
         throw new Error("This branch already has an active run");
@@ -641,15 +715,68 @@ export class Engine {
     return { path, kind: "diff" };
   }
 
-  async deleteBranch(branchId: string): Promise<void> {
-    if (this.agentRuns.has(branchId)) await this.cancel(branchId);
-    return this.mutate(async () => {
-      if (this.agentRuns.has(branchId) || this.interactive.has(branchId)) throw new Error("A process is still open on this branch");
+  async deleteBranch(branchId: string, stopPane?: (id: string) => Promise<void>): Promise<void> {
+    const workspace = await this.mutate(async () => {
       const branch = required(this.store.branch(branchId), "Branch");
+      this.checkBranchOpen(branch);
       if (!branch.path) return;
-      await this.stopRun(branchId);
-      await this.prune(branch, required(this.store.workspace(branch.workspaceId), "Workspace"));
+      const snapshot = this.snapshot(true);
+      this.checkWorktreeSources(branch, snapshot.workspaces);
+      if (!snapshot.branches.some(peer => peer.workspaceId === branch.workspaceId &&
+          peer.id !== branchId && peer.path && !this.removing.has(peer.id))) {
+        throw new Error("Close the space to delete its last worktree");
+      }
+      const workspace = required(this.store.workspace(branch.workspaceId), "Workspace");
+      this.removing.add(branchId);
+      return workspace;
     });
+    if (!workspace) return;
+    try {
+      await stopPane?.(branchId);
+      await this.cancel(branchId);
+      await this.mutate(async () => {
+        if (this.interactive.has(branchId)) throw new Error("A process is still open on this branch");
+        await this.prune(required(this.store.branch(branchId), "Branch"), workspace);
+      });
+    } finally {
+      this.removing.delete(branchId);
+    }
+  }
+
+  async deleteSpace(workspaceId: string, stopPane?: (id: string) => Promise<void>): Promise<void> {
+    const { workspace, ids } = await this.mutate(async () => {
+      const workspace = required(this.store.workspace(workspaceId), "Space");
+      const snapshot = this.snapshot(true);
+      const branches = snapshot.branches.filter(branch => branch.workspaceId === workspaceId);
+      const ids = branches.map(branch => branch.id);
+      if (this.removing.has(workspaceId) || ids.some(id => this.removing.has(id))) {
+        throw new Error("A worktree in this space is already closing");
+      }
+      for (const branch of branches) this.checkWorktreeSources(branch, snapshot.workspaces);
+      this.removing.add(workspaceId);
+      return { workspace, ids };
+    });
+    try {
+      const stopped = await Promise.allSettled(ids.map(async id => {
+        await stopPane?.(id);
+        await this.cancel(id);
+      }));
+      const failed = stopped.find(result => result.status === "rejected");
+      if (failed) throw failed.reason;
+      await this.mutate(async () => {
+        if (ids.some(id => this.interactive.has(id))) throw new Error("A process is still open in this space");
+        let entry = this.closingSpaces.get(workspaceId);
+        if (!entry) {
+          entry = { id: randomUUID(), mode: "close-space", repo: workspace, workspaceId };
+          this.store.begin(entry);
+          this.closingSpaces.set(workspaceId, entry);
+        }
+        try { await this.reconcile(entry); }
+        finally { this.changed(); }
+      });
+    } finally {
+      this.removing.delete(workspaceId);
+    }
   }
 
   private async prune(branch: Branch, workspace: Workspace, pruneTree?: string, unusedAt?: string): Promise<boolean> {
@@ -702,6 +829,7 @@ export class Engine {
   private async planPrune(workspaceId: string, branchId: string): Promise<PrunePlan> {
     const snapshot = this.snapshot(true);
     const workspace = required(this.store.workspace(workspaceId), "Workspace");
+    this.checkSpaceOpen(workspaceId);
     const branch = required(this.store.branch(branchId), "Branch");
     if (branch.workspaceId !== workspace.id) throw new Error("Branch is in a different space");
     const active = new Set([branchId, workspace.mainBranchId, ...(Object.values(snapshot.view?.positions ?? {})
@@ -709,7 +837,7 @@ export class Engine {
     const worktrees: PrunePlan["worktrees"] = [];
     for (const item of snapshot.branches) {
       if (item.workspaceId !== workspaceId || !item.path || active.has(item.id) || item.tipId !== item.forkTurnId ||
-          this.interactive.has(item.id) || this.agentRuns.has(item.id) || this.runs.has(item.id)) continue;
+          this.removing.has(item.id) || this.interactive.has(item.id) || this.agentRuns.has(item.id) || this.runs.has(item.id)) continue;
       const fork = required(this.store.turn(item.forkTurnId), "Fork checkpoint");
       if (await git.unusedFork(item.path, fork.oid).catch(() => false)) worktrees.push({ branch: item, oid: fork.oid });
     }
@@ -744,6 +872,7 @@ export class Engine {
 
   private winner(branchId: string, expected?: string): { branch: Branch; workspace: Workspace; baseline: Turn; tip: Turn } {
     const branch = required(this.store.branch(branchId), "Branch");
+    this.checkBranchOpen(branch);
     if (expected && expected !== branch.tipId) throw new Error("The branch advanced since the preview. Open a new preview.");
     if (this.runs.has(branchId) || this.agentRuns.has(branchId)) throw new Error("Wait for the branch run to finish first");
     const workspace = required(this.store.workspace(branch.workspaceId), "Workspace");
@@ -796,6 +925,7 @@ export class Engine {
   startRun(branchId: string, executable: string, args: string[]): Promise<void> {
     return this.mutate(async () => {
       const branch = required(this.store.branch(branchId), "Branch");
+      this.checkBranchOpen(branch);
       if (!branch.path) throw new Error("This branch has no worktree");
       if (this.runs.has(branchId) || this.agentRuns.has(branchId) || this.interactive.has(branchId)) {
         throw new Error("This branch is already running");

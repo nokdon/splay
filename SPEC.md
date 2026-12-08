@@ -10,9 +10,9 @@ Keep the SQLite WAL DAG, scratch indexes, private `refs/splay/*` checkpoint refs
 
 ## 2. Layout
 
-The outer UI uses an opaque espresso canvas, elevated panels, warm selection, and hairline dividers. The sidebar shows **spaces** above a **worktree tree**, with agent color, activity, and nonzero diff stats. The **+** menu separates **New Chat / Task** from **Fork Branch**. A new task has an independent root worktree and conversation. The coordinate pill shows the live terminal or the current Z turn and X branch.
+The outer UI uses an opaque espresso canvas, elevated panels, warm selection, and hairline dividers. Two-line space rows show the task name, repository, and worktree count. Worktree rows show the tree, agent activity, and right-aligned nonzero diff stats. The sidebar offers **new**, **menu**, collapse, and help controls. Right-clicking a row opens its anchored context menu. A new task has an independent root worktree and conversation.
 
-A single top bar above the pane shows sibling branch tabs and **+** on the left. On the right, a clickable badge shows the live branch checkpoint, file count, and diff stat. The rest of the pane is the active CLI's terminal. The PTY receives the inner pane's columns and rows, and changing size delivers SIGWINCH to the running application.
+A single top bar above the pane shows padded sibling branch tabs and **+** on the left. The active tab uses toasted-peach with dark text. The live or Z/X coordinate and **Diffs** badge are pinned to the right. The PTY receives the terminal width minus the sidebar and divider, and the terminal height minus the top bar. Layout changes propagate new sizes to the running application.
 
 PTY activity is inferred from output, idle time, and bells. The active branch can show its provider's own approval UI. Background attention never takes keyboard focus.
 
@@ -26,6 +26,8 @@ The daemon indexes prompts and replies from the managed Codex, Antigravity, and 
 
 The **Diffs** drawer opens over the PTY and takes keyboard focus. Browse the checkpoint list using arrows or j/k and inspect each parent-to-child diff. Fork from any checkpoint. Compare the active worktree with a sibling, or preview, confirm, and apply the branch's net changes to the source with its staging intact. Export creates a clean Git branch from the source baseline. Apply or Export can prune an unused clean worktree. A worktree with a live PTY stays available.
 
+Space and branch renames retain their identities. Confirmed branch deletion stops its terminal and removes its managed worktree, with a fallback to an available parent or sibling. Confirmed space deletion stops its terminals, removes its managed worktrees, and clears its checkpoint refs and saved history. The daemon journals space cleanup so it can resume after an interruption.
+
 ## 4. Input
 
 With the terminal focused, normal typing, arrows, slash commands, Escape, and Ctrl+C go to the CLI. Mouse events inside the pane use pane-relative coordinates. The wheel goes to the CLI when it requests mouse events, or to the terminal scrollback when available. With a Splay view focused, its own mouse and keyboard controls take effect.
@@ -36,8 +38,10 @@ With the terminal focused, normal typing, arrows, slash commands, Escape, and Ct
 | Ctrl+Up / Ctrl+Down, Alt+Up / Alt+Down, or Alt+wheel | Review turns in the main pane |
 | Shift+arrows in history or the drawer | Navigate turns and branches while Splay has focus |
 | Ctrl+G or Diffs badge | Toggle the checkpoint drawer |
-| Ctrl+B or menu | Open Splay's action menu |
-| Ctrl+B, then w | Fuzzy-find a space, repository, or task |
+| Ctrl+B or menu | Open the fuzzy command palette |
+| Switch space in the palette | Fuzzy-find a space, repository, or task |
+| Right-click a sidebar row | Open its context menu |
+| ? in the palette, history, or drawer | Show keyboard shortcuts |
 | Ctrl+Shift+Up / Ctrl+Shift+Down or Alt+1…9 | Cycle through spaces or select a sidebar slot, restoring that space's branch, turn, and scroll position |
 | Up / Down or j / k in drawer | Select a checkpoint |
 | d / m / e in drawer | Compare siblings / preview Apply / Export |
@@ -47,7 +51,7 @@ With the terminal focused, normal typing, arrows, slash commands, Escape, and Ct
 | y in turn history or the drawer | Copy code, the diff, or the reply using OSC 52 |
 | Esc or past the newest turn | Return focus to the CLI |
 
-The action menu includes Fork Worktree, New Agent Tab, Parallel Race Worktrees, Diff and Checkpoints, Apply to Main, Export Branch, Switch Space or Repo, Toggle Sidebar, Detach, and Shutdown Daemon.
+The command palette groups actions into Branches, Spaces, Checkpoints & Diffs, and Session & View. The search field is focused when it opens. Arrow keys move the selection, Enter runs it, and Esc returns focus to the previous view.
 
 ## 5. Performance and Verification
 

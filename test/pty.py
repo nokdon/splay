@@ -24,6 +24,8 @@ import unicodedata
 ROOT = Path(__file__).resolve().parent.parent
 SPLAY = ROOT / "dist/splay.js"
 ROWS, COLS = 36, 112
+SIDEBAR = 28
+RIGHT_WARNING = "▲ 1 warning · f2 to view"
 ALT_UP, ALT_DOWN = b"\x1b[1;3A", b"\x1b[1;3B"
 ALT_RIGHT, ALT_LEFT = b"\x1b[1;3C", b"\x1b[1;3D"
 CTRL_UP, CTRL_DOWN = b"\x1b[1;5A", b"\x1b[1;5B"
@@ -180,8 +182,8 @@ class Pty:
     def recover(self, sig=None):
         if sig is None:
             os.write(self.master, b"\x02")
-            self.wait(lambda text: "Detach" in text)
-            os.write(self.master, b"q")
+            self.wait(has("Type a command..."))
+            os.write(self.master, b"detach\r")
         else:
             self.process.send_signal(sig)
         expected = 0 if sig is None else (-sig if sig == signal.SIGKILL else 128 + sig)
@@ -238,12 +240,13 @@ def has(text):
     return lambda screen: text in screen
 
 
-def click(term, text, row=None):
+def click(term, text, row=None, button=0, sidebar=False):
     rows = term.screen.text().splitlines()
     for y, line in enumerate(rows):
         if (row is None or row == y) and text in line:
             x = line.index(text)
-            return f"\x1b[<0;{x + 1};{y + 1}M".encode()
+            if not sidebar or x < SIDEBAR:
+                return f"\x1b[<{button};{x + 1};{y + 1}M".encode()
     raise AssertionError(f"Missing mouse target {text!r}\n{term.screen.text()}")
 
 
@@ -328,7 +331,7 @@ def test_input_and_resize(env, info):
     repo = info["repos"][0]["directory"]
     term = terminal(env, repo)
     try:
-        term.wait(has("Native codex 87x35"))
+        term.wait(has(f"Native codex {COLS - SIDEBAR}x35"))
         assert b"38;2;13;42;75;48;2;49;27;11m" in term.output
         assert "界" in term.screen.text()
         for key, text in ((b"jkaq\r", "Input jkaq"), (b"/model\r", "Input /model"),
@@ -336,19 +339,24 @@ def test_input_and_resize(env, info):
                           (b"\x1b", "Native Escape"), (b"\x03", "Native Ctrl+C")):
             term.press(key, has(text))
         term.press(b"\x1b[200~alpha\nbeta\x1b[201~", has("Paste alpha|beta"))
-        for key, text in ((b"\x1b[<0;29;4M", "Mouse 0·4·3"), (WHEEL_UP, "Mouse 64·37·11")):
+        for key, text in ((f"\x1b[<0;{SIDEBAR + 4};4M".encode(), "Mouse 0·4·3"),
+                          (WHEEL_UP, f"Mouse 64·{62 - SIDEBAR}·11")):
             term.press(key, has(text))
         term.resize(98, 29)
-        term.wait(has("Native codex 73x28"))
-        term.press(b"edge\r", has("visualize"))
+        term.wait(has(f"Native codex {98 - SIDEBAR}x28"))
+        term.press(b"edge\r", has(RIGHT_WARNING))
         assert "".join(term.screen.cells[16][-9:]) == "visualize"
-        term.press(b"\x02", has("Hide Sidebar"))
-        term.press(click(term, "Hide Sidebar"), has("Native codex 98x28"))
+        assert "".join(term.screen.cells[-1][-len(RIGHT_WARNING):]) == RIGHT_WARNING
+        term.press(click(term, "«", row=28), has("Native codex 98x28"))
         assert "".join(term.screen.cells[16][-9:]) == "visualize"
-        term.press(b"\x02", has("Show Sidebar"))
-        term.press(click(term, "Show Sidebar"), has("Native codex 73x28"))
+        assert "".join(term.screen.cells[-1][-len(RIGHT_WARNING):]) == RIGHT_WARNING
+        term.press(click(term, "»", row=0), has(f"Native codex {98 - SIDEBAR}x28"))
+        term.resize(54, 27)
+        term.wait(has("Native codex 54x26"))
+        assert term.screen.text().splitlines()[0].endswith("[Diffs]")
+        assert "".join(term.screen.cells[-1][-len(RIGHT_WARNING):]) == RIGHT_WARNING
         term.resize(COLS, ROWS)
-        term.wait(has("Native codex 87x35"))
+        term.wait(has(f"Native codex {COLS - SIDEBAR}x35"))
         term.press(click(term, "Diffs", row=0), ready("Z5  R1B0T005"))
         term.press(WHEEL_DOWN, has("source row 17"))
         term.press(b"k", ready("Z4  R1B0T004"))
@@ -368,7 +376,7 @@ def test_input_and_resize(env, info):
     reattached = terminal(env, repo)
     try:
         reattached.wait(has("Input /model"))
-        match = re.search(r"Native codex 87x35 pid=(\d+)", reattached.screen.text())
+        match = re.search(rf"Native codex {COLS - SIDEBAR}x35 pid=(\d+)", reattached.screen.text())
         assert match
         reattached.press(b"tick\r", has("Input tick"))
         reattached.recover()
@@ -430,7 +438,7 @@ def test_tmux(env, info):
         tmux(env, "send-keys", "-t", target, "C-g")
         until(lambda: "Native codex" in screen())
         os.write(attached.master, WHEEL_DOWN)
-        until(lambda: "Mouse 65·37·11" in screen())
+        until(lambda: f"Mouse 65·{62 - SIDEBAR}·11" in screen())
 
         def synchronized():
             screen()
@@ -506,8 +514,8 @@ def test_race_and_shell(env, folder):
     term = terminal(env, repo)
     try:
         term.wait(has("Native codex"))
-        term.press(click(term, "[ menu ]"), has("Parallel Race Worktrees"))
-        term.press(click(term, "Parallel Race Worktrees"), has("Space or click select"))
+        term.press(click(term, "● menu"), has("Parallel Agent Race"))
+        term.press(click(term, "Parallel Agent Race"), has("Space or click select"))
         term.press(b" \x1b[B \r", has("Initial prompt for the race"))
         term.press(b"same instructions\r", has("Race prompt: same instructions"))
         assert sum(pane["program"] in ("claude", "codex") for pane in rpc(env, "panes")) >= 3
@@ -546,8 +554,7 @@ def test_live_turns(env, folder):
     term = terminal(env, repo, "--agent", "codex")
     try:
         term.wait(has("Native codex"))
-        modifier = "Alt" if sys.platform == "darwin" else "Ctrl"
-        assert f"{modifier}+↑↓ Z" in term.screen.text() and "Ctrl+B menu" in term.screen.text()
+        assert "? help" in term.screen.text()
         for expected, prompt in enumerate(("hello there", "long proof", "add fib"), start=1):
             term.press(f"ask {prompt}\r".encode(), has(f"Live reply {prompt}"))
             until(lambda: task_tip(env, repo)["depth"] == expected)
@@ -652,7 +659,7 @@ def test_color_and_spaces(env, folder):
         assert task_tip(env, repo, "Side scratch")["workspaceId"] != task_tip(env, repo)["workspaceId"]
         term.press(SPACE_UP, lambda text: "[Z3: long proof]" in text and first in text and "Proof experiment" in text)
         term.press(SPACE_DOWN, lambda text: "● LIVE" in text and "Native codex" in text and first not in text)
-        term.press(b"\x02w", has("Type to filter"))
+        term.press(b"\x02switch space\r", has("Type to filter"))
         term.press(b"sdscr", lambda text: "Side scratch" in text and "▏" in text)
         term.press(b"\r", lambda text: "● LIVE" in text and "Type to filter" not in text)
         task = next(item for item in rpc(env, "snapshot")["workspaces"] if item["name"] == "Side scratch")
@@ -666,6 +673,82 @@ def test_color_and_spaces(env, folder):
     finally:
         term.close()
     print("Truecolor and attributes survived live PTY and history. OSC 52, code-only scrub, branch naming and W restoration passed.")
+
+
+def test_management(env, folder):
+    primary = make_repo(env, folder, "ops")
+    secondary = make_repo(env, folder, "another repo")
+    env = dict(env, SPLAY_STATE_DIR=str(Path(env["SPLAY_STATE_DIR"], "management")),
+               SPLAY_SOCKET=str(Path(env["SPLAY_SOCKET"]).with_name("management.sock")))
+    term = terminal(env, primary, track_colors=True)
+
+    def run_command(query, expected):
+        term.press(b"\x02", has("Type a command..."))
+        term.press(query.encode() + b"\r", lambda text: expected in text and "Command Palette" not in text)
+
+    def snapshot():
+        return rpc(env, "snapshot", {"metadata": True})
+
+    try:
+        term.wait(has("Native codex"))
+        assert any("48;2;216;161;123" in style for style in term.screen.styles[0])
+        term.press(click(term, "? help"), lambda text: "Keyboard shortcuts" in text and "Right-click a row" in text)
+        term.press(b"\x1b", has("Native codex"))
+        task = snapshot()["workspaces"][0]
+        root = next(branch for branch in snapshot()["branches"] if branch["id"] == task["mainBranchId"])
+
+        term.press(click(term, "ops · 1 branch", button=2, sidebar=True),
+                   lambda text: all(label in text for label in ("Rename", "New Branch", "Delete Space")))
+        term.press(click(term, "Rename"), has("main▏"))
+        term.press(b"\x7f" * 4 + b"Release notes\r", has("Renamed to Release notes"))
+        assert snapshot()["workspaces"][0]["id"] == task["id"]
+        assert snapshot()["workspaces"][0]["name"] == "Release notes"
+
+        term.press(b"\x02", lambda text: all(title in text for title in (
+            "Type a command...", "Branches (X)", "Spaces (W)", "Checkpoints & Diffs (Z)", "Session & View")))
+        term.press(b"fork work\r", has("Start a fork at Z0"))
+        term.press(click(term, "agy"), has("Native agy"))
+        fork = next(branch for branch in snapshot()["branches"] if branch["fromBranchId"] == root["id"])
+        term.press(click(term, "fork-1", button=2, sidebar=True), has("Diff / Apply"))
+        term.press(click(term, "Rename"), has("fork-1▏"))
+        term.press(b"\x7f" * 6 + b"Preview\r", has("Renamed to Preview"))
+
+        run_command("switch branch ag", "Switch branch agent")
+        term.press(click(term, "claude"), has("Ends the current terminal session"))
+        term.press(b"\x1b[B\r", has("Native claude"))
+        term.press(b"edit draft\r", has("Input edit draft"))
+        assert Path(fork["path"], "agent-output.txt").read_text() == "draft\n"
+        term.wait(lambda text: any("Preview" in line[:SIDEBAR] and line[:SIDEBAR].endswith("+1  │")
+                                   for line in text.splitlines()[1:]))
+
+        term.press(click(term, "Preview", button=2, sidebar=True), has("Delete branch"))
+        term.press(click(term, "Delete branch"), has("Keep branch"))
+        term.press(b"\r", has("Native claude"))
+        assert Path(fork["path"]).exists()
+        run_command("delete branch", "Keep branch")
+        term.press(b"\x1b[B\r", lambda text: "Deleted branch Preview" in text and "Native codex" in text)
+        assert not Path(fork["path"]).exists() and Path(root["path"]).exists()
+        assert all(pane["branchId"] != fork["id"] for pane in rpc(env, "panes"))
+
+        run_command("attach another", "Repository path")
+        term.press(str(secondary).encode() + b"\r", lambda text: "another repo · 1 branch" in text and "Native codex" in text)
+        term.press(click(term, "ops · 1 branch", button=2, sidebar=True), has("Delete Space"))
+        term.press(click(term, "Delete Space"), has("Keep space"))
+        term.press(b"\x1b[B\r", lambda text: "Deleted space Release notes" in text and "Native codex" in text)
+        assert not Path(root["path"]).exists()
+        assert all(pane["branchId"] != root["id"] for pane in rpc(env, "panes"))
+        assert len(snapshot()["workspaces"]) == 1
+        assert not (primary / "agent-output.txt").exists()
+
+        run_command("delete space", "Keep space")
+        term.press(b"\x1b[B\r", has("Attach a repository to start a space"))
+        assert snapshot()["workspaces"] == []
+        term.recover()
+    finally:
+        term.close()
+        if Path(env["SPLAY_SOCKET"]).exists():
+            rpc(env, "shutdown")
+    print("Command palette, sidebar context menus, rename, agent switch, deletion, and empty space recovery passed")
 
 
 def test_activation(env, folder, shell_job):
@@ -784,7 +867,7 @@ def live(env, folder, providers):
         }[provider]
 
         def native(text):
-            return any(marks.search(line[25:]) for line in text.splitlines()[1:])
+            return any(marks.search(line[SIDEBAR:]) for line in text.splitlines()[1:])
 
         try:
             term.wait(native, timeout=15)
@@ -845,6 +928,7 @@ def main():
                     shell_job = test_race_and_shell(env, folder)
                     test_live_turns(env, folder)
                     test_color_and_spaces(env, folder)
+                    test_management(env, folder)
                     test_activation(env, folder, shell_job)
         finally:
             if Path(env["SPLAY_SOCKET"]).exists():

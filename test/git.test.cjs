@@ -287,6 +287,50 @@ test("starts unrelated chats and names forks from the first prompt while preserv
   await assert.rejects(engine.rename(second.id, "Proof review"), /unique branch name/);
 });
 
+test("resumes closing a space without changing its source or sibling spaces", async t => {
+  const fixture = await fresh(t);
+  const { repo, state } = fixture;
+  const original = await fixture.engine.attach(repo);
+  const space = await fixture.engine.renameSpace(original.id, "Review notes");
+  assert.equal((await fixture.engine.attach(repo)).id, space.id);
+  assert.equal((await fixture.engine.attach(repo, "Review notes")).id, space.id);
+  const sibling = await fixture.engine.attach(repo, "Other task", true);
+  await assert.rejects(fixture.engine.renameSpace(space.id, sibling.name), /unique space name/);
+  const root = fixture.engine.store.branch(space.mainBranchId);
+  const fork = await fixture.engine.fork(space.rootTurnId, root.id);
+  await writeFile(join(fork.path, "code.js"), "fork draft\n");
+  await fixture.engine.checkpoint(fork.id, "Draft");
+  const dependent = await fixture.engine.attach(fork.path, "Dependent");
+  await assert.rejects(fixture.engine.deleteBranch(fork.id), /Dependent uses this worktree/);
+  await assert.rejects(fixture.engine.deleteSpace(space.id), /Dependent uses this worktree/);
+  await fixture.engine.deleteSpace(dependent.id);
+  await writeFile(join(repo, "source.txt"), "staged source\n");
+  git(repo, "add", "source.txt");
+  const source = git(repo, "write-tree");
+  const head = git(repo, "rev-parse", "HEAD");
+  const ordinary = join(repo, "..", "ordinary");
+  git(repo, "worktree", "add", "--detach", ordinary);
+
+  fixture.engine.store.begin({ id: randomUUID(), mode: "close-space", repo: space, workspaceId: space.id });
+  await gitOps.removeWorktree(space, root.path);
+  await fixture.engine.close();
+  fixture.engine = new Engine(state);
+  await fixture.engine.recover();
+
+  const snapshot = fixture.engine.snapshot();
+  assert.deepEqual(snapshot.workspaces.map(item => item.id), [sibling.id]);
+  assert.ok(snapshot.branches.every(branch => branch.workspaceId === sibling.id));
+  assert.ok(snapshot.turns.every(turn => turn.workspaceId === sibling.id));
+  assert.ok(existsSync(fixture.engine.store.branch(sibling.mainBranchId).path));
+  assert.ok(!existsSync(fork.path));
+  assert.ok(existsSync(ordinary));
+  assert.equal(git(repo, "for-each-ref", "--format=%(refname)", `refs/splay/${space.id}/`), "");
+  assert.equal(git(repo, "rev-parse", gitOps.turnRef(sibling.id, sibling.rootTurnId)), fixture.engine.store.turn(sibling.rootTurnId).oid);
+  assert.equal(git(repo, "write-tree"), source);
+  assert.equal(git(repo, "rev-parse", "HEAD"), head);
+  assert.deepEqual(fixture.engine.store.journalEntries(), []);
+});
+
 test("prunes empty forks and orphaned checkpoint refs without removing shared history or local work", async t => {
   const { repo, engine } = await fresh(t);
   const task = await engine.attach(repo);

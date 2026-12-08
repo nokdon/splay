@@ -35,8 +35,8 @@ If the terminal maps Option+arrows to word movement, configure the four directio
 
 | Input | Action |
 | --- | --- |
-| Ctrl+B | Open the action menu for new chats, forks, renaming, and pruning. Press q here to detach |
-| Ctrl+B, then w | Fuzzy-find a space, repository, or chat |
+| Ctrl+B or click menu | Open the command palette. Type to filter, use ↑/↓ to select, and press Enter to run |
+| Switch space in the palette | Fuzzy-find a space, repository, or chat |
 | Ctrl+Shift+Up / Ctrl+Shift+Down | Cycle through spaces |
 | Alt+1 through Alt+9 | Jump to a space in sidebar order |
 | Ctrl+G | Toggle the diff and checkpoint drawer |
@@ -44,7 +44,10 @@ If the terminal maps Option+arrows to word movement, configure the four directio
 | Ctrl+Left / Ctrl+Right or Alt+Left / Alt+Right | Switch sibling worktrees |
 | Shift+arrows in turn history or the drawer | Move through turns or sibling worktrees. In Live, the CLI receives Shift+arrows for selection |
 | Click a space, branch row, or tab | Switch to that repository, task, or worktree |
-| Click + | Start a new chat in this repo or fork an isolated sibling branch |
+| Right-click a space or worktree row | Open its context menu |
+| Click new or + | Create a chat, attach a repository, or fork an isolated worktree |
+| Click « or » | Collapse or expand the sidebar |
+| ? in the palette, history, or drawer | Show keyboard shortcuts. The sidebar also has a ? help button |
 | Up / Down or j / k in the drawer | Move through checkpoints |
 | Mouse wheel or PgUp / PgDn in the drawer | Scroll the diff |
 | d / m / e in the drawer | Compare with a sibling / preview Apply / Export |
@@ -70,7 +73,9 @@ Managed worktrees stay on the attached repository's filesystem. Splay uses APFS 
 
 Apply previews the net changes, rechecks touched paths against the source baseline, and preserves source staging. Export produces a regular Git commit with the branch's net changes. A successful operation can prune an unused clean worktree. Live panes keep their worktrees.
 
-Spaces keep their own branch, checkpoint, and scroll position. A new chat gets a separate root worktree. Forks start from the selected checkpoint and take a name from their first prompt. Rename a branch in the action menu to set its display name.
+Spaces keep their own branch, checkpoint, and scroll position. A new chat gets a separate root worktree. Forks start from the selected checkpoint and take a name from their first prompt. Rename actions in the palette and sidebar context menus open a field prefilled with the current name.
+
+**Delete branch** stops that terminal and removes its managed worktree, including unmerged edits. Splay selects a surviving parent or sibling when the active branch is deleted. **Delete space** stops all of its terminals and removes its managed worktrees, saved history, and private checkpoint refs. Each action asks for confirmation. The source checkout, staging area, Git branches, and other spaces are preserved. **Switch branch agent** asks before replacing a live terminal in the same worktree.
 
 **Prune unused branches & checkpoints** previews cleanup in the current space. It removes empty, inactive forks and private checkpoint refs no longer reached by a retained branch. It preserves live panes, checked-out work, and checkpoints shared by surviving forks.
 
@@ -84,4 +89,4 @@ npm run bench
 npm run test:live:pty -- codex agy claude
 ```
 
-The terminal suite uses disposable Git repositories, private Unix sockets, Python 3, and an isolated tmux server. GitHub Actions runs it on Linux, Apple Silicon, and Intel macOS. The benchmark drives the compiled client through a 112×36 PTY and measures input through the completed frame with the requested content. The live smoke test launches installed interactive CLIs and exercises redraw and resize without submitting model prompts. The headless adapter smoke test is available as `npm run test:live -- codex agy`.
+The terminal suite uses disposable Git repositories, private Unix sockets, Python 3, and an isolated tmux server. GitHub Actions runs the suite and benchmark on Linux, Apple Silicon, and Intel macOS. The benchmark drives the compiled client through a 112×36 PTY and measures input through the completed frame with the requested content. The live smoke test launches installed interactive CLIs and exercises redraw and resize without submitting model prompts. The headless adapter smoke test is available as `npm run test:live -- codex agy`.

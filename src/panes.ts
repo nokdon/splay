@@ -30,14 +30,17 @@ export class Panes {
     return [...this.panes.values()].map(pane => pane.info);
   }
 
-  open(request: PaneStart, client: AgentEnvironment): Promise<PaneInfo> {
+  open(request: PaneStart, client: AgentEnvironment, replace = false): Promise<PaneInfo> {
     if (this.closing) return Promise.reject(new Error("Splay is shutting down"));
     const { branchId } = request;
-    const existing = this.panes.get(branchId);
-    if (existing && existing.info.activity !== "exited") return Promise.resolve(existing.info);
     const pending = this.starting.get(branchId);
     if (pending) return pending;
-    const starting = this.engine.startPane(branchId, async (branch, workspace) => {
+    const existing = this.panes.get(branchId);
+    if (existing && existing.info.activity !== "exited" && (!replace || request.program === existing.info.program)) {
+      return Promise.resolve(existing.info);
+    }
+    const stopped = existing ? this.discard(branchId, existing) : Promise.resolve();
+    const starting = stopped.then(() => this.engine.startPane(branchId, async (branch, workspace) => {
       const preferred = request.program ?? branch.program ?? "codex";
       const { binaries, path } = await resolveAgents(client, preferred === "shell" ? [] : [preferred]);
       const program = preferred !== "shell" && !binaries[preferred] && !request.program && !branch.program
@@ -101,7 +104,6 @@ export class Panes {
         id: branchId, program, cwd, codexHome: environment.CODEX_HOME,
         claudeHome: environment.CLAUDE_CONFIG_DIR, agyHome: environment.ANTIGRAVITY_CLI_HOME,
       }, events => history.native(events));
-      existing?.dispose();
       this.panes.set(branchId, pane);
       for (const subscription of this.subscriptions.values()) {
         if (subscription.branchId === branchId) subscription.full = true;
@@ -110,7 +112,7 @@ export class Panes {
       this.publishInfo(branchId);
       this.schedule(branchId);
       return { program, pane: pane.info };
-    }).finally(() => this.starting.delete(branchId));
+    })).finally(() => this.starting.delete(branchId));
     this.starting.set(branchId, starting);
     return starting;
   }
@@ -144,7 +146,7 @@ export class Panes {
     if (pane) {
       pane.resize(request);
       pane.setFocus(true);
-      this.schedule(request.branchId, !same);
+      this.schedule(request.branchId, !same || old.cols !== request.cols || old.rows !== request.rows);
     }
   }
 
@@ -213,8 +215,12 @@ export class Panes {
   async remove(id: string): Promise<void> {
     await this.starting.get(id)?.catch(() => {});
     const pane = this.panes.get(id);
-    if (!pane) return;
+    if (pane) await this.discard(id, pane);
+  }
+
+  private async discard(id: string, pane: Pane): Promise<void> {
     await pane.stop();
+    if (this.panes.get(id) !== pane) return;
     clearTimeout(this.timers.get(id));
     this.timers.delete(id);
     this.lastPaint.delete(id);

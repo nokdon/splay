@@ -3,6 +3,7 @@ import type { Branch, Position, Snapshot, Turn, ViewState, Workspace } from "./t
 export class Navigation {
   private readonly workspaces = new Map<string, Workspace>();
   private readonly branches = new Map<string, Branch>();
+  private readonly branchesBySpace = new Map<string, Branch[]>();
   private readonly turns = new Map<string, Turn>();
   private readonly byDepth = new Map<string, Map<number, Turn>>();
   private readonly siblings = new Map<string, string[]>();
@@ -16,8 +17,10 @@ export class Navigation {
   }
 
   load(snapshot: Snapshot): void {
+    const workspaceIndex = [...this.workspaces.keys()].indexOf(this.state.workspaceId);
     this.workspaces.clear();
     this.branches.clear();
+    this.branchesBySpace.clear();
     this.turns.clear();
     this.byDepth.clear();
     this.siblings.clear();
@@ -31,6 +34,9 @@ export class Navigation {
     }
     for (const branch of snapshot.branches) {
       this.branches.set(branch.id, branch);
+      const workspaceBranches = this.branchesBySpace.get(branch.workspaceId) ?? [];
+      workspaceBranches.push(branch);
+      this.branchesBySpace.set(branch.workspaceId, workspaceBranches);
       if (!branch.fromBranchId || !branch.path) continue;
       let group = this.siblings.get(branch.forkTurnId);
       if (!group) this.siblings.set(branch.forkTurnId, group = [branch.fromBranchId]);
@@ -43,7 +49,21 @@ export class Navigation {
         groups.push(fork);
       }
     }
-    if (this.workspaces.has(this.state.workspaceId)) this.selectWorkspace(this.state.workspaceId);
+    for (const id of Object.keys(this.state.positions)) {
+      if (!this.workspaces.has(id)) {
+        delete this.state.positions[id];
+        delete this.state.spaceViews?.[id];
+      }
+    }
+    if (!this.hasSpace) {
+      const ids = [...this.workspaces.keys()];
+      this.state.workspaceId = ids[Math.min(Math.max(0, workspaceIndex), ids.length - 1)] ?? "";
+    }
+    if (this.hasSpace) this.selectWorkspace(this.state.workspaceId);
+  }
+
+  get hasSpace(): boolean {
+    return this.workspaces.has(this.state.workspaceId);
   }
 
   get workspace(): Workspace {
@@ -70,8 +90,8 @@ export class Navigation {
     return this.turns.get(id);
   }
 
-  workspaceBranches(): Branch[] {
-    return [...this.branches.values()].filter(branch => branch.workspaceId === this.workspace.id);
+  workspaceBranches(workspaceId = this.state.workspaceId): Branch[] {
+    return this.branchesBySpace.get(workspaceId) ?? [];
   }
 
   get offset(): number {
@@ -92,9 +112,13 @@ export class Navigation {
       return;
     }
     const branch = this.branches.get(workspace.mainBranchId)!;
-    const available = branch.path
-      ? branch
-      : [...this.branches.values()].find(item => item.workspaceId === workspace.id && item.path) ?? branch;
+    const peers = this.workspaceBranches(id);
+    const previous = existing && this.branches.get(existing.branchId);
+    let parent = previous?.fromBranchId ? this.branches.get(previous.fromBranchId) : undefined;
+    while (parent && !parent.path && parent.fromBranchId) parent = this.branches.get(parent.fromBranchId);
+    const sibling = previous && peers.find(item => item.path && item.fromBranchId === previous.fromBranchId &&
+      item.forkTurnId === previous.forkTurnId);
+    const available = (parent?.path ? parent : sibling) ?? (branch.path ? branch : peers.find(item => item.path)) ?? branch;
     const tip = this.turns.get(available.tipId)!;
     this.state.positions[id] = {
       branchId: available.id, turnId: tip.id, depth: tip.depth, forkTurnId: this.family(available.id, tip.depth, null),
@@ -103,7 +127,7 @@ export class Navigation {
 
   shiftWorkspace(delta: number): void {
     const ids = [...this.workspaces.keys()];
-    const index = ids.indexOf(this.workspace.id);
+    const index = ids.indexOf(this.state.workspaceId);
     this.selectWorkspace(ids[(index + delta + ids.length) % ids.length]);
   }
 

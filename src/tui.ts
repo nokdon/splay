@@ -1,6 +1,6 @@
 import { open } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { blanks, cells, defaultBg, defaultFg, fit, paneStyle, sliceCells } from "./cells";
 import { Composer } from "./composer";
 import { readDialogue, replyLines } from "./dialogue";
@@ -11,7 +11,7 @@ import { TerminalScreen } from "./terminal";
 import { palette, rgbSgr } from "./theme";
 import { cellWidth, ellipsis, safeText } from "./text";
 import { errorMessage, type ApplyPreview, type Branch, type CellRun, type DiffStat, type PaneFrame, type PaneInfo,
-  type PaneMouse, type PaneProgram, type PaneSize, type Snapshot, type Turn, type ViewState } from "./types";
+  type PaneMouse, type PaneProgram, type PaneSize, type Snapshot, type Turn, type ViewState, type Workspace } from "./types";
 import type { Client } from "./wire";
 
 const mutedFg = rgbSgr(38, palette.muted);
@@ -35,7 +35,7 @@ const mutedPanel = mutedFg + ";" + panelBg;
 const muted = mutedFg + ";" + defaultBg;
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 0 });
 const navMarker = "\x1b";
-const sidebarColumns = 24;
+const sidebarColumns = 27;
 const dividerColumns = 1;
 const spinnerFrames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 const agentColors: Record<PaneProgram, string> = {
@@ -48,9 +48,10 @@ interface Hit {
   y: number;
   width: number;
   action: () => void;
+  context?: (x: number, y: number) => void;
 }
 
-interface Choice { label: string; detail?: string; run: () => void }
+interface Choice { label: string; detail?: string; group?: string; danger?: boolean; run: () => void }
 interface Menu {
   kind: "menu";
   title: string;
@@ -58,6 +59,8 @@ interface Menu {
   selected: number;
   hint?: string;
   filter?: Composer;
+  placeholder?: string;
+  anchor?: { x: number; y: number };
   toggle?: (index: number) => void;
   accept?: () => void;
 }
@@ -88,6 +91,10 @@ function editorKey(data: string): string {
 
 function visibleWindow(total: number, active: number, count: number): number {
   return Math.max(0, Math.min(total - count, active - Math.floor(count / 2)));
+}
+
+function padded(left: CellRun[], right: CellRun[], width: number, style: string): CellRun[] {
+  return [...fit(left, Math.max(0, width - right.reduce((sum, run) => sum + run[1], 0)), style), ...right];
 }
 
 function spaceLabel(root: string, name: string): string {
@@ -210,7 +217,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
 
   function geometry() {
     const { width, height } = terminal.dimensions();
-    const left = sidebar && width >= 51 ? sidebarColumns + dividerColumns : 0;
+    const left = sidebar && width >= sidebarColumns + dividerColumns + 28 && height >= 8 ? sidebarColumns + dividerColumns : 0;
     return { width, height, left, cols: Math.min(512, Math.max(2, width - left)), rows: Math.min(200, Math.max(1, height - 1)) };
   }
 
@@ -235,6 +242,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   }
 
   function rememberSpace(): void {
+    if (!nav.hasSpace) return;
     nav.state.spaceViews ??= {};
     nav.state.spaceViews[nav.workspace.id] = { screen: drawer ? "drawer" : history ? "history" : "live", mode: historyMode };
   }
@@ -271,16 +279,21 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   function switchSpace(id: string): void {
     rememberSpace();
     nav.selectWorkspace(id);
-    const view = nav.state.spaceViews?.[nav.workspace.id];
+    restoreSpaceView();
+    afterNav();
+  }
+
+  function restoreSpaceView(): void {
+    const view = nav.hasSpace ? nav.state.spaceViews?.[nav.state.workspaceId] : undefined;
     history = view?.screen === "history";
     drawer = view?.screen === "drawer";
     historyMode = view?.mode ?? "full";
     historyLastOffset = undefined;
-    afterNav();
   }
 
   function stepSpace(delta: -1 | 1): void {
     const spaces = nav.tasks();
+    if (!spaces.length) return;
     const index = spaces.findIndex(space => space.id === nav.workspace.id);
     switchSpace(spaces[(index + delta + spaces.length) % spaces.length].id);
   }
@@ -295,6 +308,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   }
 
   function setOverlay(next?: Menu | Field): void {
+    if (next) brief = "";
     overlay = next;
     syncFocus();
     schedule();
@@ -304,14 +318,14 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     void client.call("paneInput", { branchId, data, paste }).catch(error => notice(errorMessage(error)));
   }
 
-  async function openPane(branchId: string, program?: PaneProgram, prompt?: string): Promise<void> {
+  async function openPane(branchId: string, program?: PaneProgram, prompt?: string, replace = false): Promise<void> {
     if (opening.has(branchId)) return;
     opening.add(branchId);
     failed.delete(branchId);
     schedule();
     try {
       const { cols, rows } = geometry();
-      const info = await client.call("paneOpen", { branchId, program, prompt, cols: Math.max(2, cols), rows });
+      const info = await client.call("paneOpen", { branchId, program, prompt, replace, cols, rows });
       infos.set(branchId, info);
       if (queued?.branchId === branchId) {
         if (focus?.branchId === branchId) for (const key of queued.keys) sendInput(branchId, key.data, key.paste);
@@ -329,7 +343,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
 
   function syncFocus(): void {
     if (stopped) return;
-    if (drawer || history || overlay || !nav.branch.path) {
+    if (drawer || history || overlay || !nav.hasSpace || !nav.branch.path) {
       if (focus) {
         focus = undefined;
         void client.call("paneFocus", null).catch(error => notice(errorMessage(error)));
@@ -360,11 +374,20 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
           throw error;
         });
         if (!fresh) continue;
-        const wasTip = nav.turn.id === nav.branch.tipId;
-        const id = nav.branch.id;
+        const space = nav.state.workspaceId;
+        const id = nav.hasSpace ? nav.branch.id : undefined;
+        const wasTip = nav.hasSpace && nav.turn.id === nav.branch.tipId;
         nav.load(fresh);
         revision = fresh.revision;
-        if (!history && wasTip && nav.branch.id === id && nav.turn.id !== nav.branch.tipId) nav.selectBranch(id, true);
+        if (space !== nav.state.workspaceId) {
+          restoreSpaceView();
+          alternate = undefined;
+          overlay = undefined;
+        } else if (id && nav.hasSpace && nav.branch.id !== id) {
+          history = drawer = false;
+          alternate = undefined;
+          overlay = undefined;
+        } else if (!history && wasTip && id && nav.turn.id !== nav.branch.tipId) nav.selectBranch(id, true);
         syncFocus();
         schedule();
       } while (dirty);
@@ -430,7 +453,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     const branch = nav.branch.id;
     // The daemon can commit the just-finished turn before its revision reaches the TUI.
     void reload().then(() => {
-      if (!stopped && !drawer && !overlay && nav.branch.id === branch) moveHistory(delta);
+      if (!stopped && !drawer && !overlay && nav.hasSpace && nav.branch.id === branch) moveHistory(delta);
     }).catch(error => notice(errorMessage(error)));
   }
 
@@ -476,17 +499,18 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     schedule();
   }
 
-  function addHit(x: number, y: number, width: number, action: () => void): void {
-    if (width > 0) hit.push({ x, y, width, action });
+  function addHit(x: number, y: number, width: number, action: () => void, context?: Hit["context"]): void {
+    if (width > 0) hit.push({ x, y, width, action, context });
   }
 
-  function activity(branch: Branch): { icon: string; style: string; label?: PaneProgram; working: boolean } {
+  function activity(branch: Branch): { icon: string; style: string; label?: PaneProgram; working: boolean; state: string } {
     const state = infos.get(branch.id)?.activity;
     const label = infos.get(branch.id)?.program ?? branch.program ?? branch.live?.agent;
     const attention = state === "attention" || (!state && ["approval", "error"].includes(branch.status));
     const working = state === "working" || (!state && branch.status === "running");
     return { icon: attention ? "!" : working ? spinnerFrames[spinner] : label ? "●" : "○",
-      style: attention || working ? amberFg : label ? agentColors[label] : dimFg, label, working };
+      style: attention || working ? amberFg : label ? agentColors[label] : dimFg, label, working,
+      state: attention ? "attention" : working ? "working" : state === "exited" ? "exited" : "idle" };
   }
 
   function tickSpinner(): void {
@@ -502,107 +526,125 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     if (!width) return Array.from({ length: height }, () => []);
     const inner = width - dividerColumns;
     const spaces = nav.tasks();
-    const branches = worktreeTree(nav.workspaceBranches().filter(branch => !!branch.path));
+    const activeSpace = nav.state.workspaceId;
+    const activeBranch = nav.hasSpace ? nav.branch.id : undefined;
+    const worktrees = nav.workspaceBranches().filter(branch => !!branch.path);
+    const branches = worktreeTree(worktrees);
     const rows = Array.from({ length: height }, () => [blanks(inner, sidebarStyle)]);
-    const spacesHeight = Math.min(Math.max(1, spaces.length), Math.max(1, Math.floor((height - 4) * .45)));
-    const divide = spacesHeight + 1;
+    const footer = height - 1;
+    const stride = height >= 19 ? 3 : 2;
+    const spacesCount = Math.min(spaces.length, Math.max(1, Math.floor((height - 6) * .42 / stride)));
+    const divide = 1 + spacesCount * stride + Number(stride === 2);
+    const metadata = mutedFg + ";" + sidebarBg;
     const section = (y: number, label: string) => {
-      if (y < height) rows[y] = fit([cells("  " + label, mutedFg + ";" + sidebarBg, inner)], inner, sidebarStyle);
+      if (y < footer) rows[y] = fit([cells("  " + label, `${metadata};1`)], inner, sidebarStyle);
     };
     section(0, "spaces");
-    const start = visibleWindow(spaces.length, spaces.findIndex(space => space.id === nav.workspace.id), spacesHeight);
-    for (const [i, space] of spaces.slice(start, start + spacesHeight).entries()) {
-      const y = i + 1;
-      if (y >= height - 1) break;
-      const active = space.id === nav.workspace.id;
+    const start = visibleWindow(spaces.length, spaces.findIndex(space => space.id === activeSpace), spacesCount);
+    for (const [i, space] of spaces.slice(start, start + spacesCount).entries()) {
+      const y = 1 + i * stride;
+      const active = space.id === activeSpace;
       const style = active ? selected : sidebarStyle;
-      const label = spaceLabel(space.root, space.name);
-      rows[y] = fit([cells((active ? " ▏" : "  ") + ellipsis(label, inner - 3), style)], inner, style);
-      addHit(0, y, inner, () => switchSpace(space.id));
+      const count = nav.workspaceBranches(space.id).filter(branch => branch.path).length;
+      const countLabel = ` · ${count} ${count === 1 ? "branch" : "branches"}`;
+      const repo = ellipsis(safeText(basename(space.root) || space.root), inner - 4 - countLabel.length);
+      rows[y] = fit([cells((active ? "  ● " : "  ○ ") + ellipsis(safeText(space.name), inner - 6), style)], inner, style);
+      const detailStyle = mutedFg + ";" + (active ? warmBg : sidebarBg);
+      rows[y + 1] = fit([cells("   " + repo + countLabel, detailStyle)], inner, detailStyle);
+      const context = (x: number, row: number) => spaceContext(space, { x, y: row });
+      addHit(0, y, inner, () => switchSpace(space.id), context);
+      addHit(0, y + 1, inner, () => switchSpace(space.id), context);
     }
-    if (divide < height) rows[divide] = [cells("─".repeat(inner), hair + ";" + sidebarBg)];
-    section(divide + 1, "worktrees");
-    const hints = height >= 9 ? 2 : 0;
-    const available = Math.max(0, height - divide - 3 - hints);
-    const from = visibleWindow(branches.length, branches.findIndex(({ branch }) => branch.id === nav.branch.id), available);
+    const splitStyle = warmFg + ";" + panelBg;
+    const menu = cells("● menu  ", splitStyle);
+    rows[divide] = padded([cells("  new", splitStyle)], [menu], inner, splitStyle);
+    addHit(0, divide, inner - menu[1], addMenu);
+    addHit(inner - menu[1], divide, menu[1], actionMenu);
+    const title = divide + (stride === 3 ? 2 : 1);
+    section(title, "worktrees");
+    const available = Math.max(0, Math.floor((footer - title - 1 + stride - 2) / stride));
+    const from = visibleWindow(branches.length, branches.findIndex(({ branch }) => branch.id === activeBranch), available);
     for (const [i, { branch, edge }] of branches.slice(from, from + available).entries()) {
-      const y = divide + 2 + i;
-      const active = branch.id === nav.branch.id;
+      const y = title + 1 + i * stride;
+      const active = branch.id === activeBranch;
       const bg = active ? warmBg : sidebarBg;
       const style = active ? selected : sidebarStyle;
       const state = activity(branch);
       const badges = stats(branch.changes, bg);
-      const end = badges.reduce((width, run) => width + run[1], 0);
-      const indent = edge.length <= 6 ? edge : " …" + edge.slice(-2);
-      const agent = state.label ?? "";
-      const left = 3 + cellWidth(indent);
-      const nameWidth = Math.max(2, inner - left - (agent ? agent.length + 1 : 0) - (end ? end + 1 : 0));
+      const end = badges.reduce((total, run) => total + run[1], 0);
+      const indent = edge.length <= 4 ? edge : "…" + edge.slice(-2);
+      const left = 4 + cellWidth(indent);
+      const nameWidth = Math.max(2, inner - left - (end ? end + 1 : 0) - 2);
       const name = safeText(branch.name).replace(/^fork ([a-f0-9]{6})$/, "$1");
       let short = ellipsis(name, nameWidth);
-      if (branches.some(({ branch: peer }) => peer.id !== branch.id && ellipsis(safeText(peer.name), nameWidth) === short)) {
-        const id = branch.id.replace(/-/g, "").slice(0, Math.min(4, nameWidth));
-        short = nameWidth > id.length + 1 ? ellipsis(name, nameWidth - id.length - 1) + id : id;
+      if (short !== name && worktrees.some(peer => peer.id !== branch.id && ellipsis(safeText(peer.name), nameWidth) === short)) {
+        const id = branch.id.slice(0, Math.min(4, nameWidth));
+        short = nameWidth > id.length + 1 ? ellipsis(name, nameWidth - id.length - 1) + " " + id : id;
       }
-      const label = agent ? [cells(" " + agent, (state.label ? agentColors[state.label] : mutedFg) + ";" + bg)] : [];
-      const gap = Math.max(0, inner - left - cellWidth(short) - (agent ? agent.length + 1 : 0) - end);
-      rows[y] = fit([
-        cells(" " + indent, hair + ";" + bg), cells(state.icon + " ", state.style + ";" + bg),
-        cells(short, style), ...label, blanks(gap, style), ...badges,
-      ], inner, style);
-      addHit(0, y, inner, () => switchBranch(branch.id));
+      rows[y] = padded([cells("  " + indent, hair + ";" + bg), cells(state.icon + " ", state.style + ";" + bg),
+        cells(short, style)], [...badges, blanks(2, style)], inner, style);
+      const detailStyle = mutedFg + ";" + bg;
+      const agent = state.label ? [cells(state.label, agentColors[state.label] + ";" + bg), cells(" · ", detailStyle)] : [];
+      rows[y + 1] = fit([blanks(left, detailStyle), ...agent, cells(state.state, detailStyle)], inner, detailStyle);
+      const context = (x: number, row: number) => branchContext(branch, { x, y: row });
+      addHit(0, y, inner, () => switchBranch(branch.id), context);
+      addHit(0, y + 1, inner, () => switchBranch(branch.id), context);
     }
-    if (height > 2) {
-      const bottom = height - 1 - hints;
-      rows[bottom] = fit([cells(" [ + ] ", warmFg + ";" + panelBg), cells(" [ menu ] ", mutedPanel)], inner, sidebarStyle);
-      addHit(0, bottom, 7, addMenu);
-      addHit(7, bottom, inner - 7, actionMenu);
-      if (hints) {
-        const style = mutedFg + ";" + sidebarBg;
-        const modifier = process.platform === "darwin" ? "Alt" : "Ctrl";
-        rows[height - 2] = fit([cells(` ${modifier}+↑↓ Z · ${modifier}+←→ X`, style)], inner, style);
-        rows[height - 1] = fit([cells(" Ctrl+B menu  ⇧↑↓ W", style)], inner, style);
-      }
-    }
+    const help = cells("? help  ", metadata);
+    rows[footer] = padded([cells("  «", metadata)], [help], inner, metadata);
+    addHit(0, footer, 5, toggleSidebar);
+    addHit(inner - help[1], footer, help[1], showHelp);
     return rows.map(row => [...row, cells("│", hair + ";" + sidebarBg)]);
   }
 
   function topRow(width: number, left: number): CellRun[] {
-    const list = activeTab();
-    const index = Math.max(0, list.findIndex(branch => branch.id === nav.branch.id));
+    const branchId = nav.hasSpace ? nav.branch.id : undefined;
+    const list = nav.hasSpace ? activeTab() : [];
+    const index = Math.max(0, list.findIndex(branch => branch.id === branchId));
     const trail = drawer ? nav.trail() : history ? historyTrail() : [];
     const selectedTurn = trail.findIndex(turn => turn.id === nav.turn.id);
     const position = Math.max(1, selectedTurn + 1);
     const coordinates = !drawer && !history ? " ● LIVE "
-      : width >= 46 ? ` Z ${position}/${trail.length} · X ${index + 1}/${Math.max(1, list.length)} ` : ` Z ${position} `;
-    const badge = [cells(coordinates, warmFg + ";" + panelBg + ";1", Math.max(0, width - 2))];
-    if (width >= 48) {
+      : ` Z ${position}/${trail.length}${width >= 46 ? ` · X ${index + 1}/${Math.max(1, list.length)}` : ""} `;
+    const diffs = branchId ? cells(" [Diffs] ", barStyle, width) : undefined;
+    const badge = diffs ? [cells(coordinates, warmFg + ";" + panelBg + ";1", width - diffs[1]), diffs] : [];
+    if (branchId && width >= 48) {
       const counts = stats(nav.branch.changes, topBg);
       if (counts.length) badge.unshift(blanks(1, barStyle), ...counts, blanks(2, barStyle));
-      badge.push(cells(" [Diffs] ", barStyle));
     }
     const badgeWidth = badge.reduce((sum, run) => sum + run[1], 0);
-    const available = Math.max(0, width - badgeWidth - 3);
-    const label = (branch: Branch) => ` ${safeText(branch.name)} `;
-    const tabWidth = (branch: Branch) => cellWidth(label(branch)) + 2;
+    const expandWidth = !sidebar && width - badgeWidth >= 6 ? 3 : 0;
+    const addWidth = Math.min(3, width - badgeWidth - expandWidth);
+    const available = width - badgeWidth - addWidth - expandWidth;
+    const tabWidth = (branch: Branch) => Math.min(26, cellWidth(safeText(branch.name)) + 6);
     let from = index;
     let used = list[index] ? Math.min(available, tabWidth(list[index])) : 0;
-    while (from > 0 && used + tabWidth(list[from - 1]) <= available) used += tabWidth(list[--from]);
+    while (from > 0 && used + 1 + tabWidth(list[from - 1]) <= available) used += 1 + tabWidth(list[--from]);
     const out: CellRun[] = [];
+    if (expandWidth) {
+      out.push(cells(" » ", barStyle));
+      addHit(0, 0, expandWidth, toggleSidebar);
+    }
     let x = 0;
     for (const branch of list.slice(from)) {
-      if (x + 2 >= available) break;
-      const bg = branch.id === nav.branch.id ? warmBg : topBg;
+      const size = Math.min(available - x, tabWidth(branch));
+      if (size < 6) break;
+      const active = branch.id === branchId;
+      const bg = rgbSgr(48, active ? palette.activeTab : palette.tab);
+      const ink = active ? rgbSgr(38, palette.tabInk) : mutedFg;
       const state = activity(branch);
-      const tab = cells(ellipsis(label(branch), available - x - 2), branch.id === nav.branch.id ? selected : barStyle);
-      out.push(cells(" " + state.icon, state.style + ";" + bg), tab);
-      addHit(left + x, 0, tab[1] + 2, () => switchBranch(branch.id));
-      x += tab[1] + 2;
+      const style = `${ink};${bg}${active ? ";1" : ""}`;
+      const label = ellipsis(safeText(branch.name), size - 6);
+      out.push(...fit([cells("  " + state.icon, `${active ? ink : state.style};${bg}`), cells(" " + label, style)], size, style));
+      addHit(left + expandWidth + x, 0, size, () => switchBranch(branch.id));
+      x += size;
+      if (x < available) { out.push(blanks(1, barStyle)); x++; }
     }
-    const add = cells(" + ", barStyle, width - badgeWidth - x);
-    addHit(left + x, 0, add[1], addMenu);
+    const add = cells(addWidth === 3 ? " + " : "+", warmFg + ";" + panelBg, addWidth);
+    addHit(left + expandWidth + x, 0, add[1], addMenu);
     out.push(add);
     x += add[1];
-    out.push(blanks(Math.max(0, width - x - badgeWidth), barStyle), ...badge);
+    out.push(blanks(Math.max(0, width - expandWidth - x - badgeWidth), barStyle), ...badge);
     addHit(left + width - badgeWidth, 0, badgeWidth, toggleDrawer);
     return out;
   }
@@ -737,54 +779,76 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     });
   }
 
-  function overlayRows(body: CellRun[][], width: number, left: number): void {
+  function overlayRows(screen: CellRun[][], width: number): void {
     const popup = overlay;
-    if (!popup || !body.length || width < 4) return;
-    const panelWidth = Math.min(width, 61);
-    const x = Math.floor((width - panelWidth) / 2);
-    const interior = panelWidth - 2;
-    const inner = Math.max(1, interior - 4);
+    const height = screen.length - 1;
+    if (!popup || height < 1 || width < 4) return;
+    const anchor = popup.kind === "menu" ? popup.anchor : undefined;
+    const panelWidth = Math.min(width, anchor ? 34 : 66);
+    const x = anchor ? Math.min(anchor.x, width - panelWidth) : Math.floor((width - panelWidth) / 2);
+    const border = height >= 5 && panelWidth >= 8;
+    const interior = panelWidth - (border ? 2 : 0);
+    const pad = Math.min(2, Math.floor((interior - 1) / 2));
+    const inner = interior - 2 * pad;
     const edge = hair + ";" + panelBg;
-    const border = body.length >= 5;
-    const choices = popup.kind === "menu" ? popup.choices() : [];
-    const filter = popup.kind === "menu" ? popup.filter : undefined;
-    const count = Math.max(0, Math.min(choices.length, body.length - (border ? 4 : 2) - Number(!!filter)));
-    const titled = [cells("  " + ellipsis(popup.title, inner), warmFg + ";" + panelBg + ";1")];
-    const rows: CellRun[][] = border ? [[cells("╭" + "─".repeat(interior) + "╮", edge)]] : [];
-    const wrapped = (line: CellRun[], style = panelStyle): CellRun[] => border
-      ? [cells("│", edge), ...fit(line, interior, style), cells("│", edge)] : fit(line, panelWidth, style);
-    rows.push(wrapped(titled));
+    const rows: { cells: CellRun[]; action?: () => void }[] = [];
+    const line = (content: CellRun[], style = panelStyle, action?: () => void) => {
+      const body = [blanks(pad, style), ...fit(content, inner, style), blanks(pad, style)];
+      rows.push({ cells: border ? [cells("│", edge), ...body, cells("│", edge)] : body, action });
+    };
+    if (border) rows.push({ cells: [cells("╭" + "─".repeat(interior) + "╮", edge)] });
+    line([cells(ellipsis(popup.title, inner), warmFg + ";" + panelBg + ";1")]);
+    const room = Math.max(0, height - (border ? 4 : 2));
     if (popup.kind === "menu") {
-      if (filter) rows.push(wrapped([cells("  " + (filter.text ? filter.visible(inner, 1)[0] : "Type to filter"), mutedPanel)]));
-      const first = visibleWindow(choices.length, popup.selected, count);
-      for (let i = first; i < first + count; i++) {
-        const choice = choices[i];
-        const style = i === popup.selected ? selected : panelStyle;
-        const detail = choice.detail ? "  " + safeText(choice.detail) : "";
-        rows.push(wrapped([cells("  " + ellipsis(choice.label + detail, inner), style)], style));
+      const choices = popup.choices();
+      const filter = popup.filter;
+      if (filter && room > 0) {
+        const searchStyle = `${mutedFg};${warmBg}`;
+        const query = filter.text ? filter.visible(Math.max(2, inner - 2), 1)[0] : popup.placeholder ?? "Type to filter";
+        line([cells("› ", `${amberFg};${warmBg}`), cells(ellipsis(query, Math.max(0, inner - 2)),
+          filter.text ? `${defaultFg};${warmBg}` : searchStyle)], searchStyle);
       }
-    } else {
-      const lines = popup.editor.visible(inner, Math.max(1, Math.min(5, body.length - (border ? 4 : 2))));
-      for (const line of lines) rows.push(wrapped([cells("  " + ellipsis(line, inner), panelStyle)]));
-    }
-    rows.push(wrapped([cells("  " + ellipsis(popup.hint ?? "↑↓ choose  ·  Enter select  ·  Esc close", inner), mutedPanel)]));
-    if (border) rows.push([cells("╰" + "─".repeat(interior) + "╯", edge)]);
-    const top = Math.floor((body.length - Math.min(rows.length, body.length)) / 2);
-    const firstItem = 1 + Number(!!filter) + Number(border);
-    const firstChoice = popup.kind === "menu" ? visibleWindow(choices.length, popup.selected, count) : 0;
-    hit = [];
-    for (const [y, row] of rows.slice(0, body.length).entries()) {
-      const line = body[top + y];
-      body[top + y] = [...sliceCells(line, 0, x), ...row, ...sliceCells(line, x + panelWidth, width)];
-      const index = firstChoice + y - firstItem;
-      if (popup.kind === "menu" && y >= firstItem && y < firstItem + count) {
-        addHit(left + x, top + y + 1, panelWidth, () => {
+      const entries: ({ heading: string } | { choice: Choice; index: number })[] = [];
+      choices.forEach((choice, index) => {
+        if (choice.group && choice.group !== choices[index - 1]?.group) entries.push({ heading: choice.group });
+        entries.push({ choice, index });
+      });
+      const visible = Math.max(0, room - Number(!!filter));
+      const current = entries.findIndex(entry => "choice" in entry && entry.index === popup.selected);
+      const first = visibleWindow(entries.length, current, visible);
+      if (!entries.length && visible) line([cells("No matching commands", mutedPanel)]);
+      for (const entry of entries.slice(first, first + visible)) {
+        if ("heading" in entry) { line([cells(ellipsis(entry.heading, inner), `${dimFg};${panelBg};1`)]); continue; }
+        const { choice, index } = entry;
+        const active = index === popup.selected;
+        const style = active ? selected : panelStyle;
+        const bg = active ? warmBg : panelBg;
+        const detail = choice.detail ? cells(ellipsis(safeText(choice.detail), Math.floor(inner / 2)), `${mutedFg};${bg}`) : undefined;
+        const gap = detail ? 2 : 0;
+        const label = cells(ellipsis(safeText(choice.label), Math.max(0, inner - (detail?.[1] ?? 0) - gap)),
+          choice.danger ? `${roseFg};${bg}` : style);
+        line(padded([label], detail ? [detail] : [], inner, style), style, () => {
           popup.selected = index;
           if (popup.toggle) popup.toggle(index);
-          else choices[index].run();
+          else choice.run();
           schedule();
         });
       }
+    } else {
+      for (const text of popup.editor.visible(inner, Math.max(1, Math.min(5, room))).slice(0, room)) {
+        line([cells(ellipsis(text, inner), panelStyle)]);
+      }
+    }
+    line([cells(ellipsis(brief || popup.hint || "↑↓ choose  ·  Enter select  ·  Esc close", inner), mutedPanel)]);
+    if (border) rows.push({ cells: [cells("╰" + "─".repeat(interior) + "╯", edge)] });
+    const top = anchor ? Math.max(1, Math.min(anchor.y, screen.length - rows.length))
+      : 1 + Math.max(0, Math.floor((height - rows.length) / 2));
+    hit = [];
+    for (const [offset, row] of rows.slice(0, height).entries()) {
+      const y = top + offset;
+      const background = screen[y];
+      screen[y] = [...sliceCells(background, 0, x), ...row.cells, ...sliceCells(background, x + panelWidth, width)];
+      if (row.action) addHit(x, y, panelWidth, row.action);
     }
   }
 
@@ -794,27 +858,30 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     hit = [];
     const side = sidebarRows(height, left);
     const top = topRow(paneWidth, left);
-    const cached = frames.get(nav.branch.id);
+    const branch = nav.hasSpace ? nav.branch : undefined;
+    const cached = branch ? frames.get(branch.id) : undefined;
     const frame = cached?.cols === cols && cached.rows === rows ? cached : undefined;
-    const info = infos.get(nav.branch.id);
+    const info = branch ? infos.get(branch.id) : undefined;
     treeSize = 0;
     const body = drawer ? drawerRows(height - 1, paneWidth, left)
       : history ? historyRows(height - 1, paneWidth)
       : Array.from({ length: height - 1 }, (_, y) => fit(frame?.screen[y] ?? [], paneWidth));
-    if (!drawer && !history && !frame && !cached && height > 1) {
-      const message = failed.get(nav.branch.id) ?? (nav.branch.path
-        ? `Opening ${info?.program ?? nav.branch.program ?? "terminal"}…` : "Use + to fork a new worktree");
+    if (!drawer && !history && !frame && body.length) {
+      const message = !branch ? "Attach a repository to start a space" : failed.get(branch.id) ?? (branch.path
+        ? cached ? "Resizing terminal…" : `Opening ${info?.program ?? branch.program ?? "terminal"}…`
+        : "Use + to fork a new worktree");
       body[0] = fit([cells(" " + ellipsis(message, paneWidth - 1), muted)], paneWidth);
+      if (!branch) addHit(left, 1, paneWidth, attachRepo);
     }
     if (!drawer && !history && body.length && (brief || info?.activity === "exited")) {
       const text = brief || `${info?.program} exited (${info?.exitCode ?? 0})  ·  Ctrl+B to reopen`;
       body[body.length - 1] = fit([cells(" " + ellipsis(text, paneWidth - 1), barStyle)], paneWidth, barStyle);
     }
-    overlayRows(body, paneWidth, left);
+    const screen = side.map((row, y) => [...row, ...(y === 0 ? top : body[y - 1])]);
+    overlayRows(screen, width);
     const cursor = !drawer && !history && !overlay && frame?.cursor && frame.cursor.x < paneWidth && frame.cursor.y < height - 1
       ? { x: left + frame.cursor.x, y: frame.cursor.y + 1, shape: frame.cursor.shape } : null;
-    terminal.paint(side.map((row, y) => [...row, ...(y === 0 ? top : body[y - 1])]),
-      cursor, !drawer && !history && !overlay && !!frame?.mouseMotion);
+    terminal.paint(screen, cursor, !drawer && !history && !overlay && !!frame?.mouseMotion);
     tickSpinner();
   }
 
@@ -829,38 +896,94 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   }
 
   function actionMenu(): void {
-    if (overlay?.kind === "menu" && overlay.title === "Splay") { setOverlay(); return; }
-    const canOpen = !infos.has(nav.branch.id) || infos.get(nav.branch.id)?.activity === "exited";
-    const actions: Choice[] = [
-      { label: "Switch Space or Repo", detail: "w", run: chooseSpace },
-      { label: "New Chat / Task", detail: "W", run: newChat },
-      { label: history ? "Fork here" : "Fork Branch", detail: history ? `Z${nav.turn.depth}` : "X",
-        run: () => chooseProgram("fork") },
-      { label: "New Agent Tab", run: () => chooseProgram("new") },
-      { label: "Parallel Race Worktrees", run: chooseRace },
-      { label: "Diffs and Checkpoints", run: () => { if (!drawer) toggleDrawer(); else setOverlay(); } },
-      { label: "Rename branch", run: renameBranch },
-      { label: "Apply to Main", run: () => startReview("apply") },
-      { label: "Export Branch", run: () => startReview("export") },
-      { label: "Prune unused branches & checkpoints", run: previewPrune },
-      { label: sidebar ? "Hide Sidebar" : "Show Sidebar", run: () => {
-        sidebar = !sidebar;
-        nav.state.sidebar = sidebar;
-        setOverlay();
-        saveSoon();
-      } },
-      { label: "Detach", detail: "q", run: () => quit() },
-      { label: "Shutdown Daemon", run: confirmShutdown },
+    if (overlay?.kind === "menu" && overlay.title === "Command Palette") { setOverlay(); return; }
+    const workspace = nav.hasSpace ? nav.workspace : undefined;
+    const branch = workspace ? nav.branch : undefined;
+    const categories: [string, Choice[]][] = [
+      ["◇  Branches (X)", branch ? [
+        { label: history ? "Fork here" : "Fork worktree", detail: history ? `Z${nav.turn.depth}` : undefined, run: () => chooseProgram("fork") },
+        { label: "Parallel Agent Race", run: chooseRace },
+        { label: "New agent tab", run: () => chooseProgram("new") },
+        { label: "Rename branch", run: () => renameBranch(branch) },
+        { label: "Delete branch", run: () => confirmDeleteBranch(branch) },
+        { label: "Switch branch agent", run: () => chooseProgram("switch") },
+      ] : []],
+      ["○  Spaces (W)", [
+        { label: "Switch space", detail: "Alt+1…9", run: chooseSpace },
+        ...(workspace ? [{ label: "New chat / task in repo", run: newChat }] : []),
+        { label: "Attach another repo", run: attachRepo },
+        ...(workspace ? [
+          { label: "Rename space", run: () => renameSpace(workspace) },
+          { label: "Close / Delete space", run: () => confirmDeleteSpace(workspace) },
+        ] : []),
+      ]],
+      ["≡  Checkpoints & Diffs (Z)", branch ? [
+        { label: "Open Diff & Z-Checkpoints", detail: "Ctrl+G", run: openDrawer },
+        { label: "Save manual checkpoint", detail: "c in drawer", run: saveCheckpoint },
+        { label: "Cross-branch diff", detail: "d in drawer", run: compare },
+        { label: "Apply winning diff to main", detail: "m in drawer", run: () => startReview("apply") },
+        { label: "Export as Git branch", detail: "e in drawer", run: () => startReview("export") },
+        { label: "Prune unused branches & checkpoints", run: previewPrune },
+      ] : []],
+      ["▤  Session & View", [
+        { label: "Toggle sidebar", detail: sidebar ? "«" : "»", run: toggleSidebar },
+        { label: "Keyboard shortcuts", detail: "?", run: showHelp },
+        { label: "Detach", detail: "Keep agents running", run: () => quit() },
+        { label: "Shutdown daemon", run: confirmShutdown },
+      ]],
     ];
-    if (canOpen && nav.branch.path) actions.splice(4, 0, { label: "Open Program Here", run: () => chooseProgram("restart") });
-    showChoices("Splay", actions);
+    const filter = new Composer();
+    showChoices("Command Palette", [], {
+      filter, placeholder: "Type a command...", hint: "↑↓ Navigate  ·  Enter run  ·  Esc close",
+      choices: () => categories.map(([group, commands]) => commands.map(choice => ({ ...choice, group,
+        rank: Math.min(fuzzyRank(choice.label, filter.text), fuzzyRank(`${group} ${choice.label} ${choice.detail ?? ""}`, filter.text) + 60),
+      })).filter(choice => Number.isFinite(choice.rank)).sort((a, b) => a.rank - b.rank))
+        .filter(group => group.length).sort((a, b) => a[0].rank - b[0].rank).flat(),
+    });
+  }
+
+  function showHelp(): void {
+    if (overlay?.title === "Keyboard shortcuts") { setOverlay(); return; }
+    const bindings = [
+      ["Command palette", "Ctrl+B"], ["Diff & Z-Checkpoints", "Ctrl+G"],
+      ["Browse turns", "Alt+↑↓ / Ctrl+↑↓"], ["Switch branches", "Alt+←→ / Ctrl+←→"],
+      ["Cycle spaces", "Ctrl+Shift+↑↓"], ["Jump to a space", "Alt+1…9"],
+      ["Browse turns with the mouse", "Alt+wheel"], ["Space or branch actions", "Right-click a row"],
+      ["Copy code or reply in history", "y"], ["Code-only scrub in history", "c"],
+      ["Compare branches in the drawer", "d"], ["Apply / Export in the drawer", "m / e"],
+      ["Return to the interactive terminal", "Esc"],
+    ];
+    showChoices("Keyboard shortcuts", bindings.map(([label, detail]) => ({ label, detail, run: () => {} })),
+      { hint: "Esc close" });
+  }
+
+  function toggleSidebar(): void {
+    sidebar = !sidebar;
+    nav.state.sidebar = sidebar;
+    setOverlay();
+    saveSoon();
   }
 
   function addMenu(): void {
     showChoices("Add to Splay", [
-      { label: "New Chat / Task", detail: "W · fresh space in this repo", run: newChat },
-      { label: "Fork Branch", detail: "X · isolated sibling worktree", run: () => chooseProgram("fork") },
+      ...(nav.hasSpace ? [
+        { label: "New Chat / Task", detail: "W · fresh space in this repo", run: newChat },
+        { label: "Fork Branch", detail: "X · isolated worktree", run: () => chooseProgram("fork") },
+      ] : []),
+      { label: "Attach a repository", detail: "W", run: attachRepo },
     ]);
+  }
+
+  function attachRepo(): void {
+    showField("Attach a repository", "Repository path  ·  Enter attach  ·  Esc cancel", value => {
+      if (!value) return;
+      const directory = value === "~" ? homedir() : value.startsWith("~/") ? join(homedir(), value.slice(2)) : resolve(value);
+      command(async () => {
+        const workspace = await client.call("attach", { directory });
+        await reload();
+        switchSpace(workspace.id);
+      });
+    });
   }
 
   function newChat(): void {
@@ -868,21 +991,106 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     const program = infos.get(nav.branch.id)?.program ?? nav.branch.program;
     showField("New Chat / Task", "Enter create  ·  Leave blank for the next chat name", name => command(async () => {
       const workspace = await client.call("attach", { directory, name, newTask: true });
-      nav.load(await client.call("snapshot", { metadata: true }));
+      await reload();
       prefer = program;
       switchSpace(workspace.id);
     }));
   }
 
-  function renameBranch(): void {
-    const branch = nav.branch;
+  function renameBranch(branch: Branch): void {
     if (!branch.path) { notice("This branch has no worktree"); setOverlay(); return; }
     showField(`Rename ${safeText(branch.name)}`, "Enter save  ·  Esc cancel", name => command(async () => {
       if (!name) return;
       await client.call("rename", { branchId: branch.id, name });
+      await reload();
       setOverlay();
       notice(`Renamed to ${name}`);
     }), branch.name);
+  }
+
+  function renameSpace(workspace: Workspace): void {
+    showField(`Rename space ${safeText(workspace.name)}`, "Enter save  ·  Esc cancel", name => command(async () => {
+      if (!name) return;
+      await client.call("renameSpace", { workspaceId: workspace.id, name });
+      await reload();
+      setOverlay();
+      notice(`Renamed to ${name}`);
+    }), workspace.name);
+  }
+
+  function confirmDeleteSpace(workspace: Workspace): void {
+    showChoices(`Delete space ${safeText(workspace.name)}?`, [
+      { label: "Keep space", run: () => setOverlay() },
+      { label: "Delete space", danger: true, run: () => command(async () => {
+        await client.call("deleteSpace", { workspaceId: workspace.id });
+        await reload();
+        setOverlay();
+        saveSoon();
+        notice(`Deleted space ${workspace.name}`);
+      }) },
+    ], { hint: "Stops its terminals and deletes managed worktrees and edits" });
+  }
+
+  function confirmDeleteBranch(branch: Branch): void {
+    if (nav.workspaceBranches(branch.workspaceId).filter(item => item.path).length === 1) {
+      const workspace = nav.tasks().find(item => item.id === branch.workspaceId);
+      if (workspace) confirmDeleteSpace(workspace);
+      return;
+    }
+    showChoices(`Delete branch ${safeText(branch.name)}?`, [
+      { label: "Keep branch", run: () => setOverlay() },
+      { label: "Delete branch", danger: true, run: () => command(async () => {
+        await client.call("delete", { branchId: branch.id });
+        await reload();
+        setOverlay();
+        saveSoon();
+        notice(`Deleted branch ${branch.name}`);
+      }) },
+    ], { hint: "Stops its terminal and deletes this worktree and its edits" });
+  }
+
+  function branchContext(branch: Branch, anchor: NonNullable<Menu["anchor"]>): void {
+    showChoices(safeText(branch.name), [
+      { label: "Rename", run: () => renameBranch(branch) },
+      { label: "Fork", run: () => { switchBranch(branch.id); chooseProgram("fork"); } },
+      { label: "Diff / Apply", run: () => {
+        switchBranch(branch.id);
+        showChoices("Diff / Apply", [
+          { label: "Open checkpoints", run: openDrawer },
+          { label: "Cross-branch diff", run: compare },
+          { label: "Apply to main", run: () => startReview("apply") },
+        ], { anchor });
+      } },
+      { label: "Delete branch", danger: true, run: () => confirmDeleteBranch(branch) },
+    ], { anchor });
+  }
+
+  function spaceContext(workspace: Workspace, anchor: NonNullable<Menu["anchor"]>): void {
+    showChoices(safeText(workspace.name), [
+      { label: "Rename", run: () => renameSpace(workspace) },
+      { label: "New Branch", run: () => { switchSpace(workspace.id); chooseProgram("fork"); } },
+      { label: "Delete Space", danger: true, run: () => confirmDeleteSpace(workspace) },
+    ], { anchor });
+  }
+
+  function openDrawer(): void {
+    if (drawer) setOverlay();
+    else toggleDrawer();
+  }
+
+  function saveCheckpoint(): void {
+    const branchId = nav.branch.id;
+    command(async () => {
+      const turn = await client.call("capture", { branchId });
+      await reload();
+      if (nav.hasSpace && nav.branch.id === branchId) {
+        openDrawer();
+        nav.selectCheckpoint(turn);
+        alternate = undefined;
+        saveSoon();
+        notice(`Z${turn.depth} · ${turn.label}`);
+      }
+    });
   }
 
   function previewPrune(): void {
@@ -933,16 +1141,28 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     return point.live ? (await client.call("capture", { branchId: point.branchId })).id : point.turnId;
   }
 
-  function chooseProgram(mode: "fork" | "new" | "restart", name?: string): void {
+  function chooseProgram(mode: "fork" | "new" | "restart" | "switch", name?: string): void {
     const point = forkPoint(mode === "new");
+    const depth = nav.turn.depth;
     command(async () => {
       const available = await programs();
-      showChoices(mode === "restart" ? "Open Program Here" : `Start ${mode === "new" ? "a new tab" : `a fork at Z${nav.turn.depth}`}`, [
+      const title = mode === "switch" ? "Switch branch agent" : mode === "restart" ? "Open Program Here"
+        : `Start ${mode === "new" ? "a new tab" : `a fork at Z${depth}`}`;
+      showChoices(title, [
         ...available.map(program => ({ label: program, detail: program === "shell" ? "$SHELL" : undefined, run: () => {
-          if (mode === "restart") {
-            failed.delete(point.branchId);
-            // Start the chosen process before refocusing this branch.
-            command(async () => { await openPane(point.branchId, program); setOverlay(); });
+          if (mode === "restart" || mode === "switch") {
+            const info = infos.get(point.branchId);
+            const replace = mode === "switch" && !!info && info.activity !== "exited" && info.program !== program;
+            const start = () => command(async () => {
+              await openPane(point.branchId, program, undefined, replace);
+              if (nav.hasSpace && nav.branch.id === point.branchId) returnLive();
+            });
+            if (replace) {
+              showChoices(`Switch to ${program}?`, [
+                { label: "Keep current agent", run: () => setOverlay() },
+                { label: `Switch to ${program}`, run: start },
+              ], { hint: "Ends the current terminal session on this branch" });
+            } else start();
           } else {
             command(async () => {
               const turnId = await checkpointFor(point);
@@ -959,7 +1179,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   }
 
   async function showBranch(id: string): Promise<void> {
-    nav.load(await client.call("snapshot", { metadata: true }));
+    await reload();
     drawer = false;
     history = false;
     nav.selectBranch(id, true);
@@ -1006,15 +1226,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
         const rank = Math.min(labelRank, fuzzyRank(space.root, filter.text) + 60);
         return { label, rank, detail: index < 9 ? `Alt+${index + 1}` : undefined, run: () => switchSpace(space.id) };
       }).filter(space => Number.isFinite(space.rank)).sort((a, b) => a.rank - b.rank),
-      { label: "Attach a repository…", run: () => showField("Repository path", "Enter attach  ·  Esc cancel", value => {
-        if (!value) return;
-        const directory = value === "~" ? homedir() : value.startsWith("~/") ? join(homedir(), value.slice(2)) : value;
-        command(async () => {
-          const workspace = await client.call("attach", { directory });
-          nav.load(await client.call("snapshot", { metadata: true }));
-          switchSpace(workspace.id);
-        });
-      }) }],
+      { label: "Attach a repository…", run: attachRepo }],
       hint: "Type to filter  ·  Enter switch  ·  Esc close",
     });
   }
@@ -1025,8 +1237,10 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     if (!peers.length) { notice("Create a sibling worktree to compare"); return; }
     showChoices("Compare worktree with", peers.map(peer => ({ label: safeText(peer.name), run: () => command(async () => {
       const source = await client.call("compareLive", { from: peer.id, to: current.id });
+      drawer = true;
       alternate = { document: fileDocument(source.path, "diff"), title: `${peer.name} → ${current.name}`, offset: 0 };
       setOverlay();
+      saveSoon();
     }) })));
   }
 
@@ -1123,15 +1337,15 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       }
     } else {
       const choices = active.choices();
-      if (key === "ENTER") {
+      if (!paste && key === "?" && (active.title === "Command Palette" || active.title === "Keyboard shortcuts")) {
+        showHelp();
+      } else if (key === "ENTER") {
         if (active.accept) active.accept();
         else choices[active.selected]?.run();
       } else if (key === "UP" || key === "DOWN" || (!active.filter && ["j", "k"].includes(key))) {
         const step = key === "UP" || key === "k" ? -1 : 1;
         active.selected = Math.max(0, Math.min(choices.length - 1, active.selected + step));
       } else if (key === " " && active.toggle) active.toggle(active.selected);
-      else if (key === "q" && active.title === "Splay") quit();
-      else if (key === "w" && active.title === "Splay") chooseSpace();
       else if (active.filter?.edit(key, character, paste ? safeText(data) : undefined)) active.selected = 0;
     }
     schedule();
@@ -1141,7 +1355,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     if (stopped) return;
     if (!paste) {
       if (/^(?:\x02|\x1b\[(?:98;5u|27;5;98~))$/.test(data)) { actionMenu(); return; }
-      if (/^(?:\x07|\x1b\[(?:103;5u|27;5;103~))$/.test(data)) { toggleDrawer(); return; }
+      if (nav.hasSpace && /^(?:\x07|\x1b\[(?:103;5u|27;5;103~))$/.test(data)) { toggleDrawer(); return; }
       if (/^\x1b\[(?:1;)?6[AB]$/.test(data)) { stepSpace(data.endsWith("A") ? -1 : 1); return; }
       const slot = /^\x1b([1-9])$/.exec(data)?.[1];
       const kittySlot = /^\x1b\[(49|5[0-7]);3u$/.exec(data)?.[1];
@@ -1151,13 +1365,14 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
         if (workspace) { switchSpace(workspace.id); return; }
       }
       const arrow = /^\x1b\[(?:1;)?([2359])([ABCD])$/.exec(data);
-      if (arrow && (arrow[1] !== "2" || (!overlay && (history || drawer)))) {
+      if (nav.hasSpace && arrow && (arrow[1] !== "2" || (!overlay && (history || drawer)))) {
         const direction = arrow[2];
         if (direction === "D" || direction === "C") { stepBranch(direction === "D" ? -1 : 1); return; }
         if (!overlay) { stepHistory(direction === "A" ? -1 : 1); return; }
       }
     }
     if (overlay) { handleOverlay(data, paste); return; }
+    if (!paste && data === "?" && (drawer || history || !nav.hasSpace)) { showHelp(); return; }
     if (drawer) {
       if (paste) return;
       const key = editorKey(data);
@@ -1172,13 +1387,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       else if (key === "e") startReview("export");
       else if (key === "y") yank();
       else if (key === "ENTER" && alternate?.review) submitReview(alternate.review);
-      else if (key === "c") command(async () => {
-        const turn = await client.call("capture", { branchId: nav.branch.id });
-        await reload();
-        nav.selectCheckpoint(turn);
-        alternate = undefined;
-        notice(`Z${turn.depth} · ${turn.label}`);
-      });
+      else if (key === "c") saveCheckpoint();
       else if (key === "l" && nav.turn.logPath) {
         alternate = { document: fileDocument(nav.turn.logPath, "log"), title: `Z${nav.turn.depth} · Log`, offset: 0 };
         schedule();
@@ -1222,9 +1431,12 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     const y = event.y - 1;
     const wheel = (event.button & 64) !== 0;
     const motion = (event.button & 32) !== 0;
-    if (!event.released && !wheel && !motion && (event.button & 3) === 0) {
+    if (!event.released && !wheel && !motion) {
       const target = hit.find(item => item.y === y && x >= item.x && x < item.x + item.width);
-      if (target) { target.action(); return; }
+      const button = event.button & 3;
+      if (button === 0 && target) { target.action(); return; }
+      if (button === 2 && target?.context) { target.context(left + 1, y); return; }
+      if (button === 0 && overlay) { setOverlay(); return; }
     }
     const delta = (event.button & 1) ? 1 : -1;
     if (overlay) {
@@ -1232,7 +1444,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
         overlay.selected = Math.max(0, Math.min(overlay.choices().length - 1, overlay.selected + delta));
         schedule();
       }
-    } else if (wheel && (event.button & 8)) {
+    } else if (nav.hasSpace && wheel && (event.button & 8)) {
       stepHistory(delta);
     } else if (drawer && wheel && x >= left && y >= 1) {
       if (x < treeAt + treeSize) stepCheckpoint(delta);
@@ -1275,7 +1487,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     frames.delete(frame.branchId);
     frames.set(frame.branchId, { ...frame, screen });
     if (frames.size > 24) frames.delete(frames.keys().next().value!);
-    if (nav.branch.id === frame.branchId && !drawer && !history) schedule();
+    if (nav.hasSpace && nav.branch.id === frame.branchId && !drawer && !history) schedule();
   };
 
   try {

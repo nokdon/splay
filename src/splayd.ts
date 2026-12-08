@@ -150,6 +150,12 @@ async function serve(paths: Runtime): Promise<void> {
         case "rename":
           result = await engine.rename(text(parameters.branchId), text(parameters.name));
           break;
+        case "renameSpace":
+          result = await engine.renameSpace(text(parameters.workspaceId), text(parameters.name));
+          break;
+        case "deleteSpace":
+          await engine.deleteSpace(text(parameters.workspaceId), id => panes.remove(id));
+          break;
         case "previewPrune":
           result = await engine.previewPrune(text(parameters.workspaceId), text(parameters.branchId));
           break;
@@ -175,12 +181,9 @@ async function serve(paths: Runtime): Promise<void> {
           if (!call.params || typeof call.params !== "object") throw new Error("Invalid view state");
           engine.saveView(call.params as ViewState);
           break;
-        case "delete": {
-          const branchId = text(parameters.branchId);
-          await panes.remove(branchId);
-          await engine.deleteBranch(branchId);
+        case "delete":
+          await engine.deleteBranch(text(parameters.branchId), id => panes.remove(id));
           break;
-        }
         case "cancel":
           await engine.cancel(text(parameters.branchId));
           break;
@@ -192,7 +195,7 @@ async function serve(paths: Runtime): Promise<void> {
           break;
         case "paneOpen":
           result = await panes.open(readPaneStart(parameters, dimensions(parameters), text(parameters.branchId)),
-            agentEnvironments.get(socket) ?? currentAgentEnvironment());
+            agentEnvironments.get(socket) ?? currentAgentEnvironment(), parameters.replace === true);
           break;
         case "paneFocus":
           panes.focus(socket, call.params === null ? null : { branchId: text(parameters.branchId), ...dimensions(parameters) });

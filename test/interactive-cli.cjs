@@ -23,11 +23,13 @@ let edge = false;
 let nativePath;
 let ordinal = 0;
 const sessionId = randomUUID();
+const warning = "▲ 1 warning · f2 to view";
 const paint = () => {
   process.stdout.write("\x1b[2J\x1b[H\x1b[38;2;13;42;75;48;2;49;27;11m" +
     `Native ${agent} ${process.stdout.columns}x${process.stdout.rows} pid=${process.pid} 界\x1b[0m\r\n` +
     (prompt ? `Race prompt: ${prompt}\r\n` : "") + screen + (edge
-      ? "\x1b[16;1H" + "界" + ".".repeat(Math.max(0, process.stdout.columns - 11)) + "visualize"
+      ? "\x1b[16;1H" + "界" + ".".repeat(Math.max(0, process.stdout.columns - 11)) + "visualize" +
+        `\x1b[${process.stdout.rows};${Math.max(1, process.stdout.columns - warning.length + 1)}H${warning}`
       : "") + "\x1b[5 q");
 };
 process.stdout.write("\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[?2004h");
