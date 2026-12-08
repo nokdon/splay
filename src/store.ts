@@ -1,0 +1,118 @@
+import { DatabaseSync } from "node:sqlite";
+import type { Branch, Repository, Snapshot, Turn, ViewState, Workspace } from "./types";
+
+export interface JournalEntry {
+  id: string;
+  mode: "create" | "delete";
+  repo: Repository;
+  path?: string;
+  ref?: string;
+  branchId?: string;
+}
+
+function decode<T>(row: Record<string, unknown> | undefined): T | undefined {
+  return row ? JSON.parse(String(row.data)) as T : undefined;
+}
+
+export class Store {
+  private readonly db: DatabaseSync;
+
+  constructor(path: string) {
+    this.db = new DatabaseSync(path);
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
+      CREATE TABLE IF NOT EXISTS workspaces (
+        id TEXT PRIMARY KEY, root TEXT NOT NULL, name TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(root, name)
+      );
+      CREATE TABLE IF NOT EXISTS branches (
+        id TEXT PRIMARY KEY, fork_turn TEXT NOT NULL, from_branch TEXT, data TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS branches_fork ON branches(fork_turn);
+      CREATE TABLE IF NOT EXISTS turns (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS journal (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS view_state (id INTEGER PRIMARY KEY CHECK(id = 1), data TEXT NOT NULL);
+    `);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  transaction<T>(callback: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = callback();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  workspace(id: string): Workspace | undefined {
+    return decode(this.db.prepare("SELECT data FROM workspaces WHERE id = ?").get(id));
+  }
+
+  findWorkspace(root: string, name: string): Workspace | undefined {
+    return decode(this.db.prepare("SELECT data FROM workspaces WHERE root = ? AND name = ?").get(root, name));
+  }
+
+  putWorkspace(workspace: Workspace): void {
+    this.db.prepare("INSERT INTO workspaces VALUES (?, ?, ?, ?)")
+      .run(workspace.id, workspace.root, workspace.name, JSON.stringify(workspace));
+  }
+
+  branch(id: string): Branch | undefined {
+    return decode(this.db.prepare("SELECT data FROM branches WHERE id = ?").get(id));
+  }
+
+  forkContinuation(turnId: string): string | undefined {
+    const row = this.db.prepare("SELECT from_branch FROM branches WHERE fork_turn = ? AND from_branch IS NOT NULL LIMIT 1")
+      .get(turnId);
+    return row ? String(row.from_branch) : undefined;
+  }
+
+  putBranch(branch: Branch): void {
+    this.db.prepare(`INSERT INTO branches VALUES (?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET data = excluded.data`)
+      .run(branch.id, branch.forkTurnId, branch.fromBranchId, JSON.stringify(branch));
+  }
+
+  turn(id: string): Turn | undefined {
+    return decode(this.db.prepare("SELECT data FROM turns WHERE id = ?").get(id));
+  }
+
+  putTurn(turn: Turn): void {
+    this.db.prepare(`INSERT INTO turns VALUES (?, ?)
+      ON CONFLICT(id) DO UPDATE SET data = excluded.data`).run(turn.id, JSON.stringify(turn));
+  }
+
+  journalEntries(): JournalEntry[] {
+    return this.db.prepare("SELECT data FROM journal ORDER BY rowid").all().map(row => decode<JournalEntry>(row)!);
+  }
+
+  begin(entry: JournalEntry): void {
+    this.db.prepare("INSERT INTO journal VALUES (?, ?)").run(entry.id, JSON.stringify(entry));
+  }
+
+  finish(id: string): void {
+    this.db.prepare("DELETE FROM journal WHERE id = ?").run(id);
+  }
+
+  saveView(view: ViewState): void {
+    this.db.prepare(`INSERT INTO view_state VALUES (1, ?)
+      ON CONFLICT(id) DO UPDATE SET data = excluded.data`).run(JSON.stringify(view));
+  }
+
+  snapshot(revision: number): Snapshot {
+    return {
+      revision,
+      workspaces: this.db.prepare("SELECT data FROM workspaces ORDER BY rowid").all().map(row => decode<Workspace>(row)!),
+      branches: this.db.prepare("SELECT data FROM branches ORDER BY rowid").all().map(row => decode<Branch>(row)!),
+      turns: this.db.prepare("SELECT data FROM turns ORDER BY rowid").all().map(row => decode<Turn>(row)!),
+      view: decode<ViewState>(this.db.prepare("SELECT data FROM view_state WHERE id = 1").get()) ?? null,
+    };
+  }
+}

@@ -1,0 +1,144 @@
+import { createConnection, type Socket } from "node:net";
+import { open } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { prepareRuntime, runtime, type Runtime } from "./runtime";
+import type { RequestMap } from "./types";
+
+type Method = keyof RequestMap;
+export interface Call {
+  id: number;
+  method: Method;
+  params: unknown;
+}
+
+const maxMessage = 8 * 1024 * 1024;
+const maxQueue = 4 * maxMessage;
+
+export function listenFrames(socket: Socket, receive: (message: unknown) => void): void {
+  let buffer = "";
+  socket.setEncoding("utf8").on("data", (chunk: string) => {
+    buffer += chunk;
+    let newline: number;
+    try {
+      while ((newline = buffer.indexOf("\n")) !== -1) {
+        if (newline > maxMessage) throw new Error("Message too large");
+        const line = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        receive(JSON.parse(line));
+      }
+      if (buffer.length > maxMessage) throw new Error("Message too large");
+    } catch (error) {
+      socket.destroy(error as Error);
+    }
+  });
+}
+
+export function sendFrame(socket: Socket, message: object): void {
+  if (socket.destroyed) return;
+  const frame = JSON.stringify(message) + "\n";
+  if (frame.length > maxMessage || socket.writableLength + Buffer.byteLength(frame) > maxQueue) {
+    socket.destroy(new Error("Splay socket buffer limit exceeded"));
+    return;
+  }
+  socket.write(frame);
+}
+
+interface Response {
+  id?: number;
+  revision?: number;
+  result?: unknown;
+  error?: string;
+}
+
+export class Client {
+  private nextId = 0;
+  private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+  onChange?: (revision: number) => void;
+  onClose?: () => void;
+
+  private constructor(private readonly socket: Socket) {
+    listenFrames(socket, message => {
+      const { id, revision, result, error } = message as Response;
+      if (revision !== undefined) this.onChange?.(revision);
+      if (id === undefined) return;
+      const request = this.pending.get(id);
+      if (!request) return;
+      this.pending.delete(id);
+      if (error === undefined) request.resolve(result);
+      else request.reject(new Error(error));
+    });
+    socket.on("error", () => {});
+    socket.once("close", () => {
+      for (const request of this.pending.values()) request.reject(new Error("Splay daemon disconnected"));
+      this.pending.clear();
+      this.onClose?.();
+    });
+  }
+
+  static connect(path: string): Promise<Client> {
+    return new Promise((resolve, reject) => {
+      const socket = createConnection(path);
+      socket.once("error", reject);
+      socket.once("connect", () => {
+        socket.off("error", reject);
+        resolve(new Client(socket));
+      });
+    });
+  }
+
+  call<K extends Method>(method: K, params: RequestMap[K]["params"]): Promise<RequestMap[K]["result"]> {
+    if (this.socket.destroyed) return Promise.reject(new Error("Splay daemon disconnected"));
+    const id = ++this.nextId;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve: value => resolve(value as RequestMap[K]["result"]), reject });
+      sendFrame(this.socket, { id, method, params });
+    });
+  }
+
+  close(): void {
+    this.socket.end();
+  }
+}
+
+async function launch(paths: Runtime): Promise<void> {
+  const log = await open(join(paths.state, "daemon.log"), "a", 0o600);
+  try {
+    const child = spawn(process.execPath, [join(__dirname, "splayd.js")], {
+      detached: true,
+      stdio: ["ignore", log.fd, log.fd],
+      env: { ...process.env, SPLAY_STATE_DIR: paths.state, SPLAY_SOCKET: paths.socket },
+    });
+    await new Promise<void>((resolve, reject) => {
+      child.once("spawn", resolve);
+      child.once("error", reject);
+    });
+    child.unref();
+  } finally {
+    await log.close();
+  }
+}
+
+export async function connectOrStart(): Promise<Client> {
+  const paths = runtime();
+  try {
+    return await Client.connect(paths.socket);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ECONNREFUSED") throw error;
+  }
+  const prepared = await prepareRuntime(paths);
+  await launch(prepared);
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    try {
+      return await Client.connect(prepared.socket);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ECONNREFUSED") throw error;
+      await delay(12);
+    }
+  }
+  throw new Error(`Splay daemon startup timed out. See ${join(prepared.state, "daemon.log")}`);
+}

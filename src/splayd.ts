@@ -1,0 +1,156 @@
+#!/usr/bin/env node
+import { createHash } from "node:crypto";
+import { chmod, lstat, unlink } from "node:fs/promises";
+import { createServer, type Server, type Socket } from "node:net";
+import { errorMessage, type ViewState } from "./types";
+import { runtime, prepareRuntime } from "./runtime";
+import { listenFrames, sendFrame, type Call } from "./wire";
+import type { Engine } from "./engine";
+
+function listen(server: Server, path: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(path, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+}
+
+function text(value: unknown): string {
+  if (typeof value !== "string" || value.length > 4096) throw new Error("Invalid text argument");
+  return value;
+}
+
+async function main(): Promise<void> {
+  if (process.argv.includes("--help")) {
+    process.stdout.write("Usage: splayd\nRun the Splay local Unix-socket daemon.\n");
+    return;
+  }
+
+  process.umask(0o077);
+  const paths = await prepareRuntime(runtime());
+  const lock = createServer(socket => socket.destroy());
+  const lockKey = createHash("sha256").update(paths.state).digest("hex").slice(0, 40);
+  try {
+    await listen(lock, `\0splayd-${process.getuid?.()}-${lockKey}`);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") return;
+    throw error;
+  }
+
+  const clients = new Set<Socket>();
+  const { Engine: LocalEngine } = await import("./engine.js");
+  const engine: Engine = new LocalEngine(paths.state, revision => {
+    for (const client of clients) sendFrame(client, { revision });
+  });
+  let closing = false;
+  const close = async () => {
+    if (closing) return;
+    closing = true;
+    server.close();
+    for (const client of clients) client.end();
+    try {
+      await engine.close();
+    } finally {
+      lock.close();
+    }
+  };
+
+  const server = createServer(socket => {
+    clients.add(socket);
+    socket.on("error", () => {});
+    socket.once("close", () => clients.delete(socket));
+    listenFrames(socket, message => {
+      const call = message as Call;
+      if (!call || !Number.isSafeInteger(call.id) || typeof call.method !== "string") {
+        socket.destroy();
+        return;
+      }
+      void respond(call, socket);
+    });
+  });
+
+  async function respond(call: Call, socket: Socket): Promise<void> {
+    try {
+      if (closing) throw new Error("Splay is shutting down");
+      const parameters = (call.params ?? {}) as Record<string, unknown>;
+      let result: unknown = null;
+      switch (call.method) {
+        case "attach":
+          result = await engine.attach(text(parameters.directory),
+            parameters.name === undefined ? undefined : text(parameters.name));
+          break;
+        case "snapshot":
+          result = engine.snapshot();
+          break;
+        case "fork":
+          result = await engine.fork(text(parameters.turnId), text(parameters.branchId));
+          break;
+        case "checkpoint":
+          result = await engine.checkpoint(text(parameters.branchId), text(parameters.label));
+          break;
+        case "patch":
+          result = await engine.patch(text(parameters.turnId));
+          break;
+        case "view":
+          if (!call.params || typeof call.params !== "object") throw new Error("Invalid view state");
+          engine.saveView(call.params as ViewState);
+          break;
+        case "delete":
+          await engine.deleteBranch(text(parameters.branchId));
+          break;
+        case "cancel":
+          await engine.cancel(text(parameters.branchId));
+          break;
+        case "fixture": {
+          const job = process.env.SPLAY_FIXTURE_JOB;
+          if (!job) throw new Error("Fixture support is disabled");
+          if (!Number.isInteger(parameters.lines) || !Number.isInteger(parameters.delay)) throw new Error("Invalid fixture");
+          await engine.startRun(text(parameters.branchId), process.execPath, [
+            job, String(parameters.lines), String(parameters.delay),
+          ]);
+          break;
+        }
+        case "shutdown":
+          sendFrame(socket, { id: call.id, result: null });
+          await close();
+          return;
+        default:
+          throw new Error("Unknown daemon command");
+      }
+      sendFrame(socket, { id: call.id, result });
+    } catch (error) {
+      sendFrame(socket, { id: call.id, error: errorMessage(error) });
+    }
+  }
+
+  try {
+    const previous = await lstat(paths.socket).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
+    if (previous) {
+      if (!previous.isSocket()) throw new Error(`Expected a Unix socket at ${paths.socket}`);
+      await unlink(paths.socket);
+    }
+    await engine.recover();
+    await listen(server, paths.socket);
+    await chmod(paths.socket, 0o600);
+  } catch (error) {
+    await close();
+    throw error;
+  }
+  process.on("SIGHUP", () => {});
+  const stop = () => void close().catch(error => {
+    process.stderr.write(`splayd: ${errorMessage(error)}\n`);
+    process.exitCode = 1;
+  });
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
+}
+
+main().catch(error => {
+  process.stderr.write(`splayd: ${errorMessage(error)}\n`);
+  process.exitCode = 1;
+});
