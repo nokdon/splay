@@ -199,6 +199,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   let treeAt = 0;
   let treeSize = 0;
   let hit: Hit[] = [];
+  let revision = snapshot.revision;
   let refreshing: Promise<void> | undefined;
   let dirty = false;
   let pending = false;
@@ -354,10 +355,15 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     refreshing = (async () => {
       do {
         dirty = false;
-        const fresh = await client.call("snapshot", { metadata: true });
+        const fresh = await client.call("snapshotIfChanged", { revision }).catch(error => {
+          if (errorMessage(error) === "Unknown daemon command") return client.call("snapshot", { metadata: true });
+          throw error;
+        });
+        if (!fresh) continue;
         const wasTip = nav.turn.id === nav.branch.tipId;
         const id = nav.branch.id;
         nav.load(fresh);
+        revision = fresh.revision;
         if (!history && wasTip && nav.branch.id === id && nav.turn.id !== nav.branch.tipId) nav.selectBranch(id, true);
         syncFocus();
         schedule();

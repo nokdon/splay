@@ -140,6 +140,9 @@ async function serve(paths: Runtime): Promise<void> {
         case "snapshot":
           result = engine.snapshot(parameters.metadata === true);
           break;
+        case "snapshotIfChanged":
+          result = engine.snapshotIfChanged(integer(parameters.revision, 0, Number.MAX_SAFE_INTEGER));
+          break;
         case "fork":
           result = await engine.fork(text(parameters.turnId), text(parameters.branchId),
             parameters.name === undefined ? undefined : text(parameters.name));

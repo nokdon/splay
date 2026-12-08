@@ -174,6 +174,10 @@ export class Engine {
     return this.store.snapshot(this.revision, metadata);
   }
 
+  snapshotIfChanged(revision: number): Snapshot | null {
+    return this.revision === revision ? null : this.snapshot(true);
+  }
+
   saveView(view: ViewState): void {
     this.store.saveView(view);
   }

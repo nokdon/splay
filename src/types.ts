@@ -221,6 +221,7 @@ export interface PruneResult { worktrees: number; checkpoints: number }
 export interface RequestMap {
   attach: { params: { directory: string; name?: string; environment?: AgentEnvironment; newTask?: boolean }; result: Workspace };
   snapshot: { params: null | { metadata: true }; result: Snapshot };
+  snapshotIfChanged: { params: { revision: number }; result: Snapshot | null };
   fork: { params: { turnId: string; branchId: string; name?: string }; result: Branch };
   rename: { params: { branchId: string; name: string }; result: Branch };
   previewPrune: { params: { workspaceId: string; branchId: string }; result: PrunePreview };
