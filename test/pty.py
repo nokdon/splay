@@ -134,6 +134,8 @@ class Pty:
         self.replied = False
         self.screen = Screen(track_colors=track_colors)
         self.output = bytearray()
+        self.slow_navigation = None
+        self.output_reads = []
         self.started = time.perf_counter_ns()
         self.process = subprocess.Popen(
             command, cwd=ROOT, env=env, stdin=self.slave, stdout=self.slave,
@@ -150,6 +152,8 @@ class Pty:
                 break
             data.extend(chunk)
         timestamp = time.perf_counter_ns()
+        if self.slow_navigation is not None:
+            self.output_reads.append((timestamp, len(data)))
         self.output.extend(data)
         if self.support_sync and not self.replied and QUERY in self.output:
             self.replied = True
@@ -173,12 +177,17 @@ class Pty:
 
     def press(self, keys, predicate, synchronized=True):
         baseline = self.screen.completed_frames
+        self.output_reads.clear()
         start = time.perf_counter_ns()
         os.write(self.master, keys)
         end = self.wait(lambda text: predicate(text) and (
             not synchronized or self.screen.completed_frames > baseline
         ) and not self.screen.inside_frame)
-        return (end - start) / 1e6
+        elapsed = (end - start) / 1e6
+        if elapsed >= 16 and self.slow_navigation is not None:
+            reads = [(round((at - start) / 1e6, 2), length) for at, length in self.output_reads]
+            self.slow_navigation.append((elapsed, keys, reads, self.screen.completed_frames - baseline))
+        return elapsed
 
     def resize(self, cols, rows):
         complete = self.screen.completed_frames
@@ -791,6 +800,7 @@ def test_activation(env, folder, shell_job):
 def benchmark(env, info):
     assert info["turns"] == 600 and info["lines"] == 50000
     term = terminal(env, info["repos"][0]["directory"])
+    term.slow_navigation = []
     try:
         started = term.wait(has("Native codex"))
         term.press(b"\x07", ready("Z119  R1B0T119"))
@@ -858,6 +868,9 @@ def benchmark(env, info):
                   f"max={ordered[-1]:.2f} ms under16={sum(value < 16 for value in values)}/{count}", flush=True)
             if not all(value < 16 for value in values):
                 slowed.append(title)
+        if slowed:
+            for elapsed, keys, reads, frames in sorted(term.slow_navigation, reverse=True)[:8]:
+                print(f"Slow navigation {keys!r} in {elapsed:.2f} ms, {frames} frames, PTY reads (ms, bytes): {reads}", flush=True)
         assert not slowed, ", ".join(slowed) + " exceeded 16 ms"
         print(f"Warm daemon to first native terminal: {(started - term.started) / 1e6:.2f} ms")
     finally:

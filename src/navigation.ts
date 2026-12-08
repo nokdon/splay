@@ -5,6 +5,7 @@ export class Navigation {
   private readonly branches = new Map<string, Branch>();
   private readonly branchesBySpace = new Map<string, Branch[]>();
   private readonly turns = new Map<string, Turn>();
+  private readonly trails = new Map<string, Turn[]>();
   private readonly byDepth = new Map<string, Map<number, Turn>>();
   private readonly siblings = new Map<string, string[]>();
   private readonly groupsByBranch = new Map<string, string[]>();
@@ -22,6 +23,7 @@ export class Navigation {
     this.branches.clear();
     this.branchesBySpace.clear();
     this.turns.clear();
+    this.trails.clear();
     this.byDepth.clear();
     this.siblings.clear();
     this.groupsByBranch.clear();
@@ -159,9 +161,14 @@ export class Navigation {
   }
 
   trail(): Turn[] {
+    const branch = this.branch;
+    const cached = this.trails.get(branch.id);
+    if (cached) return cached;
     const trail: Turn[] = [];
-    for (let turn = this.turns.get(this.branch.tipId); turn; turn = this.previous(turn)) trail.push(turn);
-    return trail.reverse();
+    for (let turn = this.turns.get(branch.tipId); turn; turn = this.previous(turn)) trail.push(turn);
+    trail.reverse();
+    this.trails.set(branch.id, trail);
+    return trail;
   }
 
   selectCheckpoint(turn: Turn, keepDepth = false): void {

@@ -261,6 +261,7 @@ export class Engine {
         id: workspace.mainBranchId, workspaceId: workspace.id, fromBranchId: null,
         forkTurnId: workspace.rootTurnId, tipId: workspace.rootTurnId, name: "main",
         path: join(repo.pool, workspace.mainBranchId), status: "done",
+        changes: { files: 0, added: 0, deleted: 0 },
       };
       const ref = git.turnRef(workspace.id, workspace.rootTurnId);
       const entry: JournalEntry = { id: randomUUID(), mode: "create", repo, path: branch.path!, ref };

@@ -57,7 +57,12 @@ async function seed(engine, directory, lengths, number, dialogueDirectory) {
       parent = ":" + commit;
     }
     histories.push(history);
-    branches[index] = { ...branch, tipId: history.at(-1)?.id ?? root.id };
+    branches[index] = {
+      ...branch,
+      tipId: history.at(-1)?.id ?? root.id,
+      changes: history.length ? { added: 96, deleted: 1, files: 1 } : branch.changes,
+      ...(dialogueDirectory ? { program: "codex" } : {}),
+    };
   }
   git(directory, ["fast-import", "--quiet"], importScript.join(""));
   const objects = new Map(git(directory, ["for-each-ref", "--format=%(refname) %(objectname)", `refs/splay/${workspace.id}`])

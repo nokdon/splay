@@ -5,6 +5,7 @@ import type { PatchSource, Turn } from "./types";
 import type { Client } from "./wire";
 
 export const pageSize = 64;
+const pageCacheSize = 160;
 
 interface CachedPage {
   page: Page;
@@ -79,8 +80,12 @@ export class Pager {
       if (start > 0 && total !== undefined && start >= total && !live) break;
       const pageKey = `${key}:${start}`;
       const cached = this.pages.get(pageKey);
-      if (this.loading.has(pageKey) || this.failures.has(pageKey) ||
-          (cached && (!live || Date.now() - cached.at < 32))) continue;
+      if (cached && (!live || Date.now() - cached.at < 32)) {
+        this.pages.delete(pageKey);
+        this.pages.set(pageKey, cached);
+        continue;
+      }
+      if (this.loading.has(pageKey) || this.failures.has(pageKey)) continue;
       this.loading.add(pageKey);
       void source.then(descriptor => {
         if (this.closed) return;
@@ -102,7 +107,7 @@ export class Pager {
           this.totals.set(key, page.total);
           this.pages.delete(pageKey);
           this.pages.set(pageKey, { page, at: Date.now() });
-          if (this.pages.size > 80) this.pages.delete(this.pages.keys().next().value!);
+          if (this.pages.size > pageCacheSize) this.pages.delete(this.pages.keys().next().value!);
           if (!previous || previous.size !== page.size) this.ready();
         });
         this.worker.postMessage({ id, source: descriptor, start });

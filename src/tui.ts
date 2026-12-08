@@ -194,6 +194,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   let historyDirection: -1 | 1 = -1;
   let historyMode: SpaceView["mode"] = "full";
   let historyLastOffset: number | undefined;
+  const dialogueTrails = new WeakMap<Turn[], Turn[]>();
   let overlay: Menu | Field | undefined;
   let alternate: DrawerDocument | undefined;
   let brief = "";
@@ -427,8 +428,12 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
 
   function historyTrail(): Turn[] {
     const trail = nav.trail();
+    const cached = dialogueTrails.get(trail);
+    if (cached) return cached;
     const dialogue = trail.filter(turn => !!turn.dialogue);
-    return dialogue.length ? dialogue : trail;
+    const visible = dialogue.length ? dialogue : trail;
+    dialogueTrails.set(trail, visible);
+    return visible;
   }
 
   function selectHistoryDepth(): void {
@@ -691,6 +696,13 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     if (canShowDiff && (replyCount ?? 0) + divider < from + room + 5) {
       pager.request(diff, Math.max(0, from - (replyCount ?? 0) - divider), room + 5);
     }
+    // Queue the active page first, then warm a few turns while its frame is being prepared.
+    for (const step of [historyDirection, 2 * historyDirection, 3 * historyDirection, -historyDirection]) {
+      const neighbor = trail[index + step];
+      if (!neighbor) continue;
+      if (historyMode !== "diff" && neighbor.dialogue) pager.request(fileDocument(neighbor.dialogue.path, format, inner - 1), 0, room);
+      if (historyMode === "diff" || !neighbor.dialogue || neighbor.changes?.files !== 0) pager.request(diffDocument(neighbor), 0, room);
+    }
     if (waitForPage) {
       const needsReply = reply && (replyCount === undefined || (from < replyCount && !pager.line(reply, from)));
       const diffAt = (replyCount ?? 0) + divider;
@@ -698,16 +710,6 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       const needsDiff = canShowDiff && diffAt < from + room &&
         (diffCount === undefined || (diffOffset < diffCount && !pager.line(diff, diffOffset)));
       if (needsReply || needsDiff) return;
-    }
-
-    // Warm the next pages in the direction of travel after the active document is readable.
-    if (replyCount !== undefined && diffCount !== undefined) {
-      for (const step of [historyDirection, 2 * historyDirection, -historyDirection]) {
-        const neighbor = trail[index + step];
-        if (!neighbor) continue;
-        if (historyMode !== "diff" && neighbor.dialogue) pager.request(fileDocument(neighbor.dialogue.path, format, inner - 1), 0, room);
-        if (historyMode === "diff" || !neighbor.dialogue || neighbor.changes?.files !== 0) pager.request(diffDocument(neighbor), 0, room);
-      }
     }
 
     const body = Array.from({ length: room }, (_, y) => {
@@ -755,15 +757,15 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     const rows = Math.max(0, count - headers - 1);
     if (!conflict) {
       pager.request(doc, offset, rows + 8);
-      if (waitForPage && (total === undefined || (offset < total && !pager.line(doc, offset)))) return;
-      if (!alternate && total !== undefined) {
+      if (!alternate) {
         const neighbor = drawerDirection < 0 ? (turn: Turn) => nav.previous(turn) : (turn: Turn) => nav.next(turn);
         let upcoming = neighbor(nav.turn);
-        for (let count = 0; upcoming && count < 2; count++) {
+        for (let count = 0; upcoming && count < 3; count++) {
           pager.request(diffDocument(upcoming), nav.state.offsets[upcoming.id] ?? 0, rows + 8);
           upcoming = neighbor(upcoming);
         }
       }
+      if (waitForPage && (total === undefined || (offset < total && !pager.line(doc, offset)))) return;
     }
     const start = visibleWindow(trail.length, chosen, count - 2);
     return Array.from({ length: count }, (_, y) => {
