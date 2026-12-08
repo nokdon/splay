@@ -466,7 +466,7 @@ export class Engine {
       if (existing) return existing;
       const branch = required(this.store.branch(branchId), "Branch");
       const path = join(this.logs, id + ".turn.json");
-      const prompt = capture.prompt.slice(0, 48000);
+      const prompt = capture.prompt;
       // Older prompts can share a known unchanged checkpoint. Never use newer
       // worktree contents to manufacture an older diff.
       const recoveredTree = capture.recovered

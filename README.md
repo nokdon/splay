@@ -40,6 +40,8 @@ Splay opens Codex when available and your shell otherwise. Use `splay --agent cl
 
 Press **Ctrl+B** and search for **Fork worktree** to try another approach in its own checkout. Press **b** in turn history to fork that checkpoint. Use **Ctrl+G** to review diffs. **Apply** checks for conflicts before updating your source checkout. **Export** puts the changes on a regular Git branch.
 
+Agent forks open a new interactive session with the archived prompts and replies through the selected checkpoint, including turns with no file changes. The source session keeps running independently. The native CLI receives the archive as its first prompt. Choose **shell** for a Git-only fork. Splay reports an error if it cannot load the recorded history or fit it in the startup prompt.
+
 Choose **Detach** in the palette to leave your agents running. Run `splay` again to reattach. `splay --task "Cache headers"` opens a separate chat in the same repo.
 
 ## Keys

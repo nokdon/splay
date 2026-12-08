@@ -18,6 +18,12 @@ if (process.env.SPLAY_MOCK_CHECK_PATH) {
 }
 const prompt = args.find(arg => arg.startsWith("--prompt-interactive="))?.split("=").slice(1).join("=")
   ?? (args.includes("--") ? args[args.indexOf("--") + 1] : "");
+const handoff = prompt?.startsWith("[Splay fork context ");
+if (handoff && agent === "claude" && process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY !== "1") {
+  throw new Error("Claude fork loaded shared auto memory");
+}
+const request = handoff ? /^Current user request \(JSON string\):\n(.*)$/m.exec(prompt)?.[1] : undefined;
+const current = request ? JSON.parse(request) : undefined;
 let screen = "Ready";
 let edge = false;
 let nativePath;
@@ -27,7 +33,7 @@ const warning = "▲ 1 warning · f2 to view";
 const paint = () => {
   process.stdout.write("\x1b[2J\x1b[H\x1b[38;2;13;42;75;48;2;49;27;11m" +
     `Native ${agent} ${process.stdout.columns}x${process.stdout.rows} pid=${process.pid} 界\x1b[0m\r\n` +
-    (prompt ? `Race prompt: ${prompt}\r\n` : "") + screen + (edge
+    (current || (prompt && !handoff) ? `Race prompt: ${current ?? prompt}\r\n` : "") + screen + (edge
       ? "\x1b[16;1H" + "界" + ".".repeat(Math.max(0, process.stdout.columns - 11)) + "visualize" +
         `\x1b[${process.stdout.rows};${Math.max(1, process.stdout.columns - warning.length + 1)}H${warning}`
       : "") + "\x1b[5 q");
@@ -105,23 +111,26 @@ function openNativeLog() {
 
 function question(value, native, age = 0) {
   const body = value.slice(value.indexOf(" ") + 1);
+  const starting = handoff && body === prompt;
+  const startupReply = current ? "Fork reply " + current : "Fork context ready";
   const styled = body === "color reply";
   const emphasis = "\x1b[38:2::17:83:149;48:2::23:31:47;1;2;3;4:3;58:2::113:91:77;7;9m";
   const indexed = "\x1b[38;5;112;48;5;234m";
   if (!age) {
-    const reply = styled ? emphasis + "Exact RGB and modifiers\x1b[0m\r\n" + indexed + "Indexed colors\x1b[0m"
+    const reply = starting ? startupReply : styled ? emphasis + "Exact RGB and modifiers\x1b[0m\r\n" + indexed + "Indexed colors\x1b[0m"
       : (native ? "Live reply " : "Screen reply ") + body;
-    screen = "Ready\r\n› " + body + "\r\n• " + reply + "\r\n› ";
+    screen = "Ready\r\n› " + (starting ? body.split("\n", 1)[0] : body) + "\r\n• " + reply + "\r\n› ";
     paint();
   }
   if (!native) return;
   if (!nativePath) openNativeLog();
   const timestamp = new Date(Date.now() - age).toISOString();
-  const content = styled ? "Exact RGB and modifiers\nIndexed colors"
+  const content = starting ? startupReply : styled ? "Exact RGB and modifiers\nIndexed colors"
     : `Archived ${agent} answer to **${body}** with \`code\`\n\n` +
     (body === "long proof" ? Array.from({ length: 60 }, (_, i) => `Proof row ${i + 1}`).join("\n")
       : body === "sample code" ? "\`\`\`js\nconst evidence = 42;\n\`\`\`\nDone." : "Finished.");
   if (body === "add fib") writeFileSync("fib.js", "export const fib = (n) => n < 2 ? n : fib(n - 1) + fib(n - 2);\n");
+  if (body === "replace fib") writeFileSync("fib.js", "future file state\nsecond line\n");
   const id = String(ordinal++);
   if (agent === "codex") {
     const event = payload => ({ type: "event_msg", timestamp, payload });
@@ -187,4 +196,9 @@ process.stdin.on("data", chunk => {
     else value += char;
   }
 });
-paint();
+if (handoff) {
+  const directory = join(process.env.SPLAY_STATE_DIR, "native-handoffs");
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(join(directory, `${basename(process.cwd())}.json`), JSON.stringify(args));
+  question("ask " + prompt, true);
+} else paint();

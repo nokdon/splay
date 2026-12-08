@@ -638,6 +638,70 @@ def test_live_turns(env, folder):
     print("Main-pane Z passed native Codex, agy, Claude, Option/Shift keys, Alt+wheel, exact Y and X depth, and a historical fork")
 
 
+def test_historical_fork_context(env, folder):
+    for agent in ("codex", "claude", "agy"):
+        repo = make_repo(env, folder, f"fork-context-{agent}")
+        term = terminal(env, repo, "--agent", agent)
+        try:
+            native = re.compile(rf"Native {agent} \d+x\d+ pid=(\d+)")
+            term.wait(has(f"Native {agent}"))
+            source_pid = native.search(term.screen.text())[1]
+            recorded = []
+            for prompt in ("add fib", "remember early answer", "replace fib"):
+                term.press(f"ask {prompt}\r".encode(), has(f"Live reply {prompt}"))
+                recorded.append(until(lambda: turn if (turn := task_tip(env, repo))["label"] == prompt else None))
+            first, selected, future = recorded
+            assert selected["changes"]["files"] == 0
+            term.wait(lambda text: "+2" in text.splitlines()[0])
+            snapshot = rpc(env, "snapshot")
+            space = next(item for item in snapshot["workspaces"] if item["root"] == str(repo))
+            main = next(branch for branch in snapshot["branches"] if branch["id"] == space["mainBranchId"])
+            term.press(CTRL_UP, has(f"[Z{future['depth']}: replace fib]"))
+            term.press(CTRL_UP, has(f"[Z{selected['depth']}: remember early answer]"))
+            term.press(b"b", has(f"Start a fork at Z{selected['depth']}"))
+            term.wait(has("Carry archived conversation"))
+            row = next(y for y, line in enumerate(term.screen.text().splitlines())
+                       if re.search(rf"\b{agent}\s+Carry archived conversation", line))
+            term.press(click(term, "Carry archived conversation", row=row), has("Fork context ready"))
+            assert native.search(term.screen.text())[1] != source_pid
+            fork = next(branch for branch in rpc(env, "snapshot")["branches"] if branch["workspaceId"] == space["id"]
+                        and branch["id"] != main["id"])
+            assert fork["forkTurnId"] == selected["id"] == fork["tipId"]
+            assert Path(fork["path"], "fib.js").read_text().startswith("export const fib")
+            assert Path(main["path"], "fib.js").read_text() == "future file state\nsecond line\n"
+
+            args = json.loads(Path(env["SPLAY_STATE_DIR"], "native-handoffs", fork["id"] + ".json").read_text())
+            if agent == "agy":
+                assert len(args) == 1 and args[0].startswith("--prompt-interactive=")
+                handoff = args[0].split("=", 1)[1]
+            else:
+                assert args[-2] == "--" and not {"resume", "--resume", "--fork-session", "--last"}.intersection(args)
+                handoff = args[-1]
+            if agent == "codex":
+                assert "features.memories=false" in args
+            archive = json.loads(handoff.split("\n\n")[1])
+            assert [entry["user"] for entry in archive] == ["add fib", "remember early answer"], archive
+            assert [entry["turn"] for entry in archive] == [first["depth"], selected["depth"]]
+            assert f"Archived {agent} answer to **remember early answer**" in archive[1]["assistant"]
+            assert "replace fib" not in handoff
+
+            term.press(b"ask child continuation\r", has("Live reply child continuation"))
+            until(lambda: task_tip(env, repo, branch=fork["id"])["label"] == "child continuation")
+            child = task_tip(env, repo, branch=fork["id"])
+            assert child["parentId"] == selected["id"] and child["depth"] == selected["depth"] + 1
+            assert task_tip(env, repo)["label"] == "replace fib"
+            term.press(CTRL_LEFT, has("Live reply replace fib"))
+            assert native.search(term.screen.text())[1] == source_pid
+            term.press(b"ask source continuation\r", has("Live reply source continuation"))
+            until(lambda: task_tip(env, repo)["label"] == "source continuation")
+            assert task_tip(env, repo)["depth"] == future["depth"] + 1
+            assert task_tip(env, repo, branch=fork["id"])["id"] == child["id"]
+            term.recover()
+        finally:
+            term.close()
+    print("Historical forks carried the exact archived prefix and Git state, and both PTYs continued independently for Codex, Claude, and agy")
+
+
 def test_color_and_spaces(env, folder):
     repo = make_repo(env, folder, "studio")
     term = terminal(env, repo, track_colors=True)
@@ -1065,6 +1129,7 @@ def main():
                     test_git_drawer(env, folder)
                     shell_job = test_race_and_shell(env, folder)
                     test_live_turns(env, folder)
+                    test_historical_fork_context(env, folder)
                     test_color_and_spaces(env, folder)
                     test_management(env, folder)
                     test_tree_and_background(env, folder)

@@ -48,6 +48,7 @@ export interface PaneInfo {
   program: PaneProgram;
   activity: "working" | "idle" | "attention" | "exited";
   exitCode?: number;
+  forkContext?: { depth: number; carried: boolean };
 }
 
 // Each run has an explicit cell width and optional synthesized SGR parameters.

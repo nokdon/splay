@@ -408,6 +408,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
         if (focus?.branchId === branchId) for (const key of queued.keys) sendInput(branchId, key.data, key.paste);
         queued = undefined;
       }
+      if (nav.hasSpace && branchId === nav.branch.id) showForkContext(info);
     } catch (error) {
       failed.set(branchId, errorMessage(error));
       if (queued?.branchId === branchId) queued = undefined;
@@ -1298,7 +1299,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
 
   function forkPoint(live: boolean): { branchId: string; turnId: string; live: boolean } {
     return { branchId: nav.branch.id, turnId: nav.turn.id,
-      live: !!nav.branch.path && (live || (!history && (!drawer || nav.turn.id === nav.branch.tipId))) };
+      live: !!nav.branch.path && (live || (!history && !drawer)) };
   }
 
   async function checkpointFor(point: ReturnType<typeof forkPoint>): Promise<string> {
@@ -1313,7 +1314,8 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       const title = mode === "switch" ? "Switch branch agent" : mode === "restart" ? "Open Program Here"
         : `Start ${mode === "new" ? "a new tab" : `a fork at Z${depth}`}`;
       showChoices(title, [
-        ...available.map(program => ({ label: program, detail: program === "shell" ? "$SHELL" : undefined, run: () => {
+        ...available.map(program => ({ label: program, detail: program === "shell" ? "$SHELL"
+          : mode === "fork" || mode === "new" ? "Carry archived conversation" : undefined, run: () => {
           if (mode === "restart" || mode === "switch") {
             const info = infos.get(point.branchId);
             const replace = mode === "switch" && !!info && info.activity !== "exited" && info.program !== program;
@@ -1348,6 +1350,13 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     history = false;
     nav.selectBranch(id, true);
     afterNav();
+    showForkContext(infos.get(id));
+  }
+
+  function showForkContext(info?: PaneInfo): void {
+    const context = info?.forkContext;
+    if (context) notice(context.carried ? `Carried archived conversation through Z${context.depth}`
+      : `No archived conversation through Z${context.depth}`);
   }
 
   function chooseRace(): void {
@@ -1372,7 +1381,8 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
               }));
               const started = branches.flatMap(result => result.status === "fulfilled" ? [result.value] : []);
               if (started.length) await showBranch(started[0].id);
-              if (started.length !== branches.length) notice(`Started ${started.length} of ${branches.length} race panes`);
+              const failure = branches.find(result => result.status === "rejected");
+              if (failure) notice(`Started ${started.length} of ${branches.length} race panes · ${errorMessage(failure.reason)}`);
             });
           }, "", true);
         },

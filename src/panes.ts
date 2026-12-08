@@ -2,6 +2,7 @@ import { access } from "node:fs/promises";
 import { constants } from "node:fs";
 import type { Socket } from "node:net";
 import { agentNames, codexTrustArgs, resolveAgents } from "./agents/config";
+import { checkpointContext } from "./agents/fork-context";
 import type { Engine } from "./engine";
 import { Pane, type PaneScreen } from "./pane";
 import { NativeTurnWatch, PaneHistory } from "./pane-history";
@@ -76,21 +77,33 @@ export class Panes {
       if (program === "codex") {
         args.push("-s", "workspace-write", ...await codexTrustArgs(workspace.root, workspace.pool, cwd, environment.CODEX_HOME));
       }
+      // A fork's immutable ancestry includes the chosen checkpoint and any turns
+      // on this worktree since. The source session may already have moved on.
+      const agentFork = program !== "shell" && !!branch.fromBranchId;
+      const tip = agentFork ? this.engine.store.turn(branch.tipId) : undefined;
+      if (agentFork && !tip) throw new Error("The branch checkpoint is unavailable");
+      const context = tip ? await checkpointContext(tip, id => this.engine.store.turn(id), request.prompt) : undefined;
+      if (tip) {
+        // These stores can contain facts learned on the source after the fork point.
+        if (program === "codex") args.push("-c", "features.memories=false");
+        if (program === "claude") environment.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
+      }
+      const initial = context?.prompt ?? request.prompt;
       if (program === "shell") args.push("-i");
-      else if (request.prompt) {
-        if (program === "agy") args.push(`--prompt-interactive=${request.prompt}`);
-        else args.push("--", request.prompt);
+      else if (initial) {
+        if (program === "agy") args.push(`--prompt-interactive=${initial}`);
+        else args.push("--", initial);
       }
       const size = this.controller(branchId) ?? request;
-      const recoverHistory = !request.prompt && branch.program === program && branch.tipId === branch.forkTurnId;
+      const recoverHistory = !initial && branch.program === program && branch.tipId === branch.forkTurnId;
       const history = program === "shell" ? undefined : new PaneHistory(program,
         active => this.engine.paneTurnActivity(branchId, active),
         capture => {
           void this.engine.recordDialogue(branchId, capture).catch(error => {
             process.stderr.write(`splayd: save turn: ${error.message}\n`);
           });
-        }, () => this.transcripts.flush(branchId), request.prompt, recoverHistory,
-        prompt => { void this.engine.nameFromPrompt(branchId, prompt).catch(() => {}); });
+        }, () => this.transcripts.flush(branchId), initial, recoverHistory,
+        prompt => { void this.engine.nameFromPrompt(branchId, prompt).catch(() => {}); }, context);
       if (request.prompt) void this.engine.nameFromPrompt(branchId, request.prompt).catch(() => {});
       const pane = new Pane(branchId, program, { cols: size.cols, rows: size.rows, cwd, environment, args, executable },
         () => this.schedule(branchId), () => this.publishInfo(branchId), async () => {
@@ -100,6 +113,7 @@ export class Panes {
           this.engine.endPane(branchId);
           if (!this.closing) void this.engine.capture(branchId, false).catch(() => {});
         }, history);
+      if (tip) pane.info.forkContext = { depth: tip.depth, carried: !!context };
       if (history && program !== "shell") this.transcripts.track({
         id: branchId, program, cwd, codexHome: environment.CODEX_HOME,
         claudeHome: environment.CLAUDE_CONFIG_DIR, agyHome: environment.ANTIGRAVITY_CLI_HOME,

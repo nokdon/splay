@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
+import type { ForkContext } from "./agents/fork-context";
 import { paneStyle, sliceCells } from "./cells";
 import { cellWidth } from "./text";
 import type { NativeWatch } from "./native-turn-worker";
@@ -69,6 +70,7 @@ interface Draft {
   key: string;
   native: boolean;
   prompt: string;
+  archivePrompt: string | null;
   at: number;
   parts: Set<string>;
   terminalReply?: string;
@@ -98,6 +100,8 @@ export class PaneHistory {
   private timer?: NodeJS.Timeout;
   private release?: NodeJS.Timeout;
   private finished = false;
+  private waitingForHandoff: boolean;
+  private handoffComplete = false;
   private screen?: () => TerminalLine[];
 
   constructor(
@@ -108,8 +112,10 @@ export class PaneHistory {
     initial?: string,
     private readonly recover = false,
     private readonly onPrompt?: (prompt: string) => void,
+    private readonly handoff?: Pick<ForkContext, "marker" | "request">,
   ) {
-    if (initial) this.submit();
+    this.waitingForHandoff = !!handoff;
+    if (initial) this.expectPrompt();
   }
 
   get observing(): boolean {
@@ -121,6 +127,11 @@ export class PaneHistory {
   }
 
   submit(): void {
+    this.waitingForHandoff = false;
+    this.expectPrompt();
+  }
+
+  private expectPrompt(): void {
     if (this.finished) return;
     this.expected = Date.now() + 1800;
     this.busy(true);
@@ -130,11 +141,21 @@ export class PaneHistory {
     }, 1850).unref();
   }
 
+  private isHandoff(prompt: string): boolean {
+    return !!this.handoff && prompt.trimStart().startsWith(this.handoff.marker);
+  }
+
+  private promptKey(prompt: string): string {
+    return this.isHandoff(prompt) ? this.handoff!.marker : comparable(prompt);
+  }
+
   private begin(key: string, value: string, at: number, native: boolean, recovered = false): void {
     this.finishTurn();
-    this.draft = { key, prompt: value, at, native, parts: new Set(), recovered };
+    this.waitingForHandoff = false;
+    const archivePrompt = this.isHandoff(value) ? this.handoff!.request ?? null : value;
+    this.draft = { key, prompt: value, archivePrompt, at, native, parts: new Set(), recovered };
     this.busy(true);
-    this.onPrompt?.(value);
+    if (archivePrompt !== null) this.onPrompt?.(archivePrompt);
   }
 
   private append(text: string): void {
@@ -151,12 +172,16 @@ export class PaneHistory {
         if (recovered && (!this.recover || this.startedLive)) { this.invalidNative = true; continue; }
         if (!recovered) this.startedLive = true;
         if (this.draft?.key === event.key) continue;
-        if (this.seen.has(event.key)) { this.invalidNative = true; continue; }
-        if (this.draft && !this.draft.native && comparable(this.draft.prompt) === comparable(event.text)) {
+        if (this.seen.has(event.key) || (this.handoffComplete && this.isHandoff(event.text))) {
+          this.invalidNative = true;
+          continue;
+        }
+        const promptKey = this.promptKey(event.text);
+        if (this.draft && (!this.draft.native || this.isHandoff(event.text)) && this.promptKey(this.draft.prompt) === promptKey) {
           this.draft.key = event.key;
           this.draft.native = true;
         } else if (this.fallback && Math.abs((event.at || Date.now()) - this.fallback.at) < 4000 &&
-                   comparable(event.text) === this.fallback.prompt) {
+                   promptKey === this.fallback.prompt) {
           this.seen.add(event.key);
           this.fallback = undefined;
           this.invalidNative = true;
@@ -180,7 +205,9 @@ export class PaneHistory {
       let prompt = match[1].trim();
       let from = i + 1;
       while (lines[from]?.wrapped) prompt += lines[from++].text.trimEnd();
-      if (this.draft && comparable(prompt) !== comparable(this.draft.prompt)) continue;
+      const handoff = this.isHandoff(prompt);
+      if (handoff ? this.handoffComplete : this.waitingForHandoff) continue;
+      if (this.draft && this.promptKey(prompt) !== this.promptKey(this.draft.prompt)) continue;
       const response: string[] = [];
       const styled: StyledLine[] = [];
       let ready = false;
@@ -245,7 +272,8 @@ export class PaneHistory {
     this.draft = undefined;
     this.expected = 0;
     this.seen.add(draft.key);
-    if (!draft.native) this.fallback = { prompt: comparable(draft.prompt), at: draft.at };
+    if (this.isHandoff(draft.prompt)) this.handoffComplete = true;
+    if (!draft.native) this.fallback = { prompt: this.promptKey(draft.prompt), at: draft.at };
     const pieces: string[] = [];
     let length = 0;
     for (const part of draft.parts) {
@@ -253,8 +281,10 @@ export class PaneHistory {
       pieces.push(part.slice(0, limit - length));
       length += part.length + 2;
     }
-    this.store({ agent: this.agent, key: draft.key, prompt: draft.prompt, recovered: draft.recovered, rendered: draft.rendered,
-      at: draft.at, reply: pieces.join("\n\n") || draft.terminalReply?.slice(0, limit) || "" });
+    if (draft.archivePrompt !== null) {
+      this.store({ agent: this.agent, key: draft.key, prompt: draft.archivePrompt, recovered: draft.recovered, rendered: draft.rendered,
+        at: draft.at, reply: pieces.join("\n\n") || draft.terminalReply?.slice(0, limit) || "" });
+    }
     this.busy(false);
   }
 
