@@ -9,10 +9,12 @@ Requires Node.js 22.13 or later, Git, and the Linux `cp` and `stty` utilities.
 ```sh
 npm ci --ignore-scripts
 npm run build
-node dist/splay.js /path/to/your/repo
+npm link
+cd /path/to/your/repo
+splay
 ```
 
-The client starts `splayd` automatically. Pass `--task NAME` to open a separate task in the same repository. To edit the active managed worktree from another shell, run `node dist/splay.js --worktree /path/to/your/repo` with the same task name.
+The client uses the current directory by default and starts `splayd` automatically. Pass a repo path to open it from elsewhere, or `--task NAME` to open a separate task. Run `splay --worktree` from the attached repo with the same task name to get the active managed worktree path.
 
 | Key | Action |
 |---|---|
@@ -26,7 +28,7 @@ The client starts `splayd` automatically. Pass `--task NAME` to open a separate 
 | `v` | Toggle the current turn's tool log when available |
 | `q` | Detach |
 
-`node dist/splay.js --shutdown` explicitly shuts down the daemon. Closing or detaching the TUI leaves daemon-owned runs active.
+`splay --shutdown` explicitly shuts down the daemon. Closing or detaching the TUI leaves daemon-owned runs active.
 
 Managed worktrees stay on the attached repository's mount. Splay tries copy-on-write hydration of portable dependencies and skips unsupported clones. Set `SPLAY_HYDRATE=copy` when starting the daemon to opt into independent copies. Create path-bound Python virtual environments in the managed worktree. Checkpoint refs live under `refs/splay/` and are visible in `git log --all`.
 

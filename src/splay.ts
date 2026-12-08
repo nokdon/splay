@@ -19,7 +19,8 @@ async function main(): Promise<void> {
        splay --worktree [--task NAME] [REPOSITORY]
        splay --shutdown
 
-Open the Splay terminal UI. Edit files in the managed worktree and press
+Open the Splay terminal UI. REPOSITORY defaults to the current directory.
+Edit files in the managed worktree and press
 s to record a checkpoint, b to fork, Tab to switch tasks, or q to detach.
 `);
     return;
