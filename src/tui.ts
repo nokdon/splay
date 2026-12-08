@@ -199,7 +199,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   let treeAt = 0;
   let treeSize = 0;
   let hit: Hit[] = [];
-  let loading = false;
+  let refreshing: Promise<void> | undefined;
   let dirty = false;
   let pending = false;
   let finish!: () => void;
@@ -349,10 +349,9 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     prefer = undefined;
   }
 
-  async function reload(): Promise<void> {
-    if (loading) { dirty = true; return; }
-    loading = true;
-    try {
+  function reload(): Promise<void> {
+    if (refreshing) { dirty = true; return refreshing; }
+    refreshing = (async () => {
       do {
         dirty = false;
         const fresh = await client.call("snapshot", { metadata: true });
@@ -363,9 +362,8 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
         syncFocus();
         schedule();
       } while (dirty);
-    } finally {
-      loading = false;
-    }
+    })().finally(() => { refreshing = undefined; });
+    return refreshing;
   }
 
   function activeTab(): Branch[] {
@@ -421,8 +419,17 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
 
   function stepHistory(delta: -1 | 1): void {
     if (drawer) { stepCheckpoint(delta); return; }
+    if (history) { moveHistory(delta); return; }
+    if (delta > 0) return;
+    const branch = nav.branch.id;
+    // The daemon can commit the just-finished turn before its revision reaches the TUI.
+    void reload().then(() => {
+      if (!stopped && !drawer && !overlay && nav.branch.id === branch) moveHistory(delta);
+    }).catch(error => notice(errorMessage(error)));
+  }
+
+  function moveHistory(delta: -1 | 1): void {
     const trail = historyTrail();
-    if (!history && delta > 0) return;
     const index = history ? trail.findIndex(turn => turn.id === nav.turn.id) : trail.length;
     const next = index + delta;
     if (next >= trail.length) { returnLive(); return; }
