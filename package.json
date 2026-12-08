@@ -1,0 +1,26 @@
+{
+  "name": "splay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A terminal cockpit for Git worktrees and coding-agent turns",
+  "engines": { "node": ">=22.13" },
+  "bin": {
+    "splay": "dist/splay.js",
+    "splayd": "dist/splayd.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "splay": "node dist/splay.js",
+    "test": "node --test --test-concurrency=1 test/*.test.cjs",
+    "test:tty": "python3 test/pty.py",
+    "bench": "python3 test/pty.py --benchmark"
+  },
+  "dependencies": {
+    "prismjs": "1.30.0",
+    "terminal-kit": "3.1.4"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.1",
+    "typescript": "5.9.3"
+  }
+}

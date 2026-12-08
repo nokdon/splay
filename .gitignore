@@ -1,0 +1,5 @@
+/node_modules/
+/dist/
+/.splay-test-*/
+/.splay-bench-*/
+/test/__pycache__/
