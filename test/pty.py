@@ -143,7 +143,12 @@ class Pty:
     def next_output(self, seconds):
         if not select.select([self.master], [], [], max(0, seconds))[0]:
             return None
-        data = os.read(self.master, 65536)
+        data = bytearray(os.read(self.master, 65536))
+        while len(data) < 65536 and select.select([self.master], [], [], 0)[0]:
+            chunk = os.read(self.master, 65536 - len(data))
+            if not chunk:
+                break
+            data.extend(chunk)
         timestamp = time.perf_counter_ns()
         self.output.extend(data)
         if self.support_sync and not self.replied and QUERY in self.output:

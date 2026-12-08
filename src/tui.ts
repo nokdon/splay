@@ -208,6 +208,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   let treeSize = 0;
   let hit: Hit[] = [];
   let sidebarCache: { key: string; rows: CellRun[][]; hit: Hit[] } | undefined;
+  let paintedTurn: { region: string; key: string } | undefined;
   let paneInfoRevision = 0;
   let revision = snapshot.revision;
   let refreshing: Promise<void> | undefined;
@@ -654,7 +655,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     return out;
   }
 
-  function historyRows(count: number, width: number): CellRun[][] {
+  function historyRows(count: number, width: number, waitForPage: boolean): CellRun[][] | undefined {
     const turn = nav.turn;
     const trail = historyTrail();
     const index = trail.findIndex(item => item.id === turn.id);
@@ -689,6 +690,14 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     if (reply) pager.request(reply, from, Math.min(room + 5, Math.max(0, (replyCount ?? Infinity) - from)));
     if (canShowDiff && (replyCount ?? 0) + divider < from + room + 5) {
       pager.request(diff, Math.max(0, from - (replyCount ?? 0) - divider), room + 5);
+    }
+    if (waitForPage) {
+      const needsReply = reply && (replyCount === undefined || (from < replyCount && !pager.line(reply, from)));
+      const diffAt = (replyCount ?? 0) + divider;
+      const diffOffset = Math.max(0, from - diffAt);
+      const needsDiff = canShowDiff && diffAt < from + room &&
+        (diffCount === undefined || (diffOffset < diffCount && !pager.line(diff, diffOffset)));
+      if (needsReply || needsDiff) return;
     }
 
     // Warm the next pages in the direction of travel after the active document is readable.
@@ -725,7 +734,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     return [...headers, ...body, fit([...footer, cells(liveHint, warmFg + ";" + panelBg)], width, barStyle)].slice(0, count);
   }
 
-  function drawerRows(count: number, width: number, left: number): CellRun[][] {
+  function drawerRows(count: number, width: number, left: number, waitForPage: boolean): CellRun[][] | undefined {
     const trail = nav.trail();
     const doc = document();
     const total = pager.total(doc);
@@ -746,6 +755,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     const rows = Math.max(0, count - headers - 1);
     if (!conflict) {
       pager.request(doc, offset, rows + 8);
+      if (waitForPage && (total === undefined || (offset < total && !pager.line(doc, offset)))) return;
       if (!alternate && total !== undefined) {
         const neighbor = drawerDirection < 0 ? (turn: Turn) => nav.previous(turn) : (turn: Turn) => nav.next(turn);
         let upcoming = neighbor(nav.turn);
@@ -865,6 +875,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   function draw(): void {
     const { width, height, left, cols, rows } = geometry();
     const paneWidth = width - left;
+    const previousHit = hit;
     hit = [];
     const branch = nav.hasSpace ? nav.branch : undefined;
     const sidebarKey = `${height}:${left}:${revision}:${paneInfoRevision}:${spinner}:${nav.state.workspaceId}:${branch?.id}`;
@@ -878,9 +889,16 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     const frame = cached?.cols === cols && cached.rows === rows ? cached : undefined;
     const info = branch ? infos.get(branch.id) : undefined;
     treeSize = 0;
-    const body = drawer ? drawerRows(height - 1, paneWidth, left)
-      : history ? historyRows(height - 1, paneWidth)
+    const turnKey = drawer ? document().key : history ? historyScrollKey() : undefined;
+    const region = `${width}:${height}:${left}:${drawer ? "drawer" : "history"}`;
+    const waitForPage = !!turnKey && !overlay && !alternate && !brief && paintedTurn?.region === region && paintedTurn.key !== turnKey;
+    const body = drawer ? drawerRows(height - 1, paneWidth, left, waitForPage)
+      : history ? historyRows(height - 1, paneWidth, waitForPage)
       : Array.from({ length: height - 1 }, (_, y) => fit(frame?.screen[y] ?? [], paneWidth));
+    if (!body) {
+      hit = previousHit;
+      return;
+    }
     if (!drawer && !history && !frame && body.length) {
       const message = !branch ? "Attach a repository to start a space" : failed.get(branch.id) ?? (branch.path
         ? cached ? "Resizing terminal…" : `Opening ${info?.program ?? branch.program ?? "terminal"}…`
@@ -896,7 +914,9 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     overlayRows(screen, width);
     const cursor = !drawer && !history && !overlay && frame?.cursor && frame.cursor.x < paneWidth && frame.cursor.y < height - 1
       ? { x: left + frame.cursor.x, y: frame.cursor.y + 1, shape: frame.cursor.shape } : null;
-    terminal.paint(screen, cursor, !drawer && !history && !overlay && !!frame?.mouseMotion);
+    if (terminal.paint(screen, cursor, !drawer && !history && !overlay && !!frame?.mouseMotion)) {
+      paintedTurn = turnKey && !overlay && !alternate ? { region, key: turnKey } : undefined;
+    }
     tickSpinner();
   }
 

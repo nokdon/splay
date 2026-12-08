@@ -136,8 +136,8 @@ export class TerminalScreen {
     process.stdout.write(`${esc}]52;c;${bytes.toString("base64")}\x07`);
   }
 
-  paint(rows: CellRun[][], cursor: PaneCursor | null = null, motion = false): void {
-    if (!this.open || process.stdout.writableNeedDrain) return;
+  paint(rows: CellRun[][], cursor: PaneCursor | null = null, motion = false): boolean {
+    if (!this.open || process.stdout.writableNeedDrain) return false;
     const { width, height } = this.dimensions();
     let output = "";
     let paintX = -1;
@@ -202,6 +202,7 @@ export class TerminalScreen {
       process.stdout.write(this.synchronized ? syncBegin + output + syncEnd : output);
     }
     this.cursor = cursor;
+    return true;
   }
 
   async leave(): Promise<void> {
