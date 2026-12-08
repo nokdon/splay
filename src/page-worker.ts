@@ -65,6 +65,7 @@ interface ReplyRow {
 
 const indexes = new Map<string, Index>();
 const replies = new Map<string, { bytes: number; rows: ReplyRow[] }>();
+const highlighted = new Map<string, { grammar: object; spans: Span[] }>();
 const blockSize = 64;
 const maxLineBytes = 2048;
 const languages: Record<string, string> = {
@@ -102,10 +103,18 @@ function highlight(text: string, language?: string, fallback?: string): Span[] {
   if (language) {
     try {
       if (!prism.languages[language]) load(language);
-      if (prism.languages[language]) {
-        const spans: Span[] = [];
-        tokens(prism.tokenize(text, prism.languages[language]), spans, fallback);
-        return spans;
+      const grammar = prism.languages[language];
+      if (grammar) {
+        const key = `${language}\0${text}`;
+        let cached = highlighted.get(key);
+        if (cached?.grammar !== grammar) {
+          const spans: Span[] = [];
+          tokens(prism.tokenize(text, grammar), spans);
+          cached = { grammar, spans };
+          highlighted.set(key, cached);
+          if (highlighted.size > 4096) highlighted.delete(highlighted.keys().next().value!);
+        }
+        return fallback ? cached.spans.map(span => span.sgr ? span : { text: span.text, sgr: fallback }) : cached.spans;
       }
     } catch { /* An unknown language still has a readable source view. */ }
   }
@@ -335,13 +344,10 @@ async function page(source: PatchSource, start: number): Promise<Page> {
   }
 }
 
-let queue = Promise.resolve();
-parentPort!.on("message", ({ id, source, start }: { id: number; source: PatchSource; start: number }) => {
-  queue = queue.then(async () => {
-    try {
-      parentPort!.postMessage({ id, page: await page(source, start) });
-    } catch (error) {
-      parentPort!.postMessage({ id, error: error instanceof Error ? error.message : String(error) });
-    }
-  });
+parentPort!.on("message", async ({ source, start }: { source: PatchSource; start: number }) => {
+  try {
+    parentPort!.postMessage({ page: await page(source, start) });
+  } catch (error) {
+    parentPort!.postMessage({ error: error instanceof Error ? error.message : String(error) });
+  }
 });

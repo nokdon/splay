@@ -12,6 +12,13 @@ interface CachedPage {
   at: number;
 }
 
+interface PageRequest {
+  key: string;
+  start: number;
+  source: PatchSource;
+  finish: (page?: Page, error?: string) => void;
+}
+
 export type Document =
   | { kind: "diff"; key: string; turnId: string; path?: string }
   | { kind: "compare"; key: string; from: string; to: string }
@@ -33,18 +40,28 @@ export class Pager {
   private readonly requiredPages = new Set<string>();
   private readonly loading = new Set<string>();
   private readonly failures = new Set<string>();
-  private readonly callbacks = new Map<number, (page?: Page, error?: string) => void>();
+  private readonly waiting: PageRequest[] = [];
+  private active?: PageRequest;
   private readPage?: { key: string; start: number; page?: Page };
-  private nextId = 0;
   private closed = false;
 
   constructor(private readonly client: Client, private readonly ready: (error?: string) => void) {
-    this.worker.on("message", ({ id, page, error }: { id: number; page?: Page; error?: string }) => {
-      const finish = this.callbacks.get(id);
-      this.callbacks.delete(id);
-      finish?.(page, error);
+    this.worker.on("message", ({ page, error }: { page?: Page; error?: string }) => {
+      const request = this.active;
+      this.active = undefined;
+      request?.finish(page, error);
+      this.dispatch();
     });
     this.worker.on("error", error => this.ready(error.message));
+  }
+
+  private dispatch(): void {
+    if (this.closed || this.active || !this.waiting.length) return;
+    // Let the visible page bypass queued readahead after a jump or change of direction.
+    const visible = this.waiting.findIndex(request => this.requiredPages.has(request.key));
+    const [request] = this.waiting.splice(Math.max(0, visible), 1);
+    this.active = request;
+    this.worker.postMessage({ source: request.source, start: request.start });
   }
 
   total(document: Document): number | undefined {
@@ -102,8 +119,7 @@ export class Pager {
       this.loading.add(pageKey);
       void source.then(descriptor => {
         if (this.closed) return;
-        const id = ++this.nextId;
-        this.callbacks.set(id, (page, error) => {
+        const finish: PageRequest["finish"] = (page, error) => {
           this.loading.delete(pageKey);
           const required = this.requiredPages.has(pageKey);
           if (!page) {
@@ -123,8 +139,9 @@ export class Pager {
           this.pages.set(pageKey, { page, at: Date.now() });
           if (this.pages.size > pageCacheSize) this.pages.delete(this.pages.keys().next().value!);
           if (required && (!previous || previous.size !== page.size)) this.ready();
-        });
-        this.worker.postMessage({ id, source: descriptor, start });
+        };
+        this.waiting.push({ key: pageKey, source: descriptor, start, finish });
+        this.dispatch();
       }).catch((error: Error) => {
         this.descriptors.delete(key);
         this.loading.delete(pageKey);
@@ -138,6 +155,7 @@ export class Pager {
 
   close(): void {
     this.closed = true;
+    this.waiting.length = 0;
     void this.worker.terminate();
   }
 }
