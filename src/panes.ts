@@ -86,7 +86,8 @@ export class Panes {
           void this.engine.recordDialogue(branchId, capture).catch(error => {
             process.stderr.write(`splayd: save turn: ${error.message}\n`);
           });
-        }, request.prompt, recoverHistory, prompt => { void this.engine.nameFromPrompt(branchId, prompt).catch(() => {}); });
+        }, () => this.transcripts.flush(branchId), request.prompt, recoverHistory,
+        prompt => { void this.engine.nameFromPrompt(branchId, prompt).catch(() => {}); });
       if (request.prompt) void this.engine.nameFromPrompt(branchId, request.prompt).catch(() => {});
       const pane = new Pane(branchId, program, { cols: size.cols, rows: size.rows, cwd, environment, args, executable },
         () => this.schedule(branchId), () => this.publishInfo(branchId), async () => {

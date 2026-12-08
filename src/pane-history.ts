@@ -22,14 +22,14 @@ export interface TerminalLine { text: string; wrapped: boolean; runs?: () => Cel
 export class NativeTurnWatch {
   private worker?: Worker;
   private readonly receivers = new Map<string, (events: NativeEvent[]) => void>();
-  private readonly flushed = new Map<string, () => void>();
+  private readonly flushed = new Map<string, { done: Promise<void>; finish: () => void }>();
 
   track(watch: NativeWatch, onEvents: (events: NativeEvent[]) => void): void {
     if (!this.worker) {
       this.worker = new Worker(join(__dirname, "native-turn-worker.js"));
       this.worker.on("message", ({ id, events, flushed }: { id?: string; events?: NativeEvent[]; flushed?: string }) => {
         if (id && events) this.receivers.get(id)?.(events);
-        if (flushed) this.flushed.get(flushed)?.();
+        if (flushed) this.flushed.get(flushed)?.finish();
       });
       this.worker.on("error", error => process.stderr.write(`splayd: native transcript: ${error.message}\n`));
       this.worker.on("exit", () => { this.worker = undefined; });
@@ -45,16 +45,19 @@ export class NativeTurnWatch {
 
   flush(id: string): Promise<void> {
     if (!this.worker || !this.receivers.has(id)) return Promise.resolve();
-    return new Promise(resolve => {
-      const finish = () => {
-        clearTimeout(timeout);
-        this.flushed.delete(id);
-        resolve();
-      };
-      const timeout = setTimeout(finish, 550).unref();
-      this.flushed.set(id, finish);
-      this.worker?.postMessage({ flush: id });
-    });
+    const pending = this.flushed.get(id);
+    if (pending) return pending.done;
+    let resolve!: () => void;
+    const done = new Promise<void>(complete => { resolve = complete; });
+    const finish = () => {
+      clearTimeout(timeout);
+      this.flushed.delete(id);
+      resolve();
+    };
+    const timeout = setTimeout(finish, 550).unref();
+    this.flushed.set(id, { done, finish });
+    this.worker.postMessage({ flush: id });
+    return done;
   }
 
   async close(): Promise<void> {
@@ -101,6 +104,7 @@ export class PaneHistory {
     private readonly agent: AgentName,
     private readonly busy: (active: boolean) => void,
     private readonly store: (capture: DialogueCapture) => void,
+    private readonly refreshNative: () => Promise<void>,
     initial?: string,
     private readonly recover = false,
     private readonly onPrompt?: (prompt: string) => void,
@@ -215,12 +219,18 @@ export class PaneHistory {
       if (captureStyles) {
         draft.rendered = styled.filter(row => row.cells.some(run => run[2] && run[2] !== paneStyle));
       }
-      if (draft.terminalReply !== reply || !ready || busy) clearTimeout(this.timer);
+      if (draft.terminalReply !== reply || !ready || busy) {
+        clearTimeout(this.timer);
+        this.timer = undefined;
+      }
       draft.terminalReply = reply;
       if (!captureStyles && !busy && ready) {
         clearTimeout(this.timer);
-        this.timer = setTimeout(() => {
-          if (this.draft === draft) this.finishTurn();
+        const timer = this.timer = setTimeout(() => {
+          // A new transcript can appear between the worker's discovery polls.
+          void this.refreshNative().then(() => {
+            if (this.draft === draft && this.timer === timer) this.finishTurn();
+          });
         }, 520).unref();
       }
       return;
