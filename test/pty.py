@@ -236,8 +236,8 @@ class Pty:
         os.close(self.slave)
 
 
-def command(env, *args):
-    return subprocess.check_output(args, cwd=ROOT, env=env, text=True, timeout=30)
+def command(env, *args, timeout=30):
+    return subprocess.check_output(args, cwd=ROOT, env=env, text=True, timeout=timeout)
 
 
 def rpc(env, method, params=None):
@@ -801,7 +801,7 @@ def test_activation(env, folder, shell_job):
     reopened = terminal(env, repo)
     try:
         reopened.wait(lambda text: "Native codex" in text and "● LIVE" in text)
-        until(lambda: task_tip(env, repo)["depth"] == 1)
+        until(lambda: task_tip(env, repo)["depth"] == 1, timeout=15)
         reopened.press(CTRL_UP, has("Archived codex answer to earlier question"))
         reopened.recover()
     finally:
@@ -947,7 +947,8 @@ def main():
             if args.live:
                 live(env, folder, args.live)
             else:
-                info = json.loads(command(env, "node", str(ROOT / "test/fixture.cjs"), folder, state, mode))
+                info = json.loads(command(env, "node", str(ROOT / "test/fixture.cjs"), folder, state, mode,
+                                          timeout=90 if args.benchmark else 30))
                 command(dict(env, PATH="/usr/bin:/bin", NO_COLOR="1", FORCE_COLOR="0", LC_ALL="C"),
                         shutil.which("node"), str(SPLAY), "--worktree", info["repos"][0]["directory"])
                 if args.benchmark:

@@ -208,7 +208,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   let treeAt = 0;
   let treeSize = 0;
   let hit: Hit[] = [];
-  let sidebarCache: { key: string; rows: CellRun[][]; hit: Hit[] } | undefined;
+  const sidebars = new Map<string, { rows: CellRun[][]; hit: Hit[] }>();
   let paintedTurn: { region: string; key: string } | undefined;
   let paneInfoRevision = 0;
   let revision = snapshot.revision;
@@ -886,11 +886,14 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     hit = [];
     const branch = nav.hasSpace ? nav.branch : undefined;
     const sidebarKey = `${height}:${left}:${revision}:${paneInfoRevision}:${spinner}:${nav.state.workspaceId}:${branch?.id}`;
-    if (sidebarCache?.key !== sidebarKey) {
+    let cachedSidebar = sidebars.get(sidebarKey);
+    if (!cachedSidebar) {
       const sidebar = sidebarRows(height, left);
-      sidebarCache = { key: sidebarKey, rows: sidebar, hit: hit.slice() };
-    } else hit.push(...sidebarCache.hit);
-    const side = sidebarCache.rows;
+      cachedSidebar = { rows: sidebar, hit: hit.slice() };
+      sidebars.set(sidebarKey, cachedSidebar);
+      if (sidebars.size > 8) sidebars.delete(sidebars.keys().next().value!);
+    } else hit.push(...cachedSidebar.hit);
+    const side = cachedSidebar.rows;
     const top = topRow(paneWidth, left);
     const cached = branch ? frames.get(branch.id) : undefined;
     const frame = cached?.cols === cols && cached.rows === rows ? cached : undefined;
@@ -923,7 +926,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       ? { x: left + frame.cursor.x, y: frame.cursor.y + 1, shape: frame.cursor.shape } : null;
     if (terminal.paint(screen, cursor, !drawer && !history && !overlay && !!frame?.mouseMotion)) {
       paintedTurn = turnKey && !overlay && !alternate ? { region, key: turnKey } : undefined;
-    }
+    } else hit = previousHit;
     tickSpinner();
   }
 
@@ -991,6 +994,9 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       ["Browse turns", "Alt+↑↓ / Ctrl+↑↓"], ["Switch branches", "Alt+←→ / Ctrl+←→"],
       ["Cycle spaces", "Ctrl+Shift+↑↓"], ["Jump to a space", "Alt+1…9"],
       ["Browse turns with the mouse", "Alt+wheel"], ["Space or branch actions", "Right-click a row"],
+      ["Scroll a turn or diff", "PgUp/PgDn / wheel"], ["Scroll a turn one line", "↑↓ / j/k"],
+      ["Browse checkpoints in the drawer", "↑↓ / j/k"], ["Browse turns and branches in history", "Shift+arrows"],
+      ["Fork at a past turn", "b in history / f in drawer"], ["Save a manual checkpoint", "c in drawer"],
       ["Copy code or reply in history", "y"], ["Code-only scrub in history", "c"],
       ["Compare branches in the drawer", "d"], ["Apply / Export in the drawer", "m / e"],
       ["Return to the interactive terminal", "Esc"],
