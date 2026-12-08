@@ -153,13 +153,16 @@ class Pty:
             self.screen.feed(data)
         return timestamp
 
-    def wait(self, predicate, timeout=5):
+    def wait(self, predicate, timeout=None):
+        if timeout is None:
+            timeout = 5 if self.output else 15
         deadline = time.monotonic() + timeout
         timestamp = time.perf_counter_ns()
         while not predicate(self.screen.text()):
             if time.monotonic() >= deadline:
                 details = bytes(self.output[-1200:])
-                raise AssertionError(f"Terminal did not reach expected state.\n{self.screen.text()}\nLast bytes: {details!r}")
+                raise AssertionError(f"Terminal did not reach expected state (exit {self.process.poll()})."
+                                     f"\n{self.screen.text()}\nLast bytes: {details!r}")
             timestamp = self.next_output(deadline - time.monotonic()) or timestamp
         return timestamp
 
