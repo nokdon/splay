@@ -180,9 +180,12 @@ function openNativeLog() {
     mkdirSync(dirname(nativePath), { recursive: true });
     const { DatabaseSync } = require("node:sqlite");
     const db = new DatabaseSync(join(root, "state_5.sqlite"));
-    db.exec("CREATE TABLE IF NOT EXISTS threads (id TEXT, cwd TEXT, source TEXT, archived INTEGER, rollout_path TEXT, updated_at INTEGER)");
-    db.prepare("INSERT INTO threads VALUES (?, ?, 'cli', 0, ?, ?)").run(sessionId, cwd, nativePath, Date.now());
-    db.close();
+    try {
+      // The daemon may be discovering another pane through the same fixture index.
+      db.exec("PRAGMA busy_timeout = 2500");
+      db.exec("CREATE TABLE IF NOT EXISTS threads (id TEXT, cwd TEXT, source TEXT, archived INTEGER, rollout_path TEXT, updated_at INTEGER)");
+      db.prepare("INSERT INTO threads VALUES (?, ?, 'cli', 0, ?, ?)").run(sessionId, cwd, nativePath, Date.now());
+    } finally { db.close(); }
     writeEvents([{ type: "session_meta", timestamp: new Date().toISOString(),
       payload: { id: sessionId, cwd, source: "vscode", originator: "codex-tui", cli_version: "0.174.0" } }]);
   } else if (agent === "claude") {
