@@ -22,8 +22,8 @@ async function fixture(t, reply, prompt = "Explain this") {
   });
   const render = async (options = {}) => {
     const result = once(worker, "message");
-    worker.postMessage({ source: { path, kind: "reply", width: 72, ...options }, start: 0 });
-    const [message] = await result;
+    worker.postMessage([{ source: { path, kind: "reply", width: 72, ...options }, start: 0 }]);
+    const [[message]] = await result;
     assert.ok(message.page, message.error);
     return message.page.rows;
   };

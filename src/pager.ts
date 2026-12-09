@@ -1,6 +1,6 @@
 import { Worker } from "node:worker_threads";
 import { join } from "node:path";
-import type { Page, RenderLine } from "./page-worker";
+import type { Page, PageJob, PageResult, RenderLine } from "./page-worker";
 import { pageSize, type PatchSource, type Turn } from "./types";
 import type { Client } from "./wire";
 
@@ -12,10 +12,8 @@ interface CachedPage {
   cost: number;
 }
 
-interface PageRequest {
+interface PageRequest extends PageJob {
   key: string;
-  start: number;
-  source: PatchSource;
   finish: (page?: Page, error?: string) => void;
 }
 
@@ -43,22 +41,32 @@ export class Pager {
   private readonly loading = new Set<string>();
   private readonly failures = new Set<string>();
   private readonly waiting: PageRequest[] = [];
-  private active?: PageRequest;
+  private active: PageRequest[] = [];
+  private dispatchQueued = false;
   private readPage?: { key: string; start: number; page?: Page };
   private closed = false;
 
   constructor(private readonly client: Client, private readonly ready: (error?: string) => void) {
-    this.worker.on("message", ({ page, error }: { page?: Page; error?: string }) => {
-      const request = this.active;
-      this.active = undefined;
-      request?.finish(page, error);
+    this.worker.on("message", (results: PageResult[]) => {
+      const active = this.active;
+      this.active = [];
+      for (const [index, result] of results.entries()) active[index].finish(result.page, result.error);
       this.dispatch();
     });
     this.worker.on("error", error => this.ready(error.message));
   }
 
+  private queueDispatch(): void {
+    if (this.closed || this.active.length || this.dispatchQueued) return;
+    this.dispatchQueued = true;
+    queueMicrotask(() => {
+      this.dispatchQueued = false;
+      this.dispatch();
+    });
+  }
+
   private dispatch(): void {
-    if (this.closed || this.active || !this.waiting.length) return;
+    if (this.closed || this.active.length || !this.waiting.length) return;
     for (let index = this.waiting.length - 1; index >= 0; index--) {
       const { key } = this.waiting[index];
       if (this.wantedPages.has(key)) continue;
@@ -66,11 +74,14 @@ export class Pager {
       this.loading.delete(key);
     }
     if (!this.waiting.length) return;
-    // Let the visible page bypass queued readahead after a jump or change of direction.
-    const visible = this.waiting.findIndex(request => this.requiredPages.has(request.key));
-    const [request] = this.waiting.splice(Math.max(0, visible), 1);
-    this.active = request;
-    this.worker.postMessage({ source: request.source, start: request.start });
+    // A reply and its inline diff can share a worker round trip. Keep visible work
+    // ahead of readahead, and bound a speculative batch to two pages.
+    const required = (request: PageRequest) => this.requiredPages.has(request.key);
+    const first = this.waiting.findIndex(required);
+    this.active = this.waiting.splice(Math.max(0, first), 1);
+    const second = first < 0 ? 0 : this.waiting.findIndex(required);
+    if (second >= 0) this.active.push(...this.waiting.splice(second, 1));
+    this.worker.postMessage(this.active.map(({ source, start }) => ({ source, start })));
   }
 
   total(document: Document): number | undefined {
@@ -164,7 +175,7 @@ export class Pager {
           if (required && (!previous || previous.page.size !== page.size)) this.ready();
         };
         this.waiting.push({ key: pageKey, source: descriptor, start, finish });
-        this.dispatch();
+        this.queueDispatch();
       }).catch((error: Error) => {
         this.descriptors.delete(key);
         this.loading.delete(pageKey);

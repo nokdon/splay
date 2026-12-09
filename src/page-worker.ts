@@ -37,6 +37,13 @@ export interface Page {
   size: number;
 }
 
+export interface PageJob {
+  source: PatchSource;
+  start: number;
+}
+
+export type PageResult = { page: Page; error?: never } | { error: string; page?: never };
+
 interface DiffLine {
   tone?: Tone;
   old?: number;
@@ -373,10 +380,11 @@ async function page(source: PatchSource, start: number): Promise<Page> {
   }
 }
 
-parentPort!.on("message", async ({ source, start }: { source: PatchSource; start: number }) => {
-  try {
-    parentPort!.postMessage({ page: await page(source, start) });
-  } catch (error) {
-    parentPort!.postMessage({ error: error instanceof Error ? error.message : String(error) });
+parentPort!.on("message", async (jobs: PageJob[]) => {
+  const results: PageResult[] = [];
+  for (const { source, start } of jobs) {
+    try { results.push({ page: await page(source, start) }); }
+    catch (error) { results.push({ error: error instanceof Error ? error.message : String(error) }); }
   }
+  parentPort!.postMessage(results);
 });
