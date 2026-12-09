@@ -821,8 +821,8 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     // While the off-screen diff is unpaged, the reader can already scroll
     // through the known reply and reach the divider to request the diff.
     historyLastOffset = replyCount === undefined ? undefined
-      : Math.max(0, replyCount + divider + (diffCount ?? 1) - room);
-    const from = diffCount === undefined ? requested : Math.min(historyLastOffset ?? requested, requested);
+      : Math.max(diffCount === undefined ? requested : 0, replyCount + divider + (diffCount ?? 1) - room);
+    const from = Math.min(historyLastOffset ?? requested, requested);
     if (reply) pager.request(reply, from, Math.min(room, Math.max(0, (replyCount ?? Infinity) - from)));
     const diffStart = (replyCount ?? 0) + divider;
     if (canShowDiff && diffStart < from + room) {
