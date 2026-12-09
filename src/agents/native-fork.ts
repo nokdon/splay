@@ -100,7 +100,7 @@ export async function seedCodex(executable: string, env: NodeJS.ProcessEnv, cwd:
     }
     await request("thread/inject_items", { threadId: thread.id, items: exchanges.flatMap(({ prompt, reply }) => [
       { type: "message", role: "user", content: [{ type: "input_text", text: prompt }] },
-      { type: "message", role: "assistant", content: [{ type: "output_text", text: reply }] },
+      ...(reply ? [{ type: "message", role: "assistant", content: [{ type: "output_text", text: reply }] }] : []),
     ]) });
     return { agent: "codex" as const, id: thread.id, path: thread.path, cwd, home };
   });

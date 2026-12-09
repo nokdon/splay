@@ -96,6 +96,32 @@ export interface NativeBoundary {
   transcriptDigest?: string;
 }
 
+export type DialogueStatus = "complete" | "interrupted" | "failed" | "truncated" | "missing-reply" | "unverified";
+
+export interface DialogueSource {
+  session: NativeSession;
+  key: string;
+  turnId?: string;
+}
+
+export interface ContextGap {
+  depth: number;
+  agent: AgentName;
+  reason: Exclude<DialogueStatus, "complete"> | "missing-archive" | "corrupt" | "ambiguous";
+  retained: "none" | "prompt" | "partial";
+}
+
+export const contextGapReasons: Record<ContextGap["reason"], string> = {
+  "missing-archive": "Archive missing", "missing-reply": "No reply was recorded", corrupt: "Corrupted archive or transcript",
+  ambiguous: "Multiple transcript matches", interrupted: "Turn ended before completion", failed: "Agent request failed",
+  truncated: "Reply truncated", unverified: "Reply completeness unverified",
+};
+
+export interface ContextReview {
+  approval: string;
+  gaps: ContextGap[];
+}
+
 export interface AgentSession {
   agent: AgentName;
   transport: AgentTransport;
@@ -175,7 +201,7 @@ export interface Turn {
   logPath: string | null;
   diffPath?: string;
   agent?: AgentTurn;
-  dialogue?: { agent: AgentName; path: string; at: number };
+  dialogue?: { agent: AgentName; path: string; at: number; source?: DialogueSource };
   native?: NativeBoundary;
   codeUnverified?: boolean;
   changes?: DiffStat;
@@ -255,7 +281,8 @@ export interface RequestMap {
   snapshotIfChanged: { params: { revision: number }; result: Snapshot | null };
   fork: { params: { turnId: string; branchId: string; name?: string }; result: Branch };
   forkNative: { params: { turnId: string; branchId: string; name?: string }; result: Branch };
-  forkWithContext: { params: { turnId: string; branchId: string; agent: AgentName; name?: string }; result: Branch };
+  forkWithContext: { params: { turnId: string; branchId: string; agent: AgentName; name?: string; approval?: string };
+    result: Branch | ContextReview };
   forkCapability: { params: { turnId: string; branchId?: string }; result: { agent?: AgentName; reason?: string } };
   rename: { params: { branchId: string; name: string }; result: Branch };
   renameSpace: { params: { workspaceId: string; name: string }; result: Workspace };

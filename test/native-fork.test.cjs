@@ -3,8 +3,11 @@ const { randomUUID } = require("node:crypto");
 const { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { dirname, join } = require("node:path");
+const { DatabaseSync } = require("node:sqlite");
 const { test } = require("node:test");
+const { pathToFileURL } = require("node:url");
 const { checkClaudeResume, nativeFork, sessionFile } = require("../dist/agents/native-fork");
+const { NativeRecovery } = require("../dist/agents/native-recovery");
 const { checkpointContext, quotedContext } = require("../dist/agents/recorded-context");
 const { NativeTurnWatch, PaneHistory } = require("../dist/pane-history");
 
@@ -70,21 +73,102 @@ test("context transfer reads complete recorded Q&A through its selected checkpoi
   t.after(() => rm(root, { force: true, recursive: true }));
   const base = { id: "root", workspaceId: "space", parentId: null, depth: 0 };
   const long = "Long earlier answer. ".repeat(9000);
-  const first = { ...base, id: "first", depth: 1, parentId: base.id, dialogue: { path: join(root, "first.json") } };
-  const later = { ...base, id: "later", depth: 2, parentId: first.id, dialogue: { path: join(root, "later.json") } };
-  await writeFile(first.dialogue.path, JSON.stringify({ prompt: "EARLY", reply: long }));
-  await writeFile(later.dialogue.path, JSON.stringify({ prompt: "LATER", reply: "Future answer" }));
+  const first = { ...base, id: "first", depth: 1, parentId: base.id, dialogue: { agent: "codex", path: join(root, "first.json") } };
+  const later = { ...base, id: "later", depth: 2, parentId: first.id, dialogue: { agent: "codex", path: join(root, "later.json") } };
+  await writeFile(first.dialogue.path, JSON.stringify({ prompt: "EARLY", reply: long, incomplete: false }));
+  await writeFile(later.dialogue.path, JSON.stringify({ prompt: "LATER", reply: "Future answer", incomplete: false }));
   const byId = new Map([base, first, later].map(turn => [turn.id, turn]));
   const saved = await checkpointContext(first, id => byId.get(id));
-  assert.deepEqual(saved, [{ depth: 1, prompt: "EARLY", reply: long }]);
-  assert.ok(quotedContext(saved).includes(long));
-  assert.doesNotMatch(quotedContext(saved), /LATER/);
-  await writeFile(first.dialogue.path, JSON.stringify({ prompt: "EARLY", reply: "Short preview", incomplete: true }));
-  await assert.rejects(checkpointContext(later, id => byId.get(id)), /Z1.*reply is incomplete/);
+  assert.deepEqual(saved, { exchanges: [{ depth: 1, prompt: "EARLY", reply: long }], gaps: [] });
+  assert.ok(quotedContext(saved.exchanges).includes(long));
+  assert.doesNotMatch(quotedContext(saved.exchanges), /LATER/);
+  await writeFile(first.dialogue.path, JSON.stringify({ prompt: "EARLY", reply: "Short preview", status: "truncated" }));
+  assert.deepEqual((await checkpointContext(later, id => byId.get(id))).gaps,
+    [{ depth: 1, agent: "codex", reason: "truncated", retained: "partial" }]);
+  await writeFile(first.dialogue.path, JSON.stringify({ prompt: "EARLY", reply: "" }));
+  const missing = await checkpointContext(later, id => byId.get(id));
+  assert.deepEqual(missing.gaps, [{ depth: 1, agent: "codex", reason: "missing-reply", retained: "prompt" }]);
+  assert.doesNotMatch(quotedContext(missing.exchanges), /Z1 Assistant/);
+  await writeFile(first.dialogue.path, "{invalid");
+  assert.equal((await checkpointContext(later, id => byId.get(id))).gaps[0].reason, "corrupt");
   await rm(first.dialogue.path);
-  await assert.rejects(checkpointContext(later, id => byId.get(id)), /Z1.*archive is unavailable/);
-  const legacy = { ...first, dialogue: undefined, agent: { prompt: "EARLY", reply: "Preview only", outcome: "completed" } };
-  await assert.rejects(checkpointContext(legacy, id => byId.get(id)), /Z1.*full recorded prompt or reply is missing/);
+  assert.equal((await checkpointContext(later, id => byId.get(id))).gaps[0].reason, "missing-archive");
+  await assert.rejects(checkpointContext(first, id => byId.get(id)), /No usable conversation text through Z1/);
+  const events = join(root, "headless.jsonl");
+  const legacy = { ...first, dialogue: undefined, agent: { agent: "codex", prompt: "EARLY", reply: "Preview only", outcome: "completed", events } };
+  await writeFile(events, [{ type: "answer", text: long }, { type: "finished", ok: true }].map(row => JSON.stringify(row)).join("\n"));
+  assert.deepEqual((await checkpointContext(legacy, id => byId.get(id))).exchanges, [{ depth: 1, prompt: "EARLY", reply: long }]);
+  const failed = { ...legacy, agent: { ...legacy.agent, outcome: "failed" } };
+  assert.deepEqual((await checkpointContext(failed, id => byId.get(id))).gaps,
+    [{ depth: 1, agent: "codex", reason: "failed", retained: "prompt" }]);
+});
+
+test("legacy Antigravity replies recover the omitted middle from the full transcript of the same step", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "splay-restore-agy-")));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const cwd = join(root, "worktree");
+  const home = join(root, "agy");
+  const id = randomUUID();
+  const directory = join(home, "brain", id, ".system_generated", "logs");
+  await mkdir(directory, { recursive: true });
+  const index = new DatabaseSync(join(home, "conversation_summaries.db"));
+  index.exec("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT)");
+  index.prepare("INSERT INTO conversation_summaries VALUES (?, ?)").run(id, JSON.stringify([pathToFileURL(cwd).href]));
+  index.close();
+  const date = "2026-09-10T12:00:00Z";
+  const short = "prefix\n<truncated 1812 bytes>\nsuffix";
+  const complete = "prefix\nANSWER_ONLY_IN_MIDDLE\nsuffix";
+  const transcript = reply => [
+    { type: "USER_INPUT", step_index: 17, content: "<USER_REQUEST>earlier question</USER_REQUEST>", created_at: date },
+    { type: "PLANNER_RESPONSE", step_index: 18, content: reply, status: "DONE", created_at: date },
+    { type: "USER_INPUT", step_index: 19, content: "EXCLUDED_FUTURE", created_at: date },
+    { type: "PLANNER_RESPONSE", step_index: 20, content: "FUTURE_REPLY", status: "DONE", created_at: date },
+  ].map(row => JSON.stringify(row)).join("\n") + "\n";
+  await writeFile(join(directory, "transcript.jsonl"), transcript(short));
+  await writeFile(join(directory, "transcript_full.jsonl"), transcript(complete));
+  const baseline = { id: "root", workspaceId: "space", parentId: null, depth: 0 };
+  const turn = { ...baseline, id: "first", depth: 1, parentId: baseline.id, branchId: "branch",
+    dialogue: { agent: "agy", path: join(root, "archive.json"), at: Date.parse(date) } };
+  await writeFile(turn.dialogue.path, JSON.stringify({ prompt: "earlier question", reply: short, incomplete: false }));
+  const recovery = new NativeRecovery({ cwd, path: "", agyHome: home });
+  const result = await checkpointContext(turn, () => baseline, (t, prompt) => recovery.find(t, { id: "branch" }, cwd, prompt));
+  assert.deepEqual(result, { exchanges: [{ depth: 1, prompt: "earlier question", reply: complete }], gaps: [] });
+});
+
+test("a delayed provider completion repairs the recorded preview for the same turn", () => {
+  const at = Date.now();
+  const session = { agent: "codex", id: randomUUID(), cwd: "/worktree" };
+  const turnId = randomUUID();
+  const saved = [];
+  const history = new PaneHistory("codex", () => {}, turn => saved.push(turn), async () => true);
+  history.native([{ kind: "prompt", key: "old", text: "prompt", at, turnId, session }]);
+  history.finishTurn();
+  assert.equal(saved[0].status, "missing-reply");
+  assert.equal(saved[0].source.key, "old");
+  history.native([{ kind: "end", text: "complete answer", at, turnId, boundaryId: turnId, session }]);
+  assert.equal(saved[1].previousKey, "old");
+  assert.equal(saved[1].status, "complete");
+  assert.equal(saved[1].reply, "complete answer");
+  history.close();
+});
+
+test("Claude's wrapped terminal prompt and its full native prompt are one turn", () => {
+  const saved = [];
+  const history = new PaneHistory("claude", () => {}, turn => saved.push(turn), async () => true);
+  const prefix = "Recall the early conversation marker and the";
+  const prompt = `${prefix} identifier in the earlier assistant reply.`;
+  const expiry = Date.now();
+  const session = { agent: "claude", id: randomUUID(), cwd: "/worktree" };
+  history.submit();
+  history.observe([`❯ ${prefix}`, "  identifier in the earlier assistant reply.", "● Short reply", "❯ "]
+    .map(text => ({ text, wrapped: false })));
+  history.finishTurn();
+  history.native([{ kind: "prompt", key: "native", text: prompt, at: expiry, session },
+    { kind: "end", text: "Complete reply", at: expiry, boundaryId: randomUUID(), session }]);
+  assert.equal(saved[1].previousKey, saved[0].key);
+  assert.equal(saved[1].prompt, prompt);
+  assert.equal(saved[1].reply, "Complete reply");
+  history.close();
 });
 
 test("native cutoff evidence survives a quiet checkpoint and fails closed on a later prompt", async () => {

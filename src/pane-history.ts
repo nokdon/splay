@@ -5,7 +5,7 @@ import { paneStyle, sliceCells } from "./cells";
 import { cellWidth } from "./text";
 import type { NativeWatch } from "./native-turn-worker";
 import type { NativeEvent } from "./native-turns";
-import type { AgentName, CellRun, NativeBoundary, NativeSession, StyledLine } from "./types";
+import type { AgentName, CellRun, DialogueSource, DialogueStatus, NativeBoundary, NativeSession, StyledLine } from "./types";
 
 export interface DialogueCapture {
   agent: AgentName;
@@ -17,7 +17,8 @@ export interface DialogueCapture {
   rendered?: StyledLine[];
   session?: NativeSession;
   codeUnverified?: boolean;
-  incomplete?: boolean;
+  status: DialogueStatus;
+  source?: DialogueSource;
   boundary?: NativeBoundary;
   verifyBoundary?: () => Promise<boolean>;
   previousKey?: string;
@@ -73,6 +74,7 @@ export class NativeTurnWatch {
 
 interface Draft {
   key: string;
+  generation: number;
   native: boolean;
   prompt: string;
   session?: NativeSession;
@@ -99,9 +101,14 @@ function comparable(value: string): string {
   return value.trim().replace(/\s+/gu, " ");
 }
 
+function promptMatches(display: string, native: string, allowWrap: boolean): boolean {
+  return display === native || (allowWrap && display.length >= 32 && native.startsWith(display + " "));
+}
+
 export class PaneHistory {
   readonly since = Date.now();
   private draft?: Draft;
+  private unfinished?: Draft;
   private expected = 0;
   private nativeKey = "";
   private invalidNative = false;
@@ -156,7 +163,7 @@ export class PaneHistory {
   private begin(key: string, value: string, at: number, native: boolean, recovered = false, previousKey?: string): void {
     this.finishTurn(undefined, true);
     this.generation++;
-    this.draft = { key, prompt: value, at, native, parts: new Set(), length: 0, recovered, previousKey };
+    this.draft = { key, generation: this.generation, prompt: value, at, native, parts: new Set(), length: 0, recovered, previousKey };
     this.busy(true);
     this.onPrompt?.(value);
   }
@@ -175,6 +182,8 @@ export class PaneHistory {
   native(events: NativeEvent[]): void {
     for (const event of events) {
       if (event.kind === "prompt") {
+        if (this.unfinished?.key === event.key) continue;
+        this.unfinished = undefined;
         this.nativeKey = event.key;
         this.invalidNative = false;
         const recovered = !!event.at && event.at < this.since - 1000;
@@ -190,11 +199,14 @@ export class PaneHistory {
         } else if (this.draft && this.draft.turnId && this.draft.turnId === event.turnId && this.draft.session?.id === event.session?.id) {
           if (comparable(this.draft.prompt) !== promptKey) this.draft.prompt += "\n\n" + event.text;
           this.draft.key = event.key;
-        } else if (this.draft && !this.draft.native && comparable(this.draft.prompt) === promptKey) {
+        } else if (this.draft && !this.draft.native && this.draft.generation === this.generation &&
+                   promptMatches(comparable(this.draft.prompt), promptKey, this.agent === "claude")) {
           this.draft.key = event.key;
           this.draft.native = true;
+          this.draft.prompt = event.text;
+          this.draft.at = event.at || this.draft.at;
         } else if (this.fallback && Math.abs((event.at || Date.now()) - this.fallback.at) < 4000 &&
-                   promptKey === this.fallback.prompt) {
+                   promptMatches(this.fallback.prompt, promptKey, this.agent === "claude" && this.fallback.generation === this.generation)) {
           const previous = this.fallback;
           this.fallback = undefined;
           if (previous.generation === this.generation && !this.draft) {
@@ -210,13 +222,17 @@ export class PaneHistory {
           this.draft.session = event.session;
           this.draft.turnId = event.turnId;
         }
-      } else if (!this.invalidNative && this.draft?.native && this.draft.key === this.nativeKey) {
+      } else {
+        if (!this.draft && this.unfinished?.key === this.nativeKey) {
+          this.draft = this.unfinished;
+          this.unfinished = undefined;
+        }
+        if (this.invalidNative || !this.draft?.native || this.draft.key !== this.nativeKey) continue;
         if (event.kind === "gap") {
           this.draft.gap = true;
           continue;
         }
-        const ended = event.kind === "end" ? event.turnId : undefined;
-        if (ended && this.draft.turnId && ended !== this.draft.turnId) continue;
+        if (event.turnId && this.draft.turnId && event.turnId !== this.draft.turnId) continue;
         if (event.text) this.append(event.text);
         if (event.kind === "end") this.finishTurn(event);
       }
@@ -234,7 +250,7 @@ export class PaneHistory {
       let from = i + 1;
       while (lines[from]?.wrapped) prompt += lines[from++].text.trimEnd();
       if (modeHint.test(prompt)) continue;
-      if (this.draft && comparable(prompt) !== comparable(this.draft.prompt)) continue;
+      if (this.draft && !promptMatches(comparable(prompt), comparable(this.draft.prompt), this.agent === "claude")) continue;
       const response: string[] = [];
       const styled: StyledLine[] = [];
       let ready = false;
@@ -301,6 +317,9 @@ export class PaneHistory {
     this.expected = 0;
     this.seen.add(draft.key);
     if (!draft.native) this.fallback = { prompt: comparable(draft.prompt), at: draft.at, key: draft.key, generation: this.generation };
+    else if (!end && !superseded && !this.finished) {
+      this.unfinished = { ...draft, previousKey: draft.previousKey ?? draft.key };
+    }
     const session = !draft.recovered ? draft.session : undefined;
     const coarse = (end?.timePrecision ?? 1) > 1;
     // Antigravity records seconds. The originating submission can be later
@@ -314,11 +333,20 @@ export class PaneHistory {
       ? { session, id: end.boundaryId, transcriptDigest: end.transcriptDigest } : undefined;
     const generation = this.generation;
     const verifyBoundary = boundary ? async () => await this.refreshNative() && generation === this.generation : undefined;
-    const reply = [...draft.parts].join("\n\n") || draft.terminalReply?.slice(0, limit) || "";
-    const clipped = draft.gap || draft.truncated || (draft.terminalReply?.length ?? 0) > limit;
+    const nativeReply = [...draft.parts].join("\n\n");
+    const reply = nativeReply || draft.terminalReply?.slice(0, limit) || "";
+    const clipped = draft.gap || draft.truncated || (!nativeReply && (draft.terminalReply?.length ?? 0) > limit);
+    const completion = end?.status ?? (end?.boundaryId ? "complete" : undefined);
+    let status: DialogueStatus;
+    if (clipped || completion === "truncated") status = "truncated";
+    else if (completion === "failed" || completion === "interrupted") status = completion;
+    else if (draft.native && (superseded || (this.finished && !end))) status = "interrupted";
+    else if (!reply.trim()) status = "missing-reply";
+    else status = draft.native && nativeReply && completion === "complete" ? "complete" : "unverified";
+    const source = draft.session ? { session: draft.session, key: draft.key, turnId: draft.turnId } : undefined;
     this.store({ agent: this.agent, key: draft.key, prompt: draft.prompt, recovered: draft.recovered, rendered: draft.rendered,
       at: draft.at, session, boundary, verifyBoundary, previousKey: draft.previousKey, codeUnverified,
-      incomplete: !draft.native || !end?.boundaryId || clipped,
+      status, source,
       reply: clipped ? reply + "\n\n[Splay display archive incomplete.]" : reply });
     this.busy(false);
   }

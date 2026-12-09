@@ -38,10 +38,15 @@ class Messages(BaseHTTPRequestHandler):
         context = json.dumps({"messages": messages, "system": body.get("system")})
         if marker:
             answer = marker[0]
+            if marker[1] == "EARLY" and "SPLAY_REPLY_" in last:
+                answer += " SPLAY_REPLY_" + uuid4().hex[:12]
         else:
             early = re.search(r"SPLAY_EARLY_[a-f0-9]{12}", context)
             later = re.search(r"SPLAY_LATER_[a-f0-9]{12}", context)
             answer = f"EARLY={early[0] if early else 'UNKNOWN'} LATER={later[0] if later else 'UNKNOWN'}"
+            saved_reply = re.search(r"SPLAY_REPLY_[a-f0-9]{12}", context)
+            if saved_reply:
+                answer += " " + saved_reply[0]
         message = {"id": "msg_" + uuid4().hex, "type": "message", "role": "assistant", "content": [],
                    "model": body["model"], "stop_reason": None, "usage": {"input_tokens": 9, "output_tokens": 1}}
         events = [
@@ -61,9 +66,12 @@ class Messages(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--context", choices=("codex", "agy", "claude"), nargs=2)
+    parser.add_argument("--legacy", action="store_true")
     args = parser.parse_args()
     if args.context and "claude" not in args.context:
         parser.error("The local Anthropic endpoint requires Claude Code on one side of the transfer")
+    if args.legacy and not args.context:
+        parser.error("--legacy requires --context")
     with (tempfile.TemporaryDirectory(prefix=".splay-test-", dir=ROOT) as folder,
           tempfile.TemporaryDirectory(prefix="splay-claude-offline-") as state,
           ThreadingHTTPServer(("127.0.0.1", 0), Messages) as server):
@@ -83,7 +91,7 @@ def main():
         thread.start()
         try:
             source, target = args.context or ("claude", None)
-            PTY["live_fork"](env, folder, source, lambda: Messages.calls, context_target=target)
+            PTY["live_fork"](env, folder, source, lambda: Messages.calls, context_target=target, legacy=args.legacy)
         finally:
             if Path(env["SPLAY_SOCKET"]).exists():
                 PTY["rpc"](env, "shutdown")

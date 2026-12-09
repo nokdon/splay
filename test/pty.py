@@ -13,6 +13,7 @@ import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -403,6 +404,26 @@ def task_tip(env, repo, name="main", branch=None):
     workspace = next(item for item in state["workspaces"] if item["root"] == str(repo) and item["name"] == name)
     selected = next(item for item in state["branches"] if item["id"] == (branch or workspace["mainBranchId"]))
     return next(turn for turn in state["turns"] if turn["id"] == selected["tipId"])
+
+
+def store_fixture_turn(env, turn):
+    with sqlite3.connect(Path(env["SPLAY_STATE_DIR"], "splay.sqlite")) as database:
+        assert database.execute("UPDATE turns SET data = ? WHERE id = ?", (json.dumps(turn), turn["id"])).rowcount == 1
+
+
+def legacy_failure(env, turn):
+    failure = dict(agent="claude", outcome="failed", prompt="Earlier question that never reached the model", reply="Authentication required",
+                   transport="print", runId=str(uuid4()), continuity="new", stdout="", stderr="", events="")
+    store_fixture_turn(env, dict(turn, agent=failure))
+
+
+def legacy_preview(env, turn):
+    path = Path(turn["dialogue"]["path"])
+    saved = json.loads(path.read_text())
+    path.write_text(json.dumps({"prompt": saved["prompt"], "reply": "Preview\n[Splay display archive truncated.]"}))
+    legacy = dict(turn, dialogue={key: value for key, value in turn["dialogue"].items() if key != "source"})
+    legacy.pop("native", None)
+    store_fixture_turn(env, legacy)
 
 
 def test_input_and_resize(env, info):
@@ -864,6 +885,61 @@ def test_fork_with_context(env, folder):
     print("The three fork choices preserve exact Git and Q&A ancestry, including a latest native Antigravity fork", flush=True)
 
 
+def test_legacy_context(env, folder):
+    repo = make_repo(env, folder, "legacy-context")
+    term = terminal(env, repo, "--agent", "codex")
+    try:
+        term.wait(has("Native codex"))
+        source = task_tip(env, repo)["branchId"]
+        failure = rpc(env, "checkpoint", {"branchId": source, "label": "Older failed invocation"})
+        term.press(b"ask add fib\r", has("Live reply add fib"))
+        early = until(lambda: found if (found := task_tip(env, repo))["label"] == "add fib" else None)
+        term.press(b"ask replace fib\r", has("Live reply replace fib"))
+        future = until(lambda: found if (found := task_tip(env, repo))["label"] == "replace fib" else None)
+        legacy_failure(env, failure)
+        legacy_preview(env, early)
+        term.press(CTRL_UP, has(f"[Z{future['depth']}: replace fib]"))
+        term.press(CTRL_UP, has(f"[Z{early['depth']}: add fib]"))
+        term.press(b"b", has(f"Start a fork at Z{early['depth']}"))
+        details = has("Agent request failed")
+        term.press(click(term, "Antigravity with context"), details)
+        assert "Review partial context" in term.screen.text() and "Prompt only" in term.screen.text()
+        assert not any(b["fromBranchId"] == source for b in rpc(env, "snapshot")["branches"])
+        term.press(click(term, "Transfer partial context to Antigravity"), has("Native conversation loaded"))
+        snapshot = rpc(env, "snapshot")
+        fork = next(b for b in snapshot["branches"] if b["fromBranchId"] == source)
+        saved = Path(env["ANTIGRAVITY_CLI_HOME"], "conversations", fork["session"]["id"] + ".db").read_text()
+        assert "Archived codex answer" in saved and "Earlier question that never reached the model" in saved
+        assert not any(text in saved for text in ("replace fib", "Authentication required", "Preview"))
+        assert fork["tipId"] == early["id"] and Path(fork["path"], "fib.js").read_text().startswith("export const fib")
+        assert task_tip(env, repo)["id"] == future["id"]
+        term.recover()
+    finally:
+        term.close()
+
+    repo = make_repo(env, folder, "unrecoverable-context")
+    term = terminal(env, repo, "--agent", "codex")
+    try:
+        term.wait(has("Native codex"))
+        term.press(b"ask no archive\r", has("Live reply no archive"))
+        turn = until(lambda: found if (found := task_tip(env, repo)).get("native") else None)
+        Path(turn["dialogue"]["path"]).write_text("{invalid JSON")
+        Path(turn["native"]["session"]["path"]).unlink()
+        term.press(CTRL_UP, has(f"[Z{turn['depth']}: no archive]"))
+        term.press(b"b", has("Start a fork"))
+        term.press(click(term, "Antigravity with context"), has("Could not fork at Z1"))
+        end = time.monotonic() + 4.4
+        while time.monotonic() < end:
+            term.next_output(0.1)
+        message = term.screen.text()
+        assert "Could not fork at Z1" in message and "Corrupted" in message and "Choose an earlier checkpoint" in message
+        term.press(click(term, "Back to fork options"), has("New Antigravity session"))
+        term.recover()
+    finally:
+        term.close()
+    print("Legacy context fork recovered the original answer, required partial consent, and persisted actionable errors", flush=True)
+
+
 def test_color_and_spaces(env, folder):
     repo = make_repo(env, folder, "studio")
     term = terminal(env, repo, track_colors=True)
@@ -1270,7 +1346,7 @@ def live(env, folder, providers):
             term.close()
 
 
-def live_fork(env, folder, provider, inference_count=None, context_target=None):
+def live_fork(env, folder, provider, inference_count=None, context_target=None, legacy=False):
     repo = make_repo(env, folder, "native-" + provider)
     term = terminal(env, repo, "--agent", provider)
     early = "SPLAY_EARLY_" + uuid4().hex[:12]
@@ -1361,11 +1437,20 @@ def live_fork(env, folder, provider, inference_count=None, context_target=None):
         source = next(item for item in snap["branches"] if item["id"] == workspace["mainBranchId"])
         path = Path(source["path"], "fixture.txt")
         path.write_text("early\n")
-        rpc(env, "checkpoint", {"branchId": source["id"], "label": "Early file state"})
-        first, _ = ask(source["id"], f"Remember EARLY={early}. Reply RECORDED-EARLY. No tools.")
+        predecessor = rpc(env, "checkpoint", {"branchId": source["id"], "label": "Early file state"})
+        prompt = f"Remember EARLY={early}. Reply RECORDED-EARLY. No tools."
+        if legacy:
+            prompt += " Also make up a random identifier that starts with SPLAY_REPLY_ followed by exactly 12 lowercase hexadecimal characters."
+        first, original_answer = ask(source["id"], prompt)
+        answer_only = re.search(r"SPLAY_REPLY_[a-f0-9]{12}\b", original_answer) if legacy else None
+        if legacy:
+            assert answer_only and answer_only[0] not in prompt, original_answer
         path.write_text("later\n")
         rpc(env, "checkpoint", {"branchId": source["id"], "label": "Later file state"})
         future, _ = ask(source["id"], f"Remember LATER={later}. Reply RECORDED-LATER. No tools.")
+        if legacy:
+            legacy_failure(env, predecessor)
+            legacy_preview(env, first)
         term.press(CTRL_UP, has(f"[Z{future['depth']}: Remember"))
         term.press(CTRL_UP, has(f"[Z{first['depth']}: Remember"))
         term.press(b"b", has(f"Start a fork at Z{first['depth']}"))
@@ -1373,6 +1458,10 @@ def live_fork(env, folder, provider, inference_count=None, context_target=None):
             "New Antigravity session" if provider == "agy" else f"Continue with {names[provider]}")
         before_fork = inference_count() if inference_count else None
         os.write(term.master, click(term, action))
+        if legacy:
+            term.wait(has("Agent request failed"), timeout=30)
+            assert not any(b["fromBranchId"] == source["id"] for b in rpc(env, "snapshot")["branches"])
+            os.write(term.master, click(term, f"Transfer partial context to {names[target]}"))
 
         def child_branch():
             term.next_output(0.1)
@@ -1389,13 +1478,19 @@ def live_fork(env, folder, provider, inference_count=None, context_target=None):
         if inference_count:
             assert inference_count() == before_fork, "Fork launch sent a model request"
         recall = "Recall EARLY and LATER from chat only. Missing = UNKNOWN. No tools."
+        if legacy:
+            recall += " Include the exact SPLAY_REPLY_ identifier from your earlier reply."
         child, reply = ask(branch["id"], recall, target)
         assert later not in reply, reply
         assert (early in reply) == (context_target is not None or provider != "agy"), reply
+        if answer_only:
+            assert answer_only[0] in reply, reply
         assert_conversation_parent(child, first)
         term.press(CTRL_LEFT, has("RECORDED-LATER"))
         original, reply = ask(source["id"], recall)
         assert early in reply and later in reply, reply
+        if answer_only:
+            assert answer_only[0] in reply, reply
         assert_conversation_parent(original, future)
         assert task_tip(env, repo, branch=branch["id"])["id"] == child["id"]
         exit_branch = source
@@ -1439,6 +1534,8 @@ def live_fork(env, folder, provider, inference_count=None, context_target=None):
         term.recover()
         mode = f"{provider} → {target} with context" if context_target else provider
         print(f"Live {mode}: exact historical Git state, expected identifier isolation, and independent follow-ups", flush=True)
+        if legacy:
+            print(f"Live {mode}: recovered the answer-only identifier from a legacy reply and confirmed partial transfer", flush=True)
     finally:
         term.close()
 
@@ -1451,9 +1548,12 @@ def main():
     parser.add_argument("--live", choices=("codex", "agy", "claude"), nargs="+")
     parser.add_argument("--live-fork", choices=("codex", "agy", "claude"))
     parser.add_argument("--live-context", choices=("codex", "agy", "claude"), nargs=2)
+    parser.add_argument("--legacy", action="store_true", help="Exercise context recovery from legacy archives in the disposable workspace")
     args = parser.parse_args()
     if args.input_hz is not None and (not args.benchmark or args.input_hz < 1):
         parser.error("--input-hz requires --benchmark and a positive rate")
+    if args.legacy and not args.live_context:
+        parser.error("--legacy requires --live-context")
     mode = "benchmark" if args.benchmark else "test"
     with (tempfile.TemporaryDirectory(prefix=".splay-test-", dir=ROOT) as folder,
           tempfile.TemporaryDirectory(prefix="splay-") as state,
@@ -1479,7 +1579,7 @@ def main():
                 live_fork(env, folder, args.live_fork)
             elif args.live_context:
                 source, target = args.live_context
-                live_fork(env, folder, source, context_target=target)
+                live_fork(env, folder, source, context_target=target, legacy=args.legacy)
             else:
                 info = json.loads(command(env, "node", str(ROOT / "test/fixture.cjs"), folder, state, mode,
                                           timeout=90 if args.benchmark else 30))
@@ -1498,6 +1598,7 @@ def main():
                     test_live_turns(env, folder)
                     test_historical_fork_context(env, folder)
                     test_fork_with_context(env, folder)
+                    test_legacy_context(env, folder)
                     test_agent_exit(env, folder)
                     test_color_and_spaces(env, folder)
                     test_management(env, folder)

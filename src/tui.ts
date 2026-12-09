@@ -10,8 +10,8 @@ import { diffDocument, fileDocument, Pager, type Document } from "./pager";
 import type { RenderLine } from "./page-worker";
 import { TerminalScreen } from "./terminal";
 import { palette, rgbSgr } from "./theme";
-import { cellWidth, ellipsis, safeText } from "./text";
-import { errorMessage, type AgentName, type ApplyPreview, type Branch, type CellRun, type DiffStat, type PaneFrame, type PaneInfo,
+import { cellWidth, ellipsis, safeText, wrapLine } from "./text";
+import { contextGapReasons, errorMessage, type AgentName, type ApplyPreview, type Branch, type CellRun, type DiffStat, type PaneFrame, type PaneInfo,
   type PaneMouse, type PaneProgram, type PaneSize, type Snapshot, type Turn, type ViewState, type Workspace } from "./types";
 import type { Client } from "./wire";
 
@@ -58,6 +58,7 @@ interface Menu {
   choices: () => Choice[];
   selected: number;
   hint?: string;
+  details?: string[];
   filter?: Composer;
   placeholder?: string;
   anchor?: { x: number; y: number };
@@ -326,10 +327,10 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     nav.state.spaceViews[nav.workspace.id] = { screen: drawer ? "drawer" : history ? "history" : "live", mode: historyMode };
   }
 
-  function command(action: () => Promise<unknown>): void {
+  function command(action: () => Promise<unknown>, onError = notice): void {
     if (pending) return;
     pending = true;
-    void action().catch(error => notice(errorMessage(error))).finally(() => {
+    void action().catch(error => onError(errorMessage(error))).finally(() => {
       pending = false;
       schedule();
     });
@@ -936,8 +937,13 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     };
     if (border) rows.push({ cells: [cells("╭" + "─".repeat(interior) + "╮", edge)] });
     line([cells(ellipsis(popup.title, inner), warmFg + ";" + panelBg + ";1")]);
-    const room = Math.max(0, height - (border ? 4 : 2));
+    let room = Math.max(0, height - (border ? 4 : 2));
     if (popup.kind === "menu") {
+      const details = popup.details?.flatMap(text => wrapLine(safeText(text), inner)) ?? [];
+      for (const text of details.slice(0, Math.max(0, room - 1))) {
+        line([cells(ellipsis(text, inner), mutedPanel)]);
+        room--;
+      }
       const choices = popup.choices();
       const filter = popup.filter;
       if (filter && room > 0) {
@@ -1353,6 +1359,11 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     return point.live ? (await client.call("capture", { branchId: point.branchId })).id : point.turnId;
   }
 
+  function forkError(title: string, reason: string, back?: () => void): void {
+    showChoices(title, [{ label: back ? "Back to fork options" : "Close", run: back ?? (() => setOverlay()) }],
+      { details: reason.split("\n"), hint: "Enter continue  ·  Esc close" });
+  }
+
   function chooseProgram(mode: "fork" | "new" | "restart" | "switch", name?: string,
     point = forkPoint(mode === "new")): void {
     const branch = nav.branch;
@@ -1376,13 +1387,29 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       const capability = mode === "fork" ? await client.call("forkCapability", selection) : undefined;
       const hasContext = mode === "fork" && (checkpoint.dialogue || checkpoint.agent ||
         nav.trail().some(turn => turn.depth <= checkpoint.depth && (turn.dialogue || turn.agent)));
-      const fork = (program: PaneProgram, choice: "native" | "context" | "fresh") => command(async () => {
+      const back = () => chooseProgram(mode, name, { ...point, live: false, turnId: checkpoint.id });
+      const fork = (program: PaneProgram, choice: "native" | "context" | "fresh", approval?: string) => command(async () => {
         const created = choice === "context" && program !== "shell"
-          ? await client.call("forkWithContext", { ...selection, agent: program })
+          ? await client.call("forkWithContext", { ...selection, agent: program, approval })
           : await client.call(choice === "native" ? "forkNative" : "fork", selection);
+        if ("approval" in created) {
+          showChoices(`Review partial context at Z${checkpoint.depth}`, [
+            { label: "Back to fork options", run: back },
+            { label: `Transfer partial context to ${programNames[program]}`, run: () => fork(program, "context", created.approval) },
+            ...created.gaps.map(gap => ({ label: `Z${gap.depth} · ${programNames[gap.agent]} · ${contextGapReasons[gap.reason]}`,
+              detail: gap.retained === "none" ? "Omitted" : gap.retained === "prompt" ? "Prompt only" : "Partial text",
+              group: "Affected turns", run: () => {} })),
+          ], { details: ["Only the available text will be sent."], hint: "Review affected turns before confirming  ·  Esc cancel" });
+          return;
+        }
         try { await openPane(created.id, program); }
-        finally { await showBranch(created.id); }
-      });
+        catch (error) {
+          await showBranch(created.id);
+          forkError(`Fork created. ${programNames[program]} could not open`, `${errorMessage(error)}\nUse Ctrl+B to reopen the program in this worktree.`);
+          return;
+        }
+        await showBranch(created.id);
+      }, error => forkError(`Could not fork at Z${checkpoint.depth}`, error, back));
       const agent = capability?.agent && available.includes(capability.agent) ? capability.agent : undefined;
       showChoices(mode === "new" ? "Start a new tab" : `Start a fork at Z${checkpoint.depth}`, [
         ...(agent ? [{ label: `Continue with ${programNames[agent]}`, group: "Continue conversation",
@@ -1395,7 +1422,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
         ...(mode === "fork" && !name ? [{ label: "Name the worktree…", run: () => showField("Worktree name", "Enter continue  ·  Esc cancel",
           value => { if (value) chooseProgram(mode, value, { ...point, live: false, turnId: checkpoint.id }); }) }] : []),
       ], { hint: capability?.reason });
-    });
+    }, mode === "fork" || mode === "new" ? error => forkError("Could not open fork options", error) : notice);
   }
 
   async function showBranch(id: string): Promise<void> {

@@ -70,7 +70,7 @@ Start with two completed prompts in a coding session. For example, ask the agent
 Every fork restores the selected code checkpoint in its own worktree. The menu controls what the agent receives.
 
 - **Continue with** creates an independent native conversation with the original provider through the selected supported turn.
-- **Fork with context** starts a new conversation with the recorded prompts and replies through that turn, including Q&A. Choose any supported installed agent. The transferred text uses context tokens on your next request and is subject to the receiving model's limits. Splay reports missing or incomplete records before starting the handoff.
+- **Fork with context** starts a new conversation with the recorded prompts and replies through that turn, including Q&A. Choose any supported installed agent. The transferred text uses context tokens on your next request and is subject to the receiving model's limits.
 - **New session** starts a fresh agent or shell with the selected code.
 
 | Provider | Continue natively | Transfer recorded text |
@@ -79,7 +79,7 @@ Every fork restores the selected code checkpoint in its own worktree. The menu c
 | Claude Code | Historical turns with a verified message UUID. Interactive resume requires a version without the 2.1.120 crash | Quoted history through `--append-system-prompt-file` |
 | Antigravity | Latest verified completed turn only on the tested 1.5.27 CLI | Quoted history through ACP with context append support |
 
-Older checkpoints with complete archives can transfer recorded text. Older checkpoints with verified Git state can start a fresh session. Splay resumes identified native sessions through the same provider profile when their files are available. Claude's file-undo history starts at the fork.
+Splay looks for full replies in the original event streams and provider transcripts when an older archive is incomplete. If gaps remain, the fork menu shows the affected turns and the text it can carry. Choose **Transfer partial context** to proceed. Fork errors stay open until dismissed. Splay resumes identified native sessions through the same provider profile when their files are available. Claude's file-undo history starts at the fork.
 
 ## Keep the result you want
 

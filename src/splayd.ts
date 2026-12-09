@@ -166,9 +166,11 @@ async function serve(paths: Runtime): Promise<void> {
         case "forkWithContext": {
           if (!compatible.has(socket)) throw new Error("Connect with the current Splay client to fork a conversation");
           const client = agentEnvironments.get(socket) ?? currentAgentEnvironment();
-          result = await engine.fork(text(parameters.turnId), text(parameters.branchId),
-            parameters.name === undefined ? undefined : text(parameters.name), call.method === "forkNative" ? { kind: "native", client }
-              : { kind: "context", client, agent: text(parameters.agent) as AgentName });
+          const turnId = text(parameters.turnId), branchId = text(parameters.branchId);
+          const name = parameters.name === undefined ? undefined : text(parameters.name);
+          if (call.method === "forkNative") result = await engine.fork(turnId, branchId, name, { kind: "native", client });
+          else result = await engine.fork(turnId, branchId, name, { kind: "context", client, agent: text(parameters.agent) as AgentName,
+            approval: parameters.approval === undefined ? undefined : text(parameters.approval) });
           break;
         }
         case "forkCapability":

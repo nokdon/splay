@@ -7,13 +7,14 @@ import * as git from "./git";
 import { agyHistoricalLimit } from "./agents/agy-session";
 import { agentHome, agentNames, installedAgents, resolveAgents } from "./agents/config";
 import { nativeFork, nativeProvider, seedAntigravity, seedCodex, sessionFile } from "./agents/native-fork";
+import { NativeRecovery } from "./agents/native-recovery";
 import { checkpointContext, quotedContext } from "./agents/recorded-context";
 import { runAgent, type AdapterRequest, type AdapterResult } from "./agents/run";
 import { carryOver, makeAgentFiles, Transcript } from "./agents/transcript";
 import { Store, type JournalEntry } from "./store";
 import { WorktreeWatch } from "./worktree-watch";
 import type { DialogueCapture } from "./pane-history";
-import type { AgentEnvironment, AgentName, AgentSession, AgentTurn, ApplyPreview, ApplyResult, Approval, Branch, ExportResult, LiveTurn, NativeBoundary, NativeSession, PaneProgram, PatchSource, PrunePreview, PruneResult, RaceEntry, Repository, Snapshot, Turn, ViewState, Workspace } from "./types";
+import type { AgentEnvironment, AgentName, AgentSession, AgentTurn, ApplyPreview, ApplyResult, Approval, Branch, ContextReview, ExportResult, LiveTurn, NativeBoundary, NativeSession, PaneProgram, PatchSource, PrunePreview, PruneResult, RaceEntry, Repository, Snapshot, Turn, ViewState, Workspace } from "./types";
 import { errorMessage } from "./types";
 
 interface Run {
@@ -32,8 +33,8 @@ interface PaneActivity {
   active: boolean;
 }
 
-type SessionFork = { kind: "native"; client: AgentEnvironment } |
-  { kind: "context"; client: AgentEnvironment; agent: AgentName };
+type NativeFork = { kind: "native"; client: AgentEnvironment };
+type ContextFork = { kind: "context"; client: AgentEnvironment; agent: AgentName; approval?: string };
 
 interface Checkpoint {
   tree?: string;
@@ -321,7 +322,9 @@ export class Engine {
     });
   }
 
-  fork(turnId: string, fromBranchId: string, requestedName?: string, mode?: SessionFork): Promise<Branch> {
+  fork(turnId: string, fromBranchId: string, requestedName?: string, mode?: NativeFork): Promise<Branch>;
+  fork(turnId: string, fromBranchId: string, requestedName: string | undefined, mode: ContextFork): Promise<Branch | ContextReview>;
+  fork(turnId: string, fromBranchId: string, requestedName?: string, mode?: NativeFork | ContextFork): Promise<Branch | ContextReview> {
     return this.mutate(async () => {
       const turn = required(this.store.turn(turnId), "Turn");
       const workspace = required(this.store.workspace(turn.workspaceId), "Workspace");
@@ -335,7 +338,23 @@ export class Engine {
       const native = mode?.kind === "native" ? turn.native : undefined;
       if (mode?.kind === "native" && !native) throw new Error("This checkpoint has no verified native conversation boundary");
       const agyActivity = native?.session.agent === "agy" ? this.agyForkPoint(turn, from) : undefined;
-      const context = mode?.kind === "context" ? await checkpointContext(turn, id => this.store.turn(id)) : undefined;
+      let context: Awaited<ReturnType<typeof checkpointContext>> | undefined;
+      if (mode?.kind === "context") {
+        if (!agentNames.includes(mode.agent)) throw new Error("Unknown context transfer agent");
+        const recovery = new NativeRecovery(mode.client);
+        context = await checkpointContext(turn, id => this.store.turn(id), (ancestor, prompt) => {
+          const owner = this.store.branch(ancestor.branchId);
+          if (!owner || owner.workspaceId !== workspace.id) return Promise.resolve(undefined);
+          const cwd = owner.path ?? join(workspace.pool, owner.id);
+          return recovery.find(ancestor, owner, cwd, prompt);
+        });
+        if (context.gaps.length) {
+          const hash = createHash("sha256").update(JSON.stringify([fromBranchId, turnId, mode.agent, context.gaps]));
+          for (const exchange of context.exchanges) hash.update(JSON.stringify(exchange));
+          const approval = hash.digest("hex");
+          if (approval !== mode.approval) return { approval, gaps: context.gaps };
+        }
+      }
       const names = this.store.branchNames(workspace.id);
       const requested = requestedName?.trim();
       if (requested && (!validName(requested) || names.has(requested))) {
@@ -364,7 +383,6 @@ export class Engine {
           branch.program = branch.session.agent;
         } else if (mode?.kind === "context" && context) {
           const { agent, client } = mode;
-          if (!agentNames.includes(agent)) throw new Error("Unknown context transfer agent");
           const { binaries, path } = await resolveAgents(client, [agent]);
           const executable = binaries[agent];
           if (!executable) throw new Error(`${agent} was not found on the attaching shell's PATH`);
@@ -372,14 +390,14 @@ export class Engine {
           const env = { ...process.env, PATH: path, CODEX_HOME: client.codexHome, ANTIGRAVITY_CLI_HOME: client.agyHome };
           branch.program = agent;
           if (agent === "codex") {
-            branch.session = await seedCodex(executable, { ...env, CODEX_HOME: home }, branch.path!, home, context);
+            branch.session = await seedCodex(executable, { ...env, CODEX_HOME: home }, branch.path!, home, context.exchanges);
           } else if (agent === "agy") {
-            branch.session = await seedAntigravity(executable, { ...env, ANTIGRAVITY_CLI_HOME: home }, branch.path!, home, quotedContext(context));
+            branch.session = await seedAntigravity(executable, { ...env, ANTIGRAVITY_CLI_HOME: home }, branch.path!, home, quotedContext(context.exchanges));
           } else {
             const file = join(this.logs, `${branch.id}.context.txt`);
             entry.contextFile = file;
             this.store.updateJournal(entry);
-            await writeFile(file, quotedContext(context), { mode: 0o600, flag: "wx" });
+            await writeFile(file, quotedContext(context.exchanges), { mode: 0o600, flag: "wx" });
             branch.contextFile = file;
           }
         }
@@ -566,10 +584,10 @@ export class Engine {
     const id = turnId(capture.key);
     return this.mutate(async () => {
       const existing = this.store.turn(id);
-      if (existing) return existing;
+      if (existing && (!capture.previousKey || capture.status !== "complete")) return existing;
       const branch = required(this.store.branch(branchId), "Branch");
       const archive = () => JSON.stringify({ prompt: capture.prompt, reply: capture.reply, rendered: capture.rendered,
-        incomplete: capture.incomplete === true });
+        status: capture.status, incomplete: capture.status !== "complete" });
       const previous = capture.previousKey ? this.store.turn(turnId(capture.previousKey)) : undefined;
       if (previous) {
         // A terminal reply can be visible before the provider flushes its log.
@@ -579,8 +597,9 @@ export class Engine {
         const [tree, saved] = await Promise.all([git.workingTree(branch.path, this.scratch), git.treeOf(workspace, previous.oid)]);
         const codeUnverified = capture.codeUnverified || previous.codeUnverified;
         const native = !codeUnverified && tree === saved && capture.boundary && await capture.verifyBoundary?.() ? capture.boundary : undefined;
-        const revised = { ...previous, native, codeUnverified };
-        if (!capture.incomplete && previous.dialogue) {
+        const dialogue = previous.dialogue && { ...previous.dialogue, at: capture.at, source: capture.source ?? previous.dialogue.source };
+        const revised = { ...previous, native, codeUnverified, dialogue };
+        if (capture.status === "complete" && previous.dialogue) {
           const temporary = previous.dialogue.path + "." + randomUUID();
           try {
             await writeFile(temporary, archive(), { mode: 0o600, flag: "wx" });
@@ -608,7 +627,7 @@ export class Engine {
         const sessionUncertain = !!session && !capture.session && !capture.recovered;
         const named = this.withPromptName({ ...branch, session, sessionUncertain: sessionUncertain || undefined }, prompt);
         return await this.recordCheckpoint(named, prompt.replace(/\s+/gu, " ").trim().slice(0, 92), {
-          tree: recoveredTree, dialogue: { id, agent: capture.agent, path, at: capture.at },
+          tree: recoveredTree, dialogue: { id, agent: capture.agent, path, at: capture.at, source: capture.source },
           codeUnverified: capture.codeUnverified, boundary: capture.boundary, verifyBoundary: capture.verifyBoundary,
         });
       } catch (error) {
@@ -659,7 +678,7 @@ export class Engine {
         id: turnId, workspaceId: workspace.id, branchId: branch.id, parentId: parent.id, oid,
         depth: parent.depth + 1, label: label.trim() || `Checkpoint ${parent.depth + 1}`,
         logPath: agent?.logPath ?? null, diffPath, agent: agent?.metadata, changes: turnChanges,
-        dialogue: dialogue && { agent: dialogue.agent, path: dialogue.path, at: dialogue.at },
+        dialogue: dialogue && { agent: dialogue.agent, path: dialogue.path, at: dialogue.at, source: dialogue.source },
         native, codeUnverified: codeUnverified || undefined,
       };
       this.store.transaction(() => {
