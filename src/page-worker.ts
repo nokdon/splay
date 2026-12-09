@@ -84,7 +84,7 @@ const prism = require("prismjs") as {
 };
 const load = require("prismjs/components/") as (name: string) => void;
 const colors: Record<string, string> = {
-  keyword: "35", string: ink.success, comment: ink.muted, number: "35", boolean: "35",
+  keyword: "35", string: ink.success, comment: "2", number: "35", boolean: "35",
   function: ink.accent, "class-name": ink.accent, property: "39", operator: "39",
 };
 

@@ -4,11 +4,13 @@
 
 Move through your coding conversations in four directions. Revisit an earlier prompt, fork another approach, switch tasks, and return exactly where you left off.
 
+Run the native **Codex**, **Claude Code**, and **Antigravity** CLIs inside your terminal with your existing logins.
+
 [Install](#install) · [Watch the MP4](docs/demo.mp4) · [Keys](#keys)
 
 ![Splay in action. Revisit a cache implementation, fork it, and switch tasks without losing your place.](docs/demo.gif)
 
-Use the native **Codex**, **Claude Code**, and **Antigravity** CLIs with your existing logins. Splay runs on Linux and macOS (Apple Silicon and Intel). The demo uses scripted agent replies in the real application, including real checkpoints and isolated worktrees.
+Splay runs on Linux and macOS (Apple Silicon and Intel). The demo uses scripted agent replies in the real application, including real checkpoints and isolated worktrees.
 
 ## Four directions
 

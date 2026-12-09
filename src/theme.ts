@@ -5,7 +5,7 @@ export interface TerminalColors {
 
 export const neutral = { background: 0x191b1e, foreground: 0xe6e8eb } as const;
 
-export const ink = { accent: "36", muted: "90", success: "32", warning: "33", danger: "31" } as const;
+export const ink = { accent: "36", success: "32", warning: "33", danger: "31" } as const;
 
 export function rgbSgr(channel: 38 | 48 | 58, rgb: number): string {
   return `${channel};2;${(rgb >>> 16) & 255};${(rgb >>> 8) & 255};${rgb & 255}`;

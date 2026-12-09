@@ -1164,7 +1164,7 @@ def test_tree_and_background(env, folder):
                 return next(y for y, line in enumerate(term.screen.text().splitlines()) if name in line[:SIDEBAR])
 
             accent = "0;36;"
-            muted = "0;90;"
+            muted = "0;39;49;2"
 
             def stroke(y, x, glyph, color):
                 assert term.screen.cells[y][x] == glyph, term.screen.text()
