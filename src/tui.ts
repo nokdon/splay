@@ -89,6 +89,19 @@ function editorKey(data: string): string {
   return keys[data] ?? data;
 }
 
+// A dialogue trail can omit plain checkpoints. Depths stay strictly increasing
+// through inherited history, even on a branch shorter than the requested depth.
+function indexAtDepth(trail: Turn[], depth: number): number {
+  let lo = 0;
+  let hi = trail.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (trail[mid].depth <= depth) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
+
 function visibleWindow(total: number, active: number, count: number): number {
   return Math.max(0, Math.min(total - count, active - Math.floor(count / 2)));
 }
@@ -378,10 +391,11 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   }
 
   function stepSpace(delta: -1 | 1): void {
-    const spaces = nav.tasks();
-    if (!spaces.length) return;
-    const index = spaces.findIndex(space => space.id === nav.workspace.id);
-    switchSpace(spaces[(index + delta + spaces.length) % spaces.length].id);
+    if (!nav.hasSpace) return;
+    rememberSpace();
+    nav.shiftWorkspace(delta);
+    restoreSpaceView();
+    afterNav();
   }
 
   function toggleDrawer(): void {
@@ -457,7 +471,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     refreshing = (async () => {
       do {
         dirty = false;
-        const fresh = await client.call("snapshotIfChanged", { revision }).catch(error => {
+        const fresh = await client.call("snapshotUpdates", { revision }).catch(error => {
           if (errorMessage(error) === "Unknown daemon command") return client.call("snapshot", { metadata: true });
           throw error;
         });
@@ -465,7 +479,8 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
         const space = nav.state.workspaceId;
         const id = nav.hasSpace ? nav.branch.id : undefined;
         const wasTip = nav.hasSpace && nav.turn.id === nav.branch.tipId;
-        nav.load(fresh);
+        if ("workspaces" in fresh) nav.load(fresh);
+        else nav.update(fresh);
         revision = fresh.revision;
         if (space !== nav.state.workspaceId) {
           restoreSpaceView();
@@ -489,8 +504,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   }
 
   function stepBranch(delta: -1 | 1): void {
-    if (nav.sibling(delta)) {
-      nav.x(delta);
+    if (nav.x(delta)) {
       selectHistoryDepth();
       afterNav();
       return;
@@ -518,11 +532,15 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     return visible;
   }
 
+  function historyIndex(trail: Turn[], turn: Turn): number {
+    const index = indexAtDepth(trail, turn.depth);
+    return trail[index]?.id === turn.id ? index : -1;
+  }
+
   function selectHistoryDepth(): void {
     if (!history) return;
     const trail = historyTrail();
-    let index = trail.length - 1;
-    while (index > 0 && trail[index].depth > nav.position.depth) index--;
+    const index = Math.max(0, indexAtDepth(trail, nav.position.depth));
     const turn = trail[index];
     if (turn) nav.selectCheckpoint(turn, true);
   }
@@ -552,7 +570,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   function moveHistory(delta: -1 | 1): void {
     historyDirection = delta;
     const trail = historyTrail();
-    const index = history ? trail.findIndex(turn => turn.id === nav.turn.id) : trail.length;
+    const index = history ? historyIndex(trail, nav.turn) : trail.length;
     const next = index + delta;
     if (next >= trail.length) { returnLive(); return; }
     if (next < 0 || !trail[next]) return;
@@ -753,7 +771,8 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       addHit(0, 0, expandWidth, toggleSidebar);
     }
     let x = 0;
-    for (const branch of list.slice(from)) {
+    for (let i = from; i < list.length; i++) {
+      const branch = list[i];
       const size = Math.min(available - x, tabWidth(branch));
       if (size < 6) break;
       const active = branch.id === branchId;
@@ -792,7 +811,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     const palette = terminal.palette;
     const turn = nav.turn;
     const trail = historyTrail();
-    const index = trail.findIndex(item => item.id === turn.id);
+    const index = historyIndex(trail, turn);
     const precedents = trail.slice(Math.max(0, index - Math.min(2, Math.max(0, count - 4))), Math.max(0, index));
     const title = (item: Turn) => `Z${item.depth}: ${safeText(item.label)}`;
     const headers = precedents.map((item, index) => {
@@ -818,23 +837,30 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     const divider = reply && canShowDiff && replyCount !== 0 ? 2 : 0;
     const offsetKey = historyScrollKey();
     const requested = nav.state.offsets[offsetKey] ?? 0;
-    historyLastOffset = replyCount === undefined || diffCount === undefined ? undefined
-      : Math.max(0, replyCount + divider + diffCount - room);
+    // While the off-screen diff is unpaged, the reader can already scroll
+    // through the known reply and reach the divider to request the diff.
+    historyLastOffset = replyCount === undefined ? undefined
+      : Math.max(diffCount === undefined ? requested : 0, replyCount + divider + (diffCount ?? 1) - room);
     const from = Math.min(historyLastOffset ?? requested, requested);
-    if (reply) pager.request(reply, from, Math.min(room + 5, Math.max(0, (replyCount ?? Infinity) - from)));
-    if (canShowDiff && (replyCount ?? 0) + divider < from + room + 5) {
-      pager.request(diff, Math.max(0, from - (replyCount ?? 0) - divider), room + 5);
+    if (reply) pager.request(reply, from, Math.min(room, Math.max(0, (replyCount ?? Infinity) - from)));
+    const diffStart = (replyCount ?? 0) + divider;
+    if (canShowDiff && diffStart < from + room) {
+      pager.request(diff, Math.max(0, from - diffStart), Math.min(room, from + room - diffStart));
     }
     // Queue the active page first, then warm a few turns while its frame is being prepared.
     for (const step of [1, 2, 3, 4, 5, 6, -1]) {
       const neighbor = trail[index + step * historyDirection];
       if (!neighbor) continue;
+      const offset = nav.state.offsets[`${historyMode === "full" ? "reply" : historyMode}:${neighbor.id}`] ?? 0;
+      let diffAt = 0;
       if (historyMode !== "diff" && neighbor.dialogue) {
-        pager.request(fileDocument(neighbor.dialogue.path, format, inner - 1, { root: nav.workspace.root, oid: neighbor.oid }),
-          0, room, { prefetch: true });
+        const doc = fileDocument(neighbor.dialogue.path, format, inner - 1, { root: nav.workspace.root, oid: neighbor.oid });
+        const lines = pager.total(doc);
+        pager.request(doc, offset, Math.min(room, Math.max(0, (lines ?? Infinity) - offset)), { prefetch: true });
+        if (lines) diffAt = lines + 2;
       }
-      if (historyMode === "diff" || !neighbor.dialogue || neighbor.changes?.files !== 0) {
-        pager.request(diffDocument(neighbor), 0, room, { prefetch: true });
+      if (diffAt < offset + room && (historyMode === "diff" || !neighbor.dialogue || neighbor.changes?.files !== 0)) {
+        pager.request(diffDocument(neighbor), Math.max(0, offset - diffAt), Math.min(room, offset + room - diffAt), { prefetch: true });
       }
     }
     if (waitForPage) {
@@ -877,7 +903,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     const doc = document();
     const total = pager.total(doc);
     const offset = alternate?.offset ?? nav.offset;
-    const chosen = trail.findIndex(turn => turn.id === current.id);
+    const chosen = indexAtDepth(trail, current.depth);
     treeSize = width >= 49 ? Math.min(24, Math.floor(width / 3)) : 0;
     treeAt = left;
     const room = width - treeSize;
@@ -892,12 +918,12 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     const headers = review ? 2 : 1;
     const rows = Math.max(0, count - headers - 1);
     if (!conflict) {
-      pager.request(doc, offset, rows + 8);
+      pager.request(doc, offset, rows);
       if (!alternate) {
         const neighbor = drawerDirection < 0 ? (turn: Turn) => nav.previous(turn) : (turn: Turn) => nav.next(turn);
         let upcoming = neighbor(current);
         for (let count = 0; upcoming && count < 6; count++) {
-          pager.request(diffDocument(upcoming), nav.state.offsets[upcoming.id] ?? 0, rows + 8, { prefetch: true });
+          pager.request(diffDocument(upcoming), nav.state.offsets[upcoming.id] ?? 0, rows, { prefetch: true });
           upcoming = neighbor(upcoming);
         }
       }
@@ -1032,8 +1058,8 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   }
 
   function draw(): void {
-    pager.beginFrame();
     const { width, height, left, cols, rows } = geometry();
+    pager.beginFrame(height);
     const paneWidth = width - left;
     const previousHit = hit;
     hit = [];
@@ -1076,11 +1102,15 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     } else hit.push(...cachedSidebar.hit);
     const top = topRow(paneWidth, left);
     hit.push(...bodyHits);
-    const screen = cachedSidebar.rows.map((row, y) => [...row, ...(y === 0 ? top : body[y - 1])]);
-    overlayRows(screen, width);
+    let screen = [top, ...body];
+    if (overlay) {
+      screen = screen.map((row, y) => [...cachedSidebar.rows[y], ...row]);
+      overlayRows(screen, width);
+    }
     const cursor = !drawer && !history && !overlay && frame?.cursor && frame.cursor.x < paneWidth && frame.cursor.y < height - 1
       ? { x: left + frame.cursor.x, y: frame.cursor.y + 1, shape: frame.cursor.shape } : null;
-    if (terminal.paint(screen, cursor, !drawer && !history && !overlay && !!frame?.mouseMotion)) {
+    if (terminal.paint(screen, cursor, !drawer && !history && !overlay && !!frame?.mouseMotion,
+      overlay || !left ? undefined : cachedSidebar.rows, overlay ? 0 : left)) {
       paintedTurn = turnKey && !overlay && !alternate ? { region, key: turnKey } : undefined;
       visibleWorktrees = cachedSidebar.worktrees;
       if (visibleWorktrees) worktreeOffsets.set(visibleWorktrees.workspaceId, visibleWorktrees);

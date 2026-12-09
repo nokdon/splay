@@ -96,6 +96,10 @@ export class Store {
     return decode(this.db.prepare("SELECT data FROM branches WHERE id = ?").get(id));
   }
 
+  branches(): Branch[] {
+    return this.db.prepare("SELECT data FROM branches ORDER BY rowid").all().map(row => decode<Branch>(row)!);
+  }
+
   branchNames(workspaceId: string): Set<string> {
     const rows = this.db.prepare(`SELECT json_extract(data, '$.name') AS name FROM branches
       WHERE json_extract(data, '$.workspaceId') = ? AND json_extract(data, '$.path') IS NOT NULL`).all(workspaceId);
@@ -116,6 +120,10 @@ export class Store {
 
   turn(id: string): Turn | undefined {
     return decode(this.db.prepare("SELECT data FROM turns WHERE id = ?").get(id));
+  }
+
+  turnMetadata(id: string): Turn | undefined {
+    return decode(this.db.prepare("SELECT json_remove(data, '$.agent') AS data FROM turns WHERE id = ?").get(id));
   }
 
   firstPrompt(branchId: string): string | undefined {
@@ -214,7 +222,7 @@ export class Store {
     return {
       revision,
       workspaces: this.workspaces(),
-      branches: this.db.prepare("SELECT data FROM branches ORDER BY rowid").all().map(row => decode<Branch>(row)!),
+      branches: this.branches(),
       turns: turns.all().map(row => decode<Turn>(row)!),
       view: this.view() ?? null,
     };

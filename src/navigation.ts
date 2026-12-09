@@ -1,13 +1,15 @@
-import type { Branch, Position, Snapshot, Turn, ViewState, Workspace } from "./types";
+import type { Branch, Position, Snapshot, SnapshotUpdate, Turn, ViewState, Workspace } from "./types";
 
 export class Navigation {
   private readonly workspaces = new Map<string, Workspace>();
+  private spaceOrder: Workspace[] = [];
+  private readonly spaceIndex = new Map<string, number>();
   private readonly branches = new Map<string, Branch>();
   private readonly branchesBySpace = new Map<string, Branch[]>();
   private readonly turns = new Map<string, Turn>();
   private readonly trails = new Map<string, Turn[]>();
   private readonly byDepth = new Map<string, Map<number, Turn>>();
-  private readonly siblings = new Map<string, string[]>();
+  private readonly rails = new Map<string, { branches: Branch[]; slots: Map<string, number> }>();
   private readonly groupsByBranch = new Map<string, string[]>();
   readonly state: ViewState;
 
@@ -18,33 +20,36 @@ export class Navigation {
   }
 
   load(snapshot: Snapshot): void {
-    const workspaceIndex = [...this.workspaces.keys()].indexOf(this.state.workspaceId);
+    const workspaceIndex = this.spaceIndex.get(this.state.workspaceId) ?? 0;
+    this.spaceOrder = snapshot.workspaces;
+    this.spaceIndex.clear();
     this.workspaces.clear();
     this.branches.clear();
     this.branchesBySpace.clear();
     this.turns.clear();
     this.trails.clear();
     this.byDepth.clear();
-    this.siblings.clear();
+    this.rails.clear();
     this.groupsByBranch.clear();
-    for (const workspace of snapshot.workspaces) this.workspaces.set(workspace.id, workspace);
-    for (const turn of snapshot.turns) {
-      this.turns.set(turn.id, turn);
-      let depths = this.byDepth.get(turn.branchId);
-      if (!depths) this.byDepth.set(turn.branchId, depths = new Map());
-      depths.set(turn.depth, turn);
+    for (const [i, workspace] of snapshot.workspaces.entries()) {
+      this.workspaces.set(workspace.id, workspace);
+      this.spaceIndex.set(workspace.id, i);
     }
+    for (const turn of snapshot.turns) this.indexTurn(turn);
+    const siblings = new Map<string, string[]>();
     for (const branch of snapshot.branches) {
       this.branches.set(branch.id, branch);
       const workspaceBranches = this.branchesBySpace.get(branch.workspaceId) ?? [];
       workspaceBranches.push(branch);
       this.branchesBySpace.set(branch.workspaceId, workspaceBranches);
       if (!branch.fromBranchId || !branch.path) continue;
-      let group = this.siblings.get(branch.forkTurnId);
-      if (!group) this.siblings.set(branch.forkTurnId, group = [branch.fromBranchId]);
+      let group = siblings.get(branch.forkTurnId);
+      if (!group) siblings.set(branch.forkTurnId, group = [branch.fromBranchId]);
       group.push(branch.id);
     }
-    for (const [fork, ids] of this.siblings) {
+    for (const [fork, ids] of siblings) {
+      const branches = ids.map(id => this.branches.get(id)!).filter(branch => !!branch.path);
+      this.rails.set(fork, { branches, slots: new Map(branches.map((branch, index) => [branch.id, index])) });
       for (const id of ids) {
         let groups = this.groupsByBranch.get(id);
         if (!groups) this.groupsByBranch.set(id, groups = []);
@@ -58,10 +63,33 @@ export class Navigation {
       }
     }
     if (!this.hasSpace) {
-      const ids = [...this.workspaces.keys()];
-      this.state.workspaceId = ids[Math.min(Math.max(0, workspaceIndex), ids.length - 1)] ?? "";
+      this.state.workspaceId = this.spaceOrder[Math.min(workspaceIndex, this.spaceOrder.length - 1)]?.id ?? "";
     }
     if (this.hasSpace) this.selectWorkspace(this.state.workspaceId);
+  }
+
+  private indexTurn(turn: Turn): void {
+    this.turns.set(turn.id, turn);
+    let depths = this.byDepth.get(turn.branchId);
+    if (!depths) this.byDepth.set(turn.branchId, depths = new Map());
+    depths.set(turn.depth, turn);
+  }
+
+  update(changes: SnapshotUpdate): void {
+    for (const branch of changes.branches) {
+      const peers = this.workspaceBranches(branch.workspaceId);
+      peers[peers.indexOf(this.branches.get(branch.id)!)] = branch;
+      for (const fork of this.groupsByBranch.get(branch.id) ?? []) {
+        const rail = this.rails.get(fork)!;
+        const slot = rail.slots.get(branch.id);
+        if (slot !== undefined) rail.branches[slot] = branch;
+      }
+      this.branches.set(branch.id, branch);
+    }
+    for (const turn of changes.turns) {
+      this.indexTurn(turn);
+      this.trails.delete(turn.branchId);
+    }
   }
 
   get hasSpace(): boolean {
@@ -84,8 +112,8 @@ export class Navigation {
     return this.branches.get(this.position.branchId)!;
   }
 
-  tasks(): Workspace[] {
-    return [...this.workspaces.values()];
+  tasks(): readonly Workspace[] {
+    return this.spaceOrder;
   }
 
   checkpoint(id: string): Turn | undefined {
@@ -129,9 +157,10 @@ export class Navigation {
   }
 
   shiftWorkspace(delta: number): void {
-    const ids = [...this.workspaces.keys()];
-    const index = ids.indexOf(this.state.workspaceId);
-    this.selectWorkspace(ids[(index + delta + ids.length) % ids.length]);
+    const index = this.spaceIndex.get(this.state.workspaceId);
+    if (index === undefined) return;
+    const count = this.spaceOrder.length;
+    this.selectWorkspace(this.spaceOrder[(index + delta + count) % count].id);
   }
 
   private family(branchId: string, depth: number, preferred: string | null): string | null {
@@ -169,6 +198,7 @@ export class Navigation {
     for (let turn = this.turns.get(branch.tipId); turn; turn = this.previous(turn)) trail.push(turn);
     trail.reverse();
     this.trails.set(branch.id, trail);
+    if (this.trails.size > 16) this.trails.delete(this.trails.keys().next().value!);
     return trail;
   }
 
@@ -198,21 +228,25 @@ export class Navigation {
   }
 
   rail(): Branch[] {
-    const ids = this.position.forkTurnId ? this.siblings.get(this.position.forkTurnId) : undefined;
-    return (ids ?? [this.branch.id]).map(id => this.branches.get(id)!).filter(branch => !!branch.path);
+    const fork = this.position.forkTurnId;
+    return (fork && this.rails.get(fork)?.branches) || (this.branch.path ? [this.branch] : []);
   }
 
   sibling(delta: -1 | 1): { branch: Branch; turn: Turn } | undefined {
-    const rail = this.rail();
-    const branch = rail[rail.findIndex(item => item.id === this.branch.id) + delta];
+    const fork = this.position.forkTurnId;
+    const rail = fork ? this.rails.get(fork) : undefined;
+    if (!rail) return;
+    const index = rail.slots.get(this.branch.id) ?? -1;
+    const branch = rail.branches[index + delta];
     return branch ? { branch, turn: this.atDepth(branch, this.position.depth) } : undefined;
   }
 
-  x(delta: -1 | 1): void {
+  x(delta: -1 | 1): boolean {
     const target = this.sibling(delta);
-    if (!target) return;
+    if (!target) return false;
     this.position.branchId = target.branch.id;
     this.position.turnId = target.turn.id;
+    return true;
   }
 
   selectBranch(id: string, showTip = false, keepDepth = false): void {

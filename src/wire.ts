@@ -18,18 +18,31 @@ const maxMessage = 8 * 1024 * 1024;
 const maxQueue = 4 * maxMessage;
 
 export function listenFrames(socket: Socket, receive: (message: unknown) => void): void {
-  let buffer = "";
+  let fragments: string[] = [];
+  let pendingLength = 0;
   socket.setEncoding("utf8").on("data", (chunk: string) => {
-    buffer += chunk;
-    let newline: number;
+    let start = 0;
     try {
-      while ((newline = buffer.indexOf("\n")) !== -1) {
-        if (newline > maxMessage) throw new Error("Message too large");
-        const line = buffer.slice(0, newline);
-        buffer = buffer.slice(newline + 1);
+      while (start < chunk.length) {
+        const newline = chunk.indexOf("\n", start);
+        const end = newline < 0 ? chunk.length : newline;
+        const part = chunk.slice(start, end);
+        pendingLength += part.length;
+        if (pendingLength > maxMessage) throw new Error("Message too large");
+        if (newline < 0) {
+          fragments.push(part);
+          break;
+        }
+        let line = part;
+        if (fragments.length) {
+          fragments.push(part);
+          line = fragments.join("");
+          fragments = [];
+        }
+        pendingLength = 0;
         receive(JSON.parse(line));
+        start = newline + 1;
       }
-      if (buffer.length > maxMessage) throw new Error("Message too large");
     } catch (error) {
       socket.destroy(error as Error);
     }

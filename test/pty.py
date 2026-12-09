@@ -1012,7 +1012,16 @@ def test_historical_fork_context(env, folder):
                     assert launch["args"][-2:] == ["resume", session["id"]]
                     assert "features.memories=false" in launch["args"]
                 else:
-                    assert launch["args"] == ["--resume", session["id"]] and launch["memory"] == "1"
+                    settings, payload, *resume = launch["args"]
+                    assert settings == "--settings" and resume == ["--resume", session["id"]]
+                    assert launch["memory"] == "1"
+                    notice, = json.loads(payload)["hooks"]["Notification"]
+                    assert "permission_prompt" in notice["matcher"].split("|")
+                    hook, = notice["hooks"]
+                    assert hook["type"] == "command" and hook["async"]
+                    _, relay, socket_path, branch_id, token = shlex.split(hook["command"])
+                    assert Path(relay).name == "notification-hook.js"
+                    assert socket_path == env["SPLAY_SOCKET"] and branch_id == fork["id"] and token
             else:
                 assert "session" not in fork and not launch_path.exists()
 

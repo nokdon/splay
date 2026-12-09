@@ -145,3 +145,49 @@ test("previews embedded PNGs and reads linked images from the selected Git check
   assert.ok(text(old).includes("Chart from this turn"));
   assert.ok(text(old).includes("https://example.test/chart.png"));
 });
+
+test("diff pages resume gutter numbering across blocks, context runs, files and hunks", async t => {
+  const { root } = await fixture(t, "");
+  const path = join(root, "large.diff");
+  const lines = ["diff --git a/a.js b/a.js", "+++ b/a.js", "@@ -8,3 +14,107 @@"];
+  for (let i = 0; i < 105; i++) lines.push("+const value = " + i);
+  lines.push("-removed", " shared", " last", "diff --git a/b.txt b/b.txt", "+++ b/b.txt",
+    "@@ -200,0 +300,2 @@", "+hello", "+world");
+  await writeFile(path, lines.join("\n") + "\n");
+  const worker = new Worker(join(__dirname, "..", "dist", "page-worker.js"));
+  t.after(() => worker.terminate());
+  for (const start of [96, 17]) {
+    const ready = once(worker, "message");
+    worker.postMessage([{ source: { path, kind: "diff" }, start }]);
+    const [[{page}]] = await ready;
+    assert.equal(page.rows[0].tone, "addition");
+    assert.equal(page.rows[0].next, 14 + start - 3);
+    if (start === 96) {
+      assert.deepEqual(page.rows.slice(12).map(row => [row.tone, row.old, row.next]), [
+        ["deletion", 8, undefined], ["gutter", 9, 119], ["gutter", 10, 120],
+        ["file", undefined, undefined], [undefined, undefined, undefined], ["hunk", undefined, undefined],
+        ["addition", undefined, 300], ["addition", undefined, 301],
+      ]);
+    }
+  }
+});
+
+test("word wrapping preserves Unicode widths, word boundaries and ANSI sequences", () => {
+  const { cellWidth, clip, wrapLine } = require("../dist/text");
+  for (const text of ["", "many   small words ", "😀x 界  abc界".repeat(90), "a\u0301👨‍👧‍👦".repeat(20),
+    "prefix \x1b[34mblue\x1b[0m tail".repeat(20)]) {
+    for (const width of [1, 2, 7, 24, 80]) {
+      const expected = [];
+      let rest = text;
+      while (width > 1 && cellWidth(rest) > width) {
+        let prefix = clip(rest, width);
+        const space = prefix.lastIndexOf(" ");
+        if (space > Math.floor(prefix.length / 2)) prefix = prefix.slice(0, space);
+        if (!prefix) break;
+        expected.push(prefix);
+        rest = rest.slice(prefix.length).replace(/^ /, "");
+      }
+      assert.deepEqual(wrapLine(text, width), [...expected, rest]);
+    }
+  }
+});

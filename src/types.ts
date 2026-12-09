@@ -251,6 +251,13 @@ export interface Snapshot {
   view: ViewState | null;
 }
 
+// Only existing branches and their newly appended checkpoints can be patched.
+export interface SnapshotUpdate {
+  revision: number;
+  branches: Branch[];
+  turns: Turn[];
+}
+
 export const pageSize = 48;
 
 export interface PatchSource {
@@ -299,6 +306,7 @@ export interface RequestMap {
   attach: { params: { directory: string; name?: string; environment?: AgentEnvironment; newTask?: boolean }; result: Workspace };
   snapshot: { params: null | { metadata: true }; result: Snapshot };
   snapshotIfChanged: { params: { revision: number }; result: Snapshot | null };
+  snapshotUpdates: { params: { revision: number }; result: Snapshot | SnapshotUpdate | null };
   fork: { params: { turnId: string; branchId: string; name?: string }; result: Branch };
   forkNative: { params: { turnId: string; branchId: string; name?: string }; result: Branch };
   forkWithContext: { params: { turnId: string; branchId: string; agent: AgentName; name?: string; approval?: string };
