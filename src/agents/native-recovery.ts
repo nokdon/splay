@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { readFile, readdir, realpath, stat } from "node:fs/promises";
-import { basename, isAbsolute, join, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
@@ -77,13 +77,15 @@ async function agyPaths(home: string, cwd: string, sessionId?: string): Promise<
 }
 
 async function safeLog(home: string, agent: AgentName, path: string): Promise<LogFile | undefined> {
-  const name = basename(path);
-  const prefix = agent === "codex" ? /^(?:sessions|archived_sessions)\//u : agent === "claude" ? /^projects\//u : /^brain\//u;
-  const id = agent === "agy" ? relative(home, path).split("/")[1] :
-    /(?:^|[-_])([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.jsonl$/iu.exec(name)?.[1];
-  if (!uuid(id) || !prefix.test(relative(home, path)) || !path.endsWith(".jsonl")) return;
+  if (!path.endsWith(".jsonl")) return;
   const file = await realpath(path).catch(() => undefined);
-  if (file && under(home, file) && file === path && (await stat(file).catch(() => undefined))?.isFile()) return { path: file, id };
+  if (!file || !under(home, file)) return;
+  const prefix = agent === "codex" ? /^(?:sessions|archived_sessions)\//u : agent === "claude" ? /^projects\//u : /^brain\//u;
+  if (!prefix.test(relative(home, file)) || basename(file) !== basename(path)) return;
+  const id = agent === "agy" ? relative(home, file).split("/")[1] :
+    /(?:^|[-_])([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.jsonl$/iu.exec(basename(file))?.[1];
+  if (!uuid(id) || (agent === "agy" && id !== basename(dirname(dirname(dirname(path)))))) return;
+  if ((await stat(file).catch(() => undefined))?.isFile()) return { path: file, id };
 }
 
 type Prompt = Extract<ReturnType<typeof nativeEvents>[number], { kind: "prompt" }>;

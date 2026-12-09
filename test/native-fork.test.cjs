@@ -135,6 +135,34 @@ test("legacy Antigravity replies recover the omitted middle from the full transc
   assert.deepEqual(result, { exchanges: [{ depth: 1, prompt: "earlier question", reply: complete }], gaps: [] });
 });
 
+test("Codex recovery resolves provider-home aliases before checking the indexed rollout path", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "splay-restore-alias-")));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const directory = join(root, "actual");
+  const home = join(root, "alias");
+  const cwd = join(root, "worktree");
+  const sessionId = randomUUID();
+  const turnId = randomUUID();
+  const timestamp = new Date().toISOString();
+  await mkdir(join(directory, "sessions"), { recursive: true });
+  await symlink(directory, home);
+  const rollout = join(home, "sessions", `rollout-${sessionId}.jsonl`);
+  const event = payload => ({ type: "event_msg", timestamp, payload: { turn_id: turnId, ...payload } });
+  await writeFile(rollout, [
+    { type: "session_meta", payload: { id: sessionId, cwd, source: "cli" } },
+    event({ type: "user_message", message: "earlier question" }),
+    event({ type: "task_complete", last_agent_message: "Recovered answer" }),
+  ].map(row => JSON.stringify(row)).join("\n") + "\n");
+  const index = new DatabaseSync(join(home, "state_5.sqlite"));
+  index.exec("CREATE TABLE threads (cwd TEXT, rollout_path TEXT)");
+  index.prepare("INSERT INTO threads VALUES (?, ?)").run(cwd, rollout);
+  index.close();
+  const recovery = new NativeRecovery({ cwd, path: "", codexHome: home });
+  const turn = { id: "legacy", branchId: "branch", dialogue: { agent: "codex", at: Date.parse(timestamp) } };
+  const recovered = await recovery.find(turn, { id: "branch" }, cwd, "earlier question");
+  assert.equal(recovered?.reply, "Recovered answer");
+});
+
 test("a delayed provider completion repairs the recorded preview for the same turn", () => {
   const at = Date.now();
   const session = { agent: "codex", id: randomUUID(), cwd: "/worktree" };
