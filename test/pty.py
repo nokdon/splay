@@ -1021,7 +1021,8 @@ def test_historical_fork_context(env, folder):
                     assert hook["type"] == "command" and hook["async"]
                     _, relay, socket_path, branch_id, token = shlex.split(hook["command"])
                     assert Path(relay).name == "notification-hook.js"
-                    assert socket_path == env["SPLAY_SOCKET"] and branch_id == fork["id"] and token
+                    assert Path(socket_path).resolve(strict=True) == Path(env["SPLAY_SOCKET"]).resolve(strict=True)
+                    assert branch_id == fork["id"] and token
             else:
                 assert "session" not in fork and not launch_path.exists()
 

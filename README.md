@@ -130,6 +130,8 @@ The bundled chimes come from Herdr and retain their Apache 2.0 license. [Sound a
 
 Scroll over the worktree list to browse it while the active branch stays open. Click a sidebar row or tab to switch. Right-click for space and branch actions. The sidebar's **? help** lists the rest of the keys.
 
+In Tilix, open **Preferences → Shortcuts** if W-axis keys scroll the terminal or select a Tilix pane. Disable or reassign **Scroll up** and **Scroll down** to let Splay receive Ctrl+Shift+↑ / ↓. To select a space directly with Alt+1…9, clear the matching numbered terminal shortcuts. You can also use Ctrl+B → **Switch space** with the Tilix bindings in place. [Tilix default shortcuts](https://github.com/gnunn1/tilix/blob/master/data/gsettings/com.gexperts.Tilix.gschema.xml)
+
 On macOS, use Option+arrows. In Ghostty set `macos-option-as-alt = left`. In iTerm2 set the Left Option Key to **+Esc** under **Profiles → Keys**. Ctrl+arrows also work when the desktop delivers them. [Ghostty settings](https://ghostty.org/docs/config/reference#macos-option-as-alt) · [iTerm2 keys](https://iterm2.com/documentation-preferences-profiles-keys.html)
 
 Splay inherits your terminal background by default. The sidebar traces the active worktree's ancestry in amber. When the terminal reports its colors, active tabs and menus get a light tint and diff lines get green and red shading. Open `Ctrl+B` and choose **Toggle transparent background** to save a preference. `splay --opaque` uses a solid neutral background for one launch.
