@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { lstat, mkdir, mkdtemp, opendir, readlink, realpath, rename, rm, rmdir, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import type { DiffStat, Repository } from "./types";
@@ -41,8 +42,15 @@ export async function deviceId(path: string): Promise<bigint> {
   return (await stat(path, { bigint: true })).dev;
 }
 
+async function checkCheckpointRoot(root: string): Promise<void> {
+  if (root === await realpath(homedir()).catch(() => undefined)) {
+    throw new Error("Splay cannot snapshot your home directory. Open a dedicated Git checkout.");
+  }
+}
+
 export async function inspectRepository(directory: string): Promise<Repository> {
   const root = await realpath((await git(directory, ["rev-parse", "--show-toplevel"])).toString().replace(/\n$/, ""));
+  await checkCheckpointRoot(root);
   const gitDir = await realpath((await git(root, ["rev-parse", "--absolute-git-dir"])).toString().replace(/\n$/, ""));
   const sourceDevice = await deviceId(root);
   if (sourceDevice === await deviceId(gitDir) && (gitDir === join(root, ".git") || !gitDir.startsWith(root + "/"))) {
@@ -87,12 +95,14 @@ async function scratchIndex<T>(
 }
 
 export async function workingTree(directory: string, scratchRoot: string): Promise<string> {
+  const root = await realpath(directory);
+  await checkCheckpointRoot(root);
   return scratchIndex(scratchRoot, async env => {
-    const tracked = await git(directory, ["ls-files", "--stage", "-z"]);
-    await git(directory, ["read-tree", "--empty"], env);
-    if (tracked.length) await git(directory, ["update-index", "-z", "--index-info"], env, tracked);
-    await git(directory, ["add", "-A", "--", "."], env);
-    return (await git(directory, ["write-tree"], env)).toString().trim();
+    const tracked = await git(root, ["ls-files", "--stage", "-z"]);
+    await git(root, ["read-tree", "--empty"], env);
+    if (tracked.length) await git(root, ["update-index", "-z", "--index-info"], env, tracked);
+    await git(root, ["add", "-A", "--", "."], env);
+    return (await git(root, ["write-tree"], env)).toString().trim();
   });
 }
 

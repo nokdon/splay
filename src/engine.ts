@@ -270,9 +270,26 @@ export class Engine {
     if (dependent) throw new Error(`Space ${dependent.name} uses this worktree as its repository. Close it first.`);
   }
 
-  attach(directory: string, requestedName?: string, newTask = false): Promise<Workspace> {
+  async attach(directory: string, requestedName?: string, newTask = false): Promise<Workspace> {
+    const repo = await git.inspectRepository(directory);
+    if (this.closing) throw new Error("Splay is shutting down");
+    const existing = () => {
+      if (newTask) return;
+      return requestedName === undefined
+        ? this.store.defaultWorkspace(repo.root) : this.store.findWorkspace(repo.root, requestedName);
+    };
+    const saved = existing();
+    if (saved) {
+      this.checkSpaceOpen(saved.id);
+      return saved;
+    }
+
     return this.mutate(async () => {
-      const repo = await git.inspectRepository(directory);
+      const saved = existing();
+      if (saved) {
+        this.checkSpaceOpen(saved.id);
+        return saved;
+      }
       let name = requestedName ?? "main";
       if (newTask) {
         const names = this.store.taskNames(repo.root);
@@ -284,10 +301,6 @@ export class Engine {
         }
         if (!validName(name) || names.has(name)) throw new Error("Enter a unique chat name of up to 64 characters");
       }
-      const existing = !newTask && requestedName === undefined
-        ? this.store.defaultWorkspace(repo.root) : this.store.findWorkspace(repo.root, name);
-      if (existing) return existing;
-
       const workspace: Workspace = {
         ...repo, id: randomUUID(), rootTurnId: randomUUID(), mainBranchId: randomUUID(), name,
       };

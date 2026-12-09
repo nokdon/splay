@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const { existsSync } = require("node:fs");
-const { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } = require("node:fs/promises");
+const { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { test } = require("node:test");
@@ -40,6 +40,56 @@ async function fresh(t, separateGitDir) {
   });
   return fixture;
 }
+
+test("rejects an accidental home repository before creating a checkpoint", async t => {
+  const { repo: home, state, engine } = await fresh(t);
+  const originalHome = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => {
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+  });
+  const outsideProject = join(home, "Downloads");
+  await mkdir(outsideProject);
+  await writeFile(join(outsideProject, "private.txt"), "fixture data\n");
+
+  await assert.rejects(engine.attach(outsideProject), /home directory/);
+  await assert.rejects(gitOps.workingTree(home, join(state, "scratch")), /home directory/);
+  assert.deepEqual(engine.store.journalEntries(), []);
+  assert.equal(git(home, "for-each-ref", "refs/splay"), "");
+  assert.equal(git(home, "ls-files", "--", "Downloads"), "");
+
+  const project = join(home, "project");
+  await mkdir(project);
+  git(project, "init", "--quiet");
+  assert.equal((await engine.attach(project)).root, await realpath(project));
+});
+
+test("reopens a saved workspace while a checkpoint is waiting on Git", async t => {
+  const { repo, engine } = await fresh(t);
+  const workspace = await engine.attach(repo);
+  const started = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  const workingTree = gitOps.workingTree;
+  t.mock.method(gitOps, "workingTree", async (...args) => {
+    started.resolve();
+    await released.promise;
+    return workingTree(...args);
+  });
+  const capturing = engine.capture(workspace.mainBranchId);
+  await started.promise;
+  let deadline;
+  try {
+    const timeout = new Promise((_, reject) => {
+      deadline = setTimeout(() => reject(new Error("Reattach is waiting for the Git checkpoint")), 1500);
+    });
+    assert.deepEqual(await Promise.race([engine.attach(repo), timeout]), workspace);
+  } finally {
+    clearTimeout(deadline);
+    released.resolve();
+    await capturing;
+  }
+});
 
 test("captures the dirty checkout without changing its HEAD or index, and forks immutable checkpoints", async t => {
   const { repo, engine } = await fresh(t);
