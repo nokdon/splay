@@ -35,6 +35,7 @@ export function wrapLine(text: string, width: number): string[] {
 }
 
 export function safeText(text: string): string {
+  if (!/[\x00-\x1f\x7f-\x9f]/.test(text)) return text;
   return text.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)/g, "")
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
     .replace(/\t/g, "    ").replace(/[\x00-\x1f\x7f-\x9f]/g, "");

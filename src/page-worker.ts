@@ -7,7 +7,7 @@ import { renderReplyMath } from "./math";
 import { renderPlotRequest, renderReplyGraphs } from "./reply-graphs";
 import { renderReplyImage } from "./reply-image";
 import { palette, rgbSgr } from "./theme";
-import type { CellRun, PatchSource, StyledLine } from "./types";
+import { pageSize, type CellRun, type PatchSource, type StyledLine } from "./types";
 import { safeText, wrapLine } from "./text";
 
 interface Token {
@@ -69,7 +69,6 @@ interface ReplyRow {
 const indexes = new Map<string, Index>();
 const replies = new Map<string, { bytes: number; rows: ReplyRow[] }>();
 const highlighted = new Map<string, { grammar: object; spans: Span[] }>();
-const blockSize = 64;
 const maxLineBytes = 2048;
 const languages: Record<string, string> = {
   ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
@@ -95,7 +94,7 @@ function tokens(value: Token | Token[] | string, output: Span[], sgr?: string): 
   if (typeof value === "string") {
     const previous = output.at(-1);
     if (previous && previous.sgr === sgr) previous.text += value;
-    else output.push({ text: value, sgr });
+    else output.push(sgr ? { text: value, sgr } : { text: value });
   } else if (Array.isArray(value)) {
     for (const token of value) tokens(token, output, sgr);
   } else {
@@ -103,7 +102,7 @@ function tokens(value: Token | Token[] | string, output: Span[], sgr?: string): 
   }
 }
 
-function highlight(text: string, language?: string, fallback?: string): Span[] {
+function highlight(text: string, language?: string): Span[] {
   if (language && !plainFences.has(language)) {
     try {
       if (!prism.languages[language]) load(language);
@@ -118,11 +117,11 @@ function highlight(text: string, language?: string, fallback?: string): Span[] {
           highlighted.set(key, cached);
           if (highlighted.size > 4096) highlighted.delete(highlighted.keys().next().value!);
         }
-        return fallback ? cached.spans.map(span => span.sgr ? span : { text: span.text, sgr: fallback }) : cached.spans;
+        return cached.spans;
       }
     } catch { /* An unknown language still has a readable source view. */ }
   }
-  return [{ text, sgr: fallback }];
+  return [{ text }];
 }
 
 function indexDiff(index: DiffIndex, line: string): void {
@@ -202,10 +201,7 @@ function diffLine(raw: string, info: DiffLine): RenderLine {
   const text = safeText(raw);
   if (info.tone === "file") return { tone: info.tone, spans: [{ text, sgr: rgbSgr(38, palette.peach) + ";1" }] };
   if (info.tone === "hunk") return { tone: info.tone, spans: [{ text, sgr: rgbSgr(38, palette.amber) }] };
-  const fg = info.tone === "addition" ? rgbSgr(38, palette.emerald)
-    : info.tone === "deletion" ? rgbSgr(38, palette.rose) : undefined;
-  const spans = info.language ? [{ text: text[0], sgr: fg }, ...highlight(text.slice(1), info.language, fg)]
-    : [{ text, sgr: fg }];
+  const spans = info.language ? [{ text: text[0] }, ...highlight(text.slice(1), info.language)] : [{ text }];
   return { spans, tone: info.tone, old: info.old, next: info.next };
 }
 
@@ -327,7 +323,7 @@ async function replyPage(source: PatchSource, start: number): Promise<Page> {
     replies.set(key, cached);
     if (replies.size > 24) replies.delete(replies.keys().next().value!);
   }
-  const visible = cached.rows.slice(start, start + blockSize).map((row): RenderLine => {
+  const visible = cached.rows.slice(start, start + pageSize).map((row): RenderLine => {
     if (row.cells) return { cells: row.cells };
     if (row.prompt) return { tone: "prompt", spans: [{ text: row.text! }] };
     return { spans: row.language !== undefined ? highlight(row.text!, row.language) : markdown(row.text!) };
@@ -343,7 +339,7 @@ async function page(source: PatchSource, start: number): Promise<Page> {
     const index = indexFile(source, fd);
     const { offsets, bytes } = index;
     const total = offsets.length - Number(offsets.at(-1) === bytes);
-    const end = Math.min(start + blockSize, total);
+    const end = Math.min(start + pageSize, total);
     const rows: RenderLine[] = [];
     if (start >= end) return { start, total, rows, size: bytes };
     const length = (offsets[end] ?? bytes) - offsets[start];

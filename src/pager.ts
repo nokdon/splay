@@ -1,10 +1,9 @@
 import { Worker } from "node:worker_threads";
 import { join } from "node:path";
 import type { Page, RenderLine } from "./page-worker";
-import type { PatchSource, Turn } from "./types";
+import { pageSize, type PatchSource, type Turn } from "./types";
 import type { Client } from "./wire";
 
-export const pageSize = 64;
 const pageCacheSize = 160;
 
 interface CachedPage {
@@ -38,6 +37,7 @@ export class Pager {
   private readonly pages = new Map<string, CachedPage>();
   private readonly totals = new Map<string, number>();
   private readonly requiredPages = new Set<string>();
+  private readonly wantedPages = new Set<string>();
   private readonly loading = new Set<string>();
   private readonly failures = new Set<string>();
   private readonly waiting: PageRequest[] = [];
@@ -57,6 +57,13 @@ export class Pager {
 
   private dispatch(): void {
     if (this.closed || this.active || !this.waiting.length) return;
+    for (let index = this.waiting.length - 1; index >= 0; index--) {
+      const { key } = this.waiting[index];
+      if (this.wantedPages.has(key)) continue;
+      this.waiting.splice(index, 1);
+      this.loading.delete(key);
+    }
+    if (!this.waiting.length) return;
     // Let the visible page bypass queued readahead after a jump or change of direction.
     const visible = this.waiting.findIndex(request => this.requiredPages.has(request.key));
     const [request] = this.waiting.splice(Math.max(0, visible), 1);
@@ -80,6 +87,7 @@ export class Pager {
 
   beginFrame(): void {
     this.requiredPages.clear();
+    this.wantedPages.clear();
     this.readPage = undefined;
   }
 
@@ -102,12 +110,13 @@ export class Pager {
   request(document: Document, offset: number, rows: number, { live = false, prefetch = false } = {}): void {
     const key = document.key;
     if (!key || this.closed || rows < 1) return;
-    const source = this.source(document);
+    let source: Promise<PatchSource> | undefined;
     const total = this.totals.get(key);
     const from = Math.floor(offset / pageSize) * pageSize;
     for (let start = from; start < offset + rows; start += pageSize) {
       if (start > 0 && total !== undefined && start >= total && !live) break;
       const pageKey = `${key}:${start}`;
+      this.wantedPages.add(pageKey);
       if (!prefetch) this.requiredPages.add(pageKey);
       const cached = this.pages.get(pageKey);
       if (cached && (!live || Date.now() - cached.at < 32)) {
@@ -117,8 +126,13 @@ export class Pager {
       }
       if (this.loading.has(pageKey) || this.failures.has(pageKey)) continue;
       this.loading.add(pageKey);
+      source ??= this.source(document);
       void source.then(descriptor => {
         if (this.closed) return;
+        if (!this.wantedPages.has(pageKey)) {
+          this.loading.delete(pageKey);
+          return;
+        }
         const finish: PageRequest["finish"] = (page, error) => {
           this.loading.delete(pageKey);
           const required = this.requiredPages.has(pageKey);

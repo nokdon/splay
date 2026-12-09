@@ -206,13 +206,15 @@ function contentRow(line: RenderLine | undefined, width: number): CellRun[] {
   const bg = tone === "addition" ? addedBg : tone === "deletion" ? removedBg
     : tone === "file" || tone === "prompt" ? panelBg : tone === "hunk" ? espressoSidebar : defaultBg;
   const base = defaultFg + ";" + bg;
+  const plain = tone === "addition" ? emeraldFg + ";" + bg : tone === "deletion" ? roseFg + ";" + bg : base;
   const prefix = [blanks(1, base)];
   if (line?.old !== undefined || line?.next !== undefined) {
     const number = (value: number | undefined) => (value === undefined ? "" : String(value)).padStart(4);
-    prefix.push(cells(`${number(line.old)} ${number(line.next)} │ `, dimFg + ";" + bg));
+    const gutter = `${number(line.old)} ${number(line.next)} │ `;
+    prefix.push([gutter, gutter.length, dimFg + ";" + bg]);
   }
   const text = line?.cells ?? (line?.spans ?? []).map(span => cells(span.text,
-    span.sgr?.startsWith("38;") ? span.sgr + ";" + bg : span.sgr ? base + ";" + span.sgr : base));
+    span.sgr?.startsWith("38;") ? span.sgr + ";" + bg : span.sgr ? plain + ";" + span.sgr : plain));
   const runs = fit([...prefix, ...text], width, base);
   if (line) contentCache.set(line, { width, runs });
   return runs;
@@ -829,15 +831,16 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   function drawerRows(count: number, width: number, left: number, waitForPage: boolean): CellRun[][] | undefined {
     const { barStyle, sidebarBg, sidebarStyle } = layout;
     const trail = nav.trail();
+    const current = nav.turn;
     const doc = document();
     const total = pager.total(doc);
     const offset = alternate?.offset ?? nav.offset;
-    const chosen = trail.findIndex(turn => turn.id === nav.turn.id);
+    const chosen = trail.findIndex(turn => turn.id === current.id);
     treeSize = width >= 49 ? Math.min(24, Math.floor(width / 3)) : 0;
     treeAt = left;
     const room = width - treeSize;
     const review = alternate?.review;
-    const title = alternate?.title ?? `Z${nav.turn.depth}  ${safeText(nav.turn.label)}`;
+    const title = alternate?.title ?? `Z${current.depth}  ${safeText(current.label)}`;
     const controls = review
       ? review.preview.conflicts.length && review.kind === "apply"
         ? "Resolve conflicts in the source checkout  ·  Esc close"
@@ -850,8 +853,8 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       pager.request(doc, offset, rows + 8);
       if (!alternate) {
         const neighbor = drawerDirection < 0 ? (turn: Turn) => nav.previous(turn) : (turn: Turn) => nav.next(turn);
-        let upcoming = neighbor(nav.turn);
-        for (let count = 0; upcoming && count < 3; count++) {
+        let upcoming = neighbor(current);
+        for (let count = 0; upcoming && count < 6; count++) {
           pager.request(diffDocument(upcoming), nav.state.offsets[upcoming.id] ?? 0, rows + 8, { prefetch: true });
           upcoming = neighbor(upcoming);
         }
@@ -903,7 +906,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
         saveSoon();
         schedule();
       });
-      return [...(turn.id === nav.turn.id ? row.active : row.normal), divider, ...filled];
+      return [...(turn.id === current.id ? row.active : row.normal), divider, ...filled];
     });
   }
 
@@ -987,16 +990,6 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     const previousHit = hit;
     hit = [];
     const branch = nav.hasSpace ? nav.branch : undefined;
-    const sidebarKey = `${height}:${left}:${revision}:${paneInfoRevision}:${spinner}:${nav.state.workspaceId}:${branch?.id}`;
-    let cachedSidebar = sidebars.get(sidebarKey);
-    if (!cachedSidebar) {
-      const sidebar = sidebarRows(height, left);
-      cachedSidebar = { rows: sidebar, hit: hit.slice() };
-      sidebars.set(sidebarKey, cachedSidebar);
-      if (sidebars.size > 8) sidebars.delete(sidebars.keys().next().value!);
-    } else hit.push(...cachedSidebar.hit);
-    const side = cachedSidebar.rows;
-    const top = topRow(paneWidth, left);
     const cached = branch ? frames.get(branch.id) : undefined;
     const frame = cached?.cols === cols && cached.rows === rows ? cached : undefined;
     const info = branch ? infos.get(branch.id) : undefined;
@@ -1022,7 +1015,19 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       const text = brief || `${info?.program} exited (${info?.exitCode ?? 0})  ·  Ctrl+B to reopen`;
       body[body.length - 1] = fit([cells(" " + ellipsis(text, paneWidth - 1), layout.barStyle)], paneWidth, layout.barStyle);
     }
-    const screen = side.map((row, y) => [...row, ...(y === 0 ? top : body[y - 1])]);
+    const bodyHits = hit;
+    hit = [];
+    const sidebarKey = `${height}:${left}:${revision}:${paneInfoRevision}:${spinner}:${nav.state.workspaceId}:${branch?.id}`;
+    let cachedSidebar = sidebars.get(sidebarKey);
+    if (!cachedSidebar) {
+      const sidebar = sidebarRows(height, left);
+      cachedSidebar = { rows: sidebar, hit: hit.slice() };
+      sidebars.set(sidebarKey, cachedSidebar);
+      if (sidebars.size > 8) sidebars.delete(sidebars.keys().next().value!);
+    } else hit.push(...cachedSidebar.hit);
+    const top = topRow(paneWidth, left);
+    hit.push(...bodyHits);
+    const screen = cachedSidebar.rows.map((row, y) => [...row, ...(y === 0 ? top : body[y - 1])]);
     overlayRows(screen, width);
     const cursor = !drawer && !history && !overlay && frame?.cursor && frame.cursor.x < paneWidth && frame.cursor.y < height - 1
       ? { x: left + frame.cursor.x, y: frame.cursor.y + 1, shape: frame.cursor.shape } : null;

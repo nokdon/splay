@@ -199,6 +199,8 @@ export interface Snapshot {
   view: ViewState | null;
 }
 
+export const pageSize = 48;
+
 export interface PatchSource {
   path: string;
   kind: "diff" | "log" | "reply" | "code";
