@@ -14,7 +14,7 @@ import { carryOver, makeAgentFiles, Transcript } from "./agents/transcript";
 import { Store, type JournalEntry } from "./store";
 import { WorktreeWatch } from "./worktree-watch";
 import type { DialogueCapture } from "./pane-history";
-import type { AgentEnvironment, AgentName, AgentSession, AgentTurn, ApplyPreview, ApplyResult, Approval, Branch, ContextReview, ExportResult, LiveTurn, NativeBoundary, NativeSession, PaneProgram, PatchSource, PrunePreview, PruneResult, RaceEntry, Repository, Snapshot, Turn, ViewState, Workspace } from "./types";
+import type { AgentEnvironment, AgentName, AgentSession, AgentTurn, ApplyPreview, ApplyResult, Approval, Branch, ContextReview, ExportResult, LiveTurn, NativeBoundary, NativeSession, PaneProgram, PatchSource, PrunePreview, PruneResult, RaceEntry, Repository, Snapshot, SnapshotUpdate, Turn, ViewState, Workspace } from "./types";
 import { errorMessage } from "./types";
 
 interface Run {
@@ -93,6 +93,7 @@ export class Engine {
   private readonly watches?: WorktreeWatch;
   private queue: Promise<unknown> = Promise.resolve();
   private revision = 0;
+  private readonly recentChanges: { branchId: string; appendedTurnId?: string }[] = [];
   private closing = false;
 
   constructor(state: string, private readonly onChange: (revision: number) => void = () => {}, watchWorktrees = false) {
@@ -114,7 +115,7 @@ export class Engine {
     for (const name of await readdir(this.scratch)) {
       if (name.startsWith("index-")) await rm(join(this.scratch, name), { recursive: true, force: true });
     }
-    for (const branch of this.store.snapshot(this.revision).branches) {
+    for (const branch of this.store.branches()) {
       if (branch.status === "running" || branch.status === "approval") {
         this.store.putBranch({ ...branch, status: "error", live: undefined });
       }
@@ -122,7 +123,13 @@ export class Engine {
     }
   }
 
-  private changed(): void {
+  private changed(branchId?: string, appendedTurnId?: string): void {
+    // A structural edit, prune, or rewrite makes older deltas unusable. A client
+    // behind this window receives the authoritative SQLite snapshot.
+    if (branchId) {
+      this.recentChanges.push({ branchId, appendedTurnId });
+      if (this.recentChanges.length > 64) this.recentChanges.shift();
+    } else this.recentChanges.length = 0;
     this.onChange(++this.revision);
   }
 
@@ -242,6 +249,21 @@ export class Engine {
 
   snapshotIfChanged(revision: number): Snapshot | null {
     return this.revision === revision ? null : this.snapshot(true);
+  }
+
+  snapshotUpdates(revision: number): Snapshot | SnapshotUpdate | null {
+    if (revision === this.revision) return null;
+    const count = this.revision - revision;
+    if (count < 1 || count > this.recentChanges.length) return this.snapshot(true);
+    const branchIds = new Set<string>();
+    const turnIds = new Set<string>();
+    for (const change of this.recentChanges.slice(-count)) {
+      branchIds.add(change.branchId);
+      if (change.appendedTurnId) turnIds.add(change.appendedTurnId);
+    }
+    const branches = [...branchIds].map(id => required(this.store.branch(id), "Updated branch"));
+    const turns = [...turnIds].map(id => required(this.store.turnMetadata(id), "Appended turn"));
+    return { revision: this.revision, branches, turns };
   }
 
   saveView(view: ViewState, previous?: ViewState): void {
@@ -456,7 +478,7 @@ export class Engine {
       }
       const named: Branch = { ...branch, name, nameSource: "manual" };
       this.store.putBranch(named);
-      this.changed();
+      this.changed(branch.id);
       return named;
     });
   }
@@ -504,7 +526,7 @@ export class Engine {
       const named = this.withPromptName(branch, prompt);
       if (named !== branch) {
         this.store.putBranch(named);
-        this.changed();
+        this.changed(branch.id);
       }
     });
   }
@@ -553,7 +575,7 @@ export class Engine {
     if (!branch.changes) {
       const baseline = required(this.store.turn(workspace.rootTurnId), "Task baseline");
       this.store.putBranch({ ...branch, changes: await git.diffStat(workspace, baseline.oid, tip.oid) });
-      this.changed();
+      this.changed(branch.id);
     }
     return tip;
   }
@@ -580,7 +602,7 @@ export class Engine {
       if (branch.program !== program || branch.lastAgent !== lastAgent || savedSession?.id !== branch.session?.id || branch.contextFile !== savedContext) {
         this.store.putBranch({ ...branch, program, lastAgent, session: savedSession, contextFile: savedContext,
           sessionUncertain: shell ? branch.sessionUncertain : undefined });
-        this.changed();
+        this.changed(branch.id);
       }
       return pane;
     });
@@ -712,7 +734,7 @@ export class Engine {
         if (agent?.metadata.session) this.store.putSessionAnchor(agent.metadata.session, turn.id);
         this.store.finish(entry.id);
       });
-      this.changed();
+      this.changed(branch.id, turn.id);
       return turn;
     });
   }
@@ -767,7 +789,7 @@ export class Engine {
       });
       if (lock) this.sessionLocks.add(lock);
       this.agentRuns.set(branchId, job);
-      this.changed();
+      this.changed(branch.id);
       job.completion = this.finishAgent(branchId, agent, prompt, transcript, job, lock, {
         agent, executable, path, cwd: branch.path, sourceRoot: workspace.root, pool: workspace.pool, prompt, native,
         handoff: carryOver(parent, turnId => this.store.turn(turnId)), files, signal: job.controller.signal,
@@ -833,7 +855,7 @@ export class Engine {
       } catch (error) {
         await transcript.note(`Checkpoint failed: ${errorMessage(error)}`).catch(() => {});
         this.store.putBranch({ ...branch, live: { id: metadata.runId, agent, logPath: files.trace }, status: "error" });
-        this.changed();
+        this.changed(branch.id);
       } finally {
         if (lock) this.sessionLocks.delete(lock);
         this.agentRuns.delete(branchId);
@@ -854,7 +876,7 @@ export class Engine {
     const approval = job.permissions.values().next().value?.request;
     if (!branch.live) return;
     this.store.putBranch({ ...branch, live: { ...branch.live, approval }, status: approval ? "approval" : "running" });
-    this.changed();
+    this.changed(branch.id);
   }
 
   approve(branchId: string, id: string, allow: boolean): void {
@@ -1137,7 +1159,7 @@ export class Engine {
             if (!run.stopping) {
               this.runs.delete(branchId);
               this.store.putBranch({ ...branch, status: code === 0 ? "done" : "error" });
-              this.changed();
+              this.changed(branch.id);
             }
             resolve();
           });
@@ -1165,7 +1187,7 @@ export class Engine {
     this.runs.delete(branchId);
     const branch = required(this.store.branch(branchId), "Branch");
     this.store.putBranch({ ...branch, status: "done" });
-    this.changed();
+    this.changed(branch.id);
   }
 
   private abortJob(job: AgentJob): void {

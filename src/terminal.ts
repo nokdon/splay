@@ -48,6 +48,8 @@ export class TerminalScreen {
   private escapeTimer?: NodeJS.Timeout;
   private open = false;
   private previous: CellRun[][] = [];
+  private previousSidebar?: CellRun[][];
+  private previousLeft = 0;
   private cursor?: PaneCursor | null;
   private motion = false;
   private opaque = false;
@@ -172,7 +174,7 @@ export class TerminalScreen {
     this.previous = [];
   }
 
-  paint(rows: CellRun[][], cursor: PaneCursor | null = null, motion = false): boolean {
+  paint(rows: CellRun[][], cursor: PaneCursor | null = null, motion = false, sidebar?: CellRun[][], left = 0): boolean {
     if (!this.open || process.stdout.writableNeedDrain) return false;
     const { width, height } = this.dimensions();
     let output = "";
@@ -186,12 +188,10 @@ export class TerminalScreen {
       output = esc + "[0m" + esc + "[2J";
     }
 
-    for (let y = 0; y < rows.length; y++) {
-      const row = rows[y];
-      const previous = this.previous[y];
-      if (row === previous) continue;
-      let x = 0;
-      let oldX = 0;
+    const sameLayout = this.previous.length > 0 && this.previousLeft === left;
+    const paintRow = (y: number, x: number, row: CellRun[], previous?: CellRun[]) => {
+      if (row === previous) return;
+      let oldX = x;
       let oldIndex = 0;
       for (const [text, length, sgr = paneStyle] of row) {
         if (length < 1) continue;
@@ -228,7 +228,13 @@ export class TerminalScreen {
         }
         x += length;
       }
+    };
+    for (let y = 0; y < rows.length; y++) {
+      if (sidebar) paintRow(y, 0, sidebar[y], sameLayout ? this.previousSidebar?.[y] : undefined);
+      paintRow(y, left, rows[y], sameLayout ? this.previous[y] : undefined);
     }
+    this.previousSidebar = sidebar;
+    this.previousLeft = left;
     this.previous = rows;
     if (motion !== this.motion) {
       output += motion ? esc + "[?1003h" : esc + "[?1003l" + esc + "[?1002h";
