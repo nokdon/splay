@@ -101,15 +101,16 @@ Splay inherits your terminal background by default. The sidebar traces the activ
 
 ## Development
 
-[![CI](https://github.com/nokdon/splay/actions/workflows/test.yml/badge.svg)](https://github.com/nokdon/splay/actions/workflows/test.yml) [![MIT license](https://img.shields.io/badge/license-MIT-666666)](LICENSE)
+[![Fast CI](https://github.com/nokdon/splay/actions/workflows/test.yml/badge.svg)](https://github.com/nokdon/splay/actions/workflows/test.yml) [![MIT license](https://img.shields.io/badge/license-MIT-666666)](LICENSE)
 
 ```sh
 git clone https://github.com/nokdon/splay.git
 cd splay
 npm ci
 npm test
-npm run test:tty
-npm run bench -- --input-hz 120
+npm run test:smoke
 ```
 
-`npm ci` builds the CLI. After editing, run `npm run build`, then `node dist/splay.js /path/to/repo`. Terminal tests use Python 3 and tmux. [Architecture and verification](SPEC.md) · [Rebuild the demo](docs/recording.md) · [MIT license](LICENSE)
+`npm ci` builds the CLI. After editing, run `npm run build`, then `node dist/splay.js /path/to/repo`. PTY smoke tests use Python 3. Full terminal integration also uses tmux.
+
+[Validation levels](AGENTS.md#validation-levels) · [Architecture and verification](SPEC.md) · [Rebuild the demo](docs/recording.md) · [MIT license](LICENSE)
