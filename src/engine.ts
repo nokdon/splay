@@ -100,10 +100,7 @@ export class Engine {
     this.scratch = join(state, "scratch");
     this.patches = join(state, "patches");
     this.logs = join(state, "logs");
-    if (watchWorktrees) this.watches = new WorktreeWatch(id => this.mutate(async () => {
-      if (this.paneActivity.get(id)?.active) this.deferredCaptures.add(id);
-      else await this.captureEdits(id);
-    }));
+    if (watchWorktrees) this.watches = new WorktreeWatch(id => this.capture(id, false));
   }
 
   async recover(): Promise<void> {
@@ -545,6 +542,13 @@ export class Engine {
       git.workingTree(branch.path, this.scratch),
       git.treeOf(workspace, tip.oid),
     ]);
+    if (deferActive && (this.paneActivity.get(branchId) ?? null) !== activity) {
+      // Input and transcript events can advance while Git is reading the worktree.
+      // Let the dialogue checkpoint own those edits before checking again.
+      this.deferredCaptures.add(branchId);
+      this.flushDeferredCapture(branchId);
+      return tip;
+    }
     if (tree !== previous) return this.recordCheckpoint(branch, manual ? "Manual checkpoint" : "Worktree edits", { tree, activity });
     if (!branch.changes) {
       const baseline = required(this.store.turn(workspace.rootTurnId), "Task baseline");
@@ -589,7 +593,14 @@ export class Engine {
 
   paneTurnActivity(branchId: string, active: boolean): void {
     if (active || this.paneActivity.get(branchId)?.active) this.paneActivity.set(branchId, { active });
-    if (!active && this.deferredCaptures.delete(branchId)) void this.capture(branchId, false).catch(() => {});
+    if (!active) this.flushDeferredCapture(branchId);
+  }
+
+  private flushDeferredCapture(branchId: string): void {
+    if (this.paneActivity.get(branchId)?.active || !this.deferredCaptures.delete(branchId) || this.closing) return;
+    void this.capture(branchId, false).catch(error => {
+      if (!this.closing && this.store.branch(branchId)?.path) process.stderr.write(`splayd: checkpoint: ${errorMessage(error)}\n`);
+    });
   }
 
   recordDialogue(branchId: string, capture: DialogueCapture): Promise<Turn> {

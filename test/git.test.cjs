@@ -218,6 +218,45 @@ test("a worktree snapshot cannot inherit a conversation boundary across pane act
   } finally { gitOps.workingTree = original; }
 });
 
+test("an automatic Git snapshot leaves a new turn's edits to its dialogue checkpoint", async t => {
+  for (const timing of ["active", "completed"]) {
+    await t.test(`turn ${timing} during the snapshot`, async t => {
+      const { repo, engine } = await fresh(t);
+      const workspace = await engine.attach(repo);
+      const branch = engine.store.branch(workspace.mainBranchId);
+      const reading = Promise.withResolvers();
+      const resume = Promise.withResolvers();
+      const original = gitOps.workingTree;
+      t.mock.method(gitOps, "workingTree", async (...args) => {
+        reading.resolve();
+        await resume.promise;
+        return original(...args);
+      });
+
+      const pending = engine.capture(branch.id, false);
+      await reading.promise;
+      const finish = () => {
+        const saved = engine.recordDialogue(branch.id, { agent: "codex", key: "prompt", prompt: "Add the function",
+          reply: "Added the function", at: Date.now(), status: "complete" });
+        engine.paneTurnActivity(branch.id, false);
+        return saved;
+      };
+      let completed;
+      try {
+        engine.paneTurnActivity(branch.id, true);
+        await writeFile(join(branch.path, "code.js"), "export const value = 42;\n");
+        if (timing === "completed") completed = finish();
+      } finally { resume.resolve(); }
+      const captured = await pending;
+      const turn = await (completed ?? finish());
+      assert.equal(captured.id, workspace.rootTurnId);
+      assert.equal(turn.parentId, workspace.rootTurnId);
+      assert.deepEqual(turn.changes, { files: 1, added: 1, deleted: 1 });
+      assert.equal((await engine.capture(branch.id, false)).id, turn.id);
+    });
+  }
+});
+
 test("startup completes a journaled native fork whose child and detached checkpoint exist", async t => {
   const fixture = await fresh(t);
   const { repo, state, engine } = fixture;
