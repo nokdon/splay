@@ -381,6 +381,40 @@ def test_daemon_lock(env):
     print("Short private Unix socket, singleton daemon, and stale socket recovery after SIGKILL passed")
 
 
+def test_daemon_startup(env, folder):
+    repo = make_repo(env, folder, "startup-race")
+    state = Path(env["SPLAY_STATE_DIR"], "startup-race")
+    path = Path(env["SPLAY_SOCKET"]).with_name("startup.sock")
+    runtime = dict(env, SPLAY_STATE_DIR=str(state), SPLAY_SOCKET=str(path))
+    cli = ["node", str(SPLAY)]
+    assert command(runtime, *cli, "--shutdown") == ""
+    with sqlite3.connect(state / "daemon-lock.sqlite", isolation_level=None) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        with subprocess.Popen([*cli, "--worktree", str(repo)], env=runtime, cwd=ROOT, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as starting:
+            try:
+                log = state / "daemon.log"
+                until(lambda: log.exists() and log.stat().st_size)
+                time.sleep(0.35)
+                assert starting.poll() is None and not path.exists()
+            finally:
+                lock.rollback()
+            worktree, error = starting.communicate(timeout=9)
+            assert starting.returncode == 0, error
+            assert Path(worktree.strip()).is_dir() and path.is_socket()
+    command(runtime, *cli, "--shutdown")
+    until(lambda: not path.exists())
+    bad_state = Path(env["SPLAY_STATE_DIR"], "failed-startup")
+    (bad_state / "splay.sqlite").mkdir(mode=0o700, parents=True)
+    bad_state.chmod(0o700)
+    broken = dict(runtime, SPLAY_STATE_DIR=str(bad_state))
+    with subprocess.Popen([*cli, "--worktree", str(repo)], env=broken, cwd=ROOT, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as starting:
+        _, error = starting.communicate(timeout=9)
+        assert starting.returncode == 1 and "daemon exited during startup" in error, error
+    print("Daemon startup survived a draining lock, reported failed launches, and treated a missing shutdown socket as already stopped")
+
+
 def make_repo(env, folder, name):
     repo = Path(folder, name)
     command(env, "git", "init", "-q", str(repo))
@@ -1589,6 +1623,7 @@ def main():
                     benchmark(env, info, args.latency_gate, args.input_hz)
                 else:
                     test_daemon_lock(env)
+                    test_daemon_startup(env, folder)
                     test_stale_daemon(env, folder)
                     test_input_and_resize(env, info)
                     test_recovery(env, info)

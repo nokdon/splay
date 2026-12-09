@@ -1,6 +1,6 @@
 import { createConnection, type Socket } from "node:net";
 import { open } from "node:fs/promises";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { buildId, upgradeMessage, wireVersion } from "./protocol";
@@ -53,6 +53,11 @@ interface Response {
   error?: string;
   paneFrame?: PaneFrame;
   paneInfo?: PaneInfo;
+}
+
+export function daemonSocketUnavailable(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || code === "ECONNREFUSED";
 }
 
 export class Client {
@@ -130,10 +135,10 @@ async function connectCompatible(socket: string): Promise<Client> {
   }
 }
 
-async function launch(paths: Runtime): Promise<void> {
+async function launch(paths: Runtime): Promise<ChildProcess> {
   const log = await open(join(paths.state, "daemon.log"), "a", 0o600);
   try {
-    const child = spawn(process.execPath, [join(__dirname, "splayd.js")], {
+    const child = spawn(process.execPath, [join(__dirname, "splayd.js"), "--wait-for-lock"], {
       detached: true,
       stdio: ["ignore", log.fd, log.fd],
       env: { ...process.env, SPLAY_STATE_DIR: paths.state, SPLAY_SOCKET: paths.socket },
@@ -143,6 +148,7 @@ async function launch(paths: Runtime): Promise<void> {
       child.once("error", reject);
     });
     child.unref();
+    return child;
   } finally {
     await log.close();
   }
@@ -153,19 +159,23 @@ export async function connectOrStart(): Promise<Client> {
   try {
     return await connectCompatible(paths.socket);
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "ENOENT" && code !== "ECONNREFUSED") throw error;
+    if (!daemonSocketUnavailable(error)) throw error;
   }
-  await launch(paths);
-  const deadline = Date.now() + 5000;
-  while (Date.now() < deadline) {
+  const child = await launch(paths);
+  const log = join(paths.state, "daemon.log");
+  const deadline = performance.now() + 7000;
+  while (performance.now() < deadline) {
     try {
       return await connectCompatible(paths.socket);
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "ENOENT" && code !== "ECONNREFUSED") throw error;
+      if (!daemonSocketUnavailable(error)) throw error;
+      const { exitCode, signalCode } = child;
+      if (signalCode || (exitCode !== null && exitCode !== 0)) {
+        const status = signalCode ?? `exit status ${exitCode}`;
+        throw new Error(`Splay daemon exited during startup (${status}). See ${log}`);
+      }
       await delay(12);
     }
   }
-  throw new Error(`Splay daemon startup timed out. See ${join(paths.state, "daemon.log")}`);
+  throw new Error(`Splay daemon startup timed out. See ${log}`);
 }

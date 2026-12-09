@@ -3,11 +3,12 @@ import { chmod, lstat, unlink } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { currentAgentEnvironment, readAgentEnvironment } from "./agents/config";
 import { buildId, upgradeMessage, wireVersion } from "./protocol";
 import { errorMessage, type ViewState, type AgentName, type AgentEnvironment, type PaneSize } from "./types";
 import { prepareRuntime, type Runtime } from "./runtime";
-import { Client, listenFrames, sendFrame, type Call } from "./wire";
+import { Client, daemonSocketUnavailable, listenFrames, sendFrame, type Call } from "./wire";
 import type { Engine } from "./engine";
 
 function listen(server: Server, path: string): Promise<void> {
@@ -36,6 +37,30 @@ function dimensions(parameters: Record<string, unknown>): PaneSize {
   return { cols: integer(parameters.cols, 2, 512), rows: integer(parameters.rows, 1, 200) };
 }
 
+async function acquireStateLock(lock: DatabaseSync, socket: string, wait: boolean): Promise<boolean> {
+  // The old daemon can have closed the socket while it is still saving its state.
+  const deadline = performance.now() + 5000;
+  lock.exec("PRAGMA busy_timeout = 0");
+  for (;;) {
+    try { lock.exec("BEGIN IMMEDIATE"); return true; }
+    catch (error) {
+      if ((error as { errcode?: number }).errcode !== 5) throw error; // SQLITE_BUSY
+      if (!wait) return false;
+    }
+    try {
+      const running = await Client.connect(socket);
+      running.close();
+      return false;
+    } catch (error) {
+      if (!daemonSocketUnavailable(error)) throw error;
+    }
+    if (performance.now() >= deadline) {
+      throw new Error("Splay state is still locked. Check whether another daemon is starting or shutting down.");
+    }
+    await delay(50);
+  }
+}
+
 async function main(): Promise<void> {
   if (process.argv.includes("--help")) {
     process.stdout.write("Usage: splayd\nRun the Splay local Unix-socket daemon.\n");
@@ -47,12 +72,9 @@ async function main(): Promise<void> {
   // Use a separate database so the process-lifetime write lock leaves the store writable.
   const lock = new DatabaseSync(join(paths.state, "daemon-lock.sqlite"));
   try {
-    try { lock.exec("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE"); }
-    catch (error) {
-      if ((error as { errcode?: number }).errcode === 5) return; // SQLITE_BUSY
-      throw error;
+    if (await acquireStateLock(lock, paths.socket, process.argv.includes("--wait-for-lock")) && await socketAvailable(paths.socket)) {
+      await serve(paths);
     }
-    if (await socketAvailable(paths.socket)) await serve(paths);
   } finally {
     lock.close();
   }

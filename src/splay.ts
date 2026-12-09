@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
 import { currentAgentEnvironment } from "./agents/config";
-import { Client, connectOrStart } from "./wire";
+import { Client, connectOrStart, daemonSocketUnavailable } from "./wire";
 import { prepareRuntime } from "./runtime";
 import { errorMessage, type PaneProgram } from "./types";
 
@@ -36,7 +36,12 @@ Ctrl+Shift+Up/Down cycles spaces. Alt+1 through Alt+9 selects a space.
   if (positionals.length > 1) throw new Error("Pass at most one repository path");
   if (values.agent && !["codex", "agy", "claude", "shell"].includes(values.agent)) throw new Error("Unknown pane program");
   if (values.shutdown) {
-    const daemon = await Client.connect((await prepareRuntime()).socket);
+    const { socket } = await prepareRuntime();
+    const daemon = await Client.connect(socket).catch(error => {
+      if (!daemonSocketUnavailable(error)) throw error;
+      return undefined;
+    });
+    if (!daemon) return;
     try { await daemon.call("shutdown", null); } finally { daemon.close(); }
     return;
   }
