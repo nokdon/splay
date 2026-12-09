@@ -85,6 +85,7 @@ Context forks submit no setup request. The recorded text uses the receiving mode
 | --- | --- |
 | Ctrl+B | Search commands and spaces |
 | Ctrl+G | Open the checkpoint drawer |
+| Page Up / Down | Page through a reply, diff, or live terminal scrollback |
 | Alt+wheel | Step through turns |
 | Ctrl+Shift+↑ / ↓ | Cycle through spaces |
 | b in history | Fork at the selected turn |
@@ -92,7 +93,7 @@ Context forks submit no setup request. The recorded text uses the receiving mode
 | y in history or the drawer | Copy with OSC 52 |
 | Esc | Return to the live agent |
 
-Click sidebar rows or tabs to switch. Right-click for space and branch actions. The sidebar's **? help** lists the rest of the keys.
+Scroll over the worktree list to browse it while the active branch stays open. Click a sidebar row or tab to switch. Right-click for space and branch actions. The sidebar's **? help** lists the rest of the keys.
 
 On macOS, use Option+arrows. In Ghostty set `macos-option-as-alt = left`. In iTerm2 set the Left Option Key to **+Esc** under **Profiles → Keys**. Ctrl+arrows also work when the desktop delivers them. [Ghostty settings](https://ghostty.org/docs/config/reference#macos-option-as-alt) · [iTerm2 keys](https://iterm2.com/documentation-preferences-profiles-keys.html)
 

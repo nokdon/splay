@@ -59,7 +59,7 @@ export class Pane {
   private pendingBytes = 0;
   private paused = false;
   private idleTimer?: NodeJS.Timeout;
-  private syncSince = 0;
+  private syncSince?: number;
   private cursorVisible = true;
   private cursorShape = 0;
   private mouseEncoding = 0;
@@ -95,7 +95,10 @@ export class Pane {
         for (const mode of params) {
           if (mode === 25) this.cursorVisible = final === "h";
           if ([1005, 1006, 1015, 1016].includes(Number(mode))) this.mouseEncoding = final === "h" ? Number(mode) : 0;
-          if (mode === 2026) this.syncSince = final === "h" ? Date.now() : 0;
+          if (mode === 2026) {
+            if (final === "h") this.syncSince ??= performance.now();
+            else this.syncSince = undefined;
+          }
         }
         return false;
       });
@@ -108,7 +111,7 @@ export class Pane {
       this.cursorShape = 0;
       this.cursorVisible = true;
       this.mouseEncoding = 0;
-      this.syncSince = 0;
+      this.syncSince = undefined;
       return false;
     });
     this.colors.setHost(start.colors);
@@ -201,13 +204,25 @@ export class Pane {
   input(data: string, paste: boolean): void {
     if (this.info.activity === "exited") return;
     if (!paste && (data === esc + "[I" || data === esc + "[O") && !this.term.modes.sendFocusMode) return;
-    this.term.scrollToBottom();
+    const { type, baseY, viewportY } = this.term.buffer.active;
+    if (!paste && type === "normal") {
+      const up = data === esc + "[5~" && baseY > 0;
+      const down = data === esc + "[6~" && viewportY < baseY;
+      if (up || down) {
+        this.term.scrollLines((up ? -1 : 1) * Math.max(1, this.term.rows - 1));
+        this.update();
+        return;
+      }
+    }
+    if (viewportY !== baseY) {
+      this.term.scrollToBottom();
+      this.update();
+    }
     if (!paste && (data === "\r" || data === "\n")) this.history?.submit();
     if (this.info.activity === "attention") this.activity("idle");
     if (paste && this.term.modes.bracketedPasteMode) data = esc + "[200~" + data + esc + "[201~";
     else if (!paste && this.term.modes.applicationCursorKeysMode) data = data.replace(normalArrows, esc + "O$1");
     this.pty.write(data);
-    this.update();
   }
 
   mouse(event: PaneMouse): void {
@@ -238,7 +253,8 @@ export class Pane {
   }
 
   syncDelay(): number {
-    return this.syncSince && this.term.modes.synchronizedOutputMode ? Math.max(0, 100 - (Date.now() - this.syncSince)) : 0;
+    return this.syncSince !== undefined && this.term.modes.synchronizedOutputMode
+      ? Math.max(0, 100 - (performance.now() - this.syncSince)) : 0;
   }
 
   private observeHistory(): void {

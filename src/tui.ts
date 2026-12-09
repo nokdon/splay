@@ -39,6 +39,19 @@ interface Hit {
   context?: (x: number, y: number) => void;
 }
 
+interface WorktreeOffset { start: number; branchId: string }
+interface WorktreeViewport extends WorktreeOffset {
+  workspaceId: string;
+  top: number;
+  bottom: number;
+  max: number;
+}
+interface SidebarFrame {
+  rows: CellRun[][];
+  hit: Hit[];
+  worktrees?: WorktreeViewport;
+}
+
 interface Choice { label: string; detail?: string; group?: string; danger?: boolean; run: () => void }
 interface Menu {
   kind: "menu";
@@ -259,7 +272,9 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   let treeAt = 0;
   let treeSize = 0;
   let hit: Hit[] = [];
-  const sidebars = new Map<string, { rows: CellRun[][]; hit: Hit[] }>();
+  const sidebars = new Map<string, SidebarFrame>();
+  const worktreeOffsets = new Map<string, WorktreeOffset>();
+  let visibleWorktrees: WorktreeViewport | undefined;
   let paintedTurn: { region: string; key: string } | undefined;
   let paneInfoRevision = 0;
   let revision = snapshot.revision;
@@ -589,8 +604,8 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     }, 100).unref();
   }
 
-  function sidebarRows(height: number, width: number): CellRun[][] {
-    if (!width) return Array.from({ length: height }, () => []);
+  function sidebarFrame(height: number, width: number): Omit<SidebarFrame, "hit"> {
+    if (!width) return { rows: Array.from({ length: height }, () => []) };
     const { sidebarBg, sidebarStyle } = layout;
     const inner = width - dividerColumns;
     const spaces = nav.tasks();
@@ -632,7 +647,14 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     const title = divide + (stride === 3 ? 2 : 1);
     section(title, "worktrees");
     const available = Math.max(0, Math.floor((footer - title - 1 + stride - 2) / stride));
-    const from = visibleWindow(branches.length, branches.findIndex(({ branch }) => branch.id === activeBranch), available);
+    const activeIndex = branches.findIndex(({ branch }) => branch.id === activeBranch);
+    const saved = worktreeOffsets.get(activeSpace);
+    const max = Math.max(0, branches.length - available);
+    let from = saved?.start ?? visibleWindow(branches.length, activeIndex, available);
+    if (saved && saved.branchId !== activeBranch && activeIndex >= 0) {
+      from = Math.min(activeIndex, Math.max(activeIndex - available + 1, from));
+    }
+    from = Math.min(max, from);
     for (const [i, { branch, title: strokes, continuation }] of branches.slice(from, from + available).entries()) {
       const y = title + 1 + i * stride;
       const active = branch.id === activeBranch;
@@ -669,7 +691,11 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     rows[footer] = padded([cells("  «", metadata)], [help], inner, metadata);
     addHit(0, footer, 5, toggleSidebar);
     addHit(inner - help[1], footer, help[1], showHelp);
-    return rows.map(row => [...row, cells("│", metadata)]);
+    return {
+      rows: rows.map(row => [...row, cells("│", metadata)]),
+      worktrees: available && activeBranch ? { workspaceId: activeSpace, branchId: activeBranch,
+        start: from, max, top: title, bottom: footer } : undefined,
+    };
   }
 
   function topRow(width: number, left: number): CellRun[] {
@@ -1011,11 +1037,12 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     }
     const bodyHits = hit;
     hit = [];
-    const sidebarKey = `${height}:${left}:${revision}:${paneInfoRevision}:${spinner}:${nav.state.workspaceId}:${branch?.id}`;
+    const worktreeOffset = worktreeOffsets.get(nav.state.workspaceId);
+    const sidebarKey = `${height}:${left}:${revision}:${paneInfoRevision}:${spinner}:${nav.state.workspaceId}:${branch?.id}:${worktreeOffset?.branchId}:${worktreeOffset?.start}`;
     let cachedSidebar = sidebars.get(sidebarKey);
     if (!cachedSidebar) {
-      const sidebar = sidebarRows(height, left);
-      cachedSidebar = { rows: sidebar, hit: hit.slice() };
+      const sidebar = sidebarFrame(height, left);
+      cachedSidebar = { ...sidebar, hit: hit.slice() };
       sidebars.set(sidebarKey, cachedSidebar);
       if (sidebars.size > 8) sidebars.delete(sidebars.keys().next().value!);
     } else hit.push(...cachedSidebar.hit);
@@ -1027,6 +1054,8 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       ? { x: left + frame.cursor.x, y: frame.cursor.y + 1, shape: frame.cursor.shape } : null;
     if (terminal.paint(screen, cursor, !drawer && !history && !overlay && !!frame?.mouseMotion)) {
       paintedTurn = turnKey && !overlay && !alternate ? { region, key: turnKey } : undefined;
+      visibleWorktrees = cachedSidebar.worktrees;
+      if (visibleWorktrees) worktreeOffsets.set(visibleWorktrees.workspaceId, visibleWorktrees);
     } else hit = previousHit;
     tickSpinner();
   }
@@ -1101,7 +1130,8 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       ["Browse turns", "Alt+↑↓ / Ctrl+↑↓"], ["Switch branches", "Alt+←→ / Ctrl+←→"],
       ["Cycle spaces", "Ctrl+Shift+↑↓"], ["Jump to a space", "Alt+1…9"],
       ["Browse turns with the mouse", "Alt+wheel"], ["Space or branch actions", "Right-click a row"],
-      ["Scroll a turn or diff", "PgUp/PgDn / wheel"], ["Scroll a turn one line", "↑↓ / j/k"],
+      ["Page through scrollback, turns, or diffs", "PgUp/PgDn"], ["Scroll the worktree list", "Wheel over worktrees"],
+      ["Scroll a turn one line", "↑↓ / j/k"],
       ["Browse checkpoints in the drawer", "↑↓ / j/k"], ["Browse turns and branches in history", "Shift+arrows"],
       ["Fork at a past turn", "b in history / f in drawer"], ["Save a manual checkpoint", "c in drawer"],
       ["Copy code or reply in history", "y"], ["Code-only scrub in history", "c"],
@@ -1673,6 +1703,16 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       }
     } else if (nav.hasSpace && wheel && (event.button & 8)) {
       stepHistory(delta);
+    } else if (wheel && !event.released && (event.button & 3) < 2 && x >= 0 && x < left && nav.hasSpace && visibleWorktrees &&
+               y >= visibleWorktrees.top && y < visibleWorktrees.bottom &&
+               visibleWorktrees.workspaceId === nav.state.workspaceId && visibleWorktrees.branchId === nav.branch.id) {
+      const { workspaceId, branchId, max, start } = visibleWorktrees;
+      const current = worktreeOffsets.get(workspaceId)?.start ?? start;
+      const next = Math.max(0, Math.min(max, current + delta));
+      if (next !== current) {
+        worktreeOffsets.set(workspaceId, { branchId, start: next });
+        schedule();
+      }
     } else if (drawer && wheel && x >= left && y >= 1) {
       if (x < treeAt + treeSize) stepCheckpoint(delta);
       else scrollDiff(delta * 3);

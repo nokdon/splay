@@ -48,7 +48,7 @@ Space and branch renames retain their identities. Confirmed branch deletion stop
 
 ## 4. Input
 
-With the terminal focused, normal typing, arrows, slash commands, Escape, and Ctrl+C go to the CLI. Mouse events inside the pane use pane-relative coordinates. The wheel goes to the CLI when it requests mouse events, or to the terminal scrollback when available. With a Splay view focused, its own mouse and keyboard controls take effect.
+With the terminal focused, normal typing, arrows, slash commands, Escape, and Ctrl+C go to the CLI. Page Up and Page Down use the normal terminal buffer's scrollback when available. Full-screen CLI panes receive their own page keys. Mouse events inside the pane use pane-relative coordinates. The wheel goes to the CLI when it requests mouse events, or to the terminal scrollback when available. The wheel over the worktree list browses the sidebar while the active worktree retains focus.
 
 | Input | Action |
 | --- | --- |

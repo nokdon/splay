@@ -22,7 +22,7 @@ export class Panes {
   private readonly panes = new Map<string, Pane>();
   private readonly starting = new Map<string, Promise<PaneInfo>>();
   private readonly subscriptions = new Map<Socket, Subscription>();
-  private readonly timers = new Map<string, NodeJS.Timeout>();
+  private readonly timers = new Map<string, { timer: NodeJS.Timeout; due: number }>();
   private readonly lastPaint = new Map<string, number>();
   private readonly transcripts = new NativeTurnWatch();
   private closing = false;
@@ -235,27 +235,34 @@ export class Panes {
 
   private schedule(id: string, immediately = false): void {
     if (!this.controller(id)) return;
-    if (this.timers.has(id)) {
-      if (!immediately) return;
-      clearTimeout(this.timers.get(id));
+    const now = performance.now();
+    const remaining = immediately ? 0 : 1000 / 60 - (now - (this.lastPaint.get(id) ?? 0));
+    const syncDelay = this.panes.get(id)?.syncDelay() ?? 0;
+    const wait = Math.ceil(Math.max(remaining, syncDelay));
+    const due = now + wait;
+    const pending = this.timers.get(id);
+    if (pending) {
+      if (pending.due <= due && !immediately) return;
+      clearTimeout(pending.timer);
       this.timers.delete(id);
     }
-    const syncDelay = this.panes.get(id)?.syncDelay() ?? 0;
-    const remaining = immediately ? 0 : Math.max(0, 1000 / 60 - (performance.now() - (this.lastPaint.get(id) ?? 0)));
-    if (!remaining && !syncDelay) {
+    if (!wait) {
       this.paint(id);
       return;
     }
-    this.timers.set(id, setTimeout(() => {
+    // A provider can finish a synchronized redraw before the watchdog fires.
+    // Recheck the frame on wakeup and let completed redraws move the timer earlier.
+    const timer = setTimeout(() => {
       this.timers.delete(id);
-      this.paint(id);
-    }, Math.ceil(Math.max(remaining, syncDelay))).unref());
+      this.schedule(id, immediately);
+    }, wait).unref();
+    this.timers.set(id, { timer, due });
   }
 
   private paint(id: string): void {
     const pane = this.panes.get(id);
     if (!pane || !this.controller(id)) return;
-    this.lastPaint.set(id, performance.now());
+    const now = performance.now();
     let latest: PaneScreen | undefined;
     for (const [socket, subscription] of this.subscriptions) {
       if (subscription.branchId !== id || socket.destroyed) continue;
@@ -281,6 +288,7 @@ export class Panes {
           cursor?.y !== last?.cursor?.y || cursor?.shape !== last?.cursor?.shape) {
         const paneFrame: PaneFrame = { branchId: id, cols, rows, lines, cursor, mouseMotion, full: full ? true : undefined };
         sendFrame(socket, { paneFrame });
+        this.lastPaint.set(id, now);
       }
       subscription.screen = latest;
       subscription.full = false;
@@ -308,7 +316,7 @@ export class Panes {
 
   private forget(id: string, pane: Pane): void {
     if (this.panes.get(id) !== pane) return;
-    clearTimeout(this.timers.get(id));
+    clearTimeout(this.timers.get(id)?.timer);
     this.timers.delete(id);
     this.lastPaint.delete(id);
     this.panes.delete(id);

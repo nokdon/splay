@@ -134,6 +134,8 @@ process.stdout.on("resize", paint);
 process.stdin.setRawMode(true);
 process.stdin.setEncoding("utf8");
 let value = "";
+let editing = false;
+let endRedraw;
 let pasted = false;
 let pasteText = "";
 const pasteStart = "\x1b[200~";
@@ -154,6 +156,7 @@ function submit() {
   }
   if (submitted.startsWith("edit ")) writeFileSync("agent-output.txt", submitted.slice(5) + "\n");
   if (submitted === "edge") { edge = true; paint(); return; }
+  if (submitted === "editor sync") { editing = true; report("Editor: []"); return; }
   if (submitted === "theme") {
     process.stdout.write("\x1b]10;?\x07\x1b]11;?\x07");
     return;
@@ -276,6 +279,17 @@ function question(value, native, age = 0) {
 let buffered = "";
 const colors = {};
 process.stdin.on("data", chunk => {
+  if (editing) {
+    for (const key of chunk) value = key === "\x7f" ? value.slice(0, -1) : value + key;
+    screen = `Editor: [${value}]`;
+    process.stdout.write("\x1b[?2026h\x1b[2J\x1b[HSPLAY_PARTIAL_FRAME");
+    clearTimeout(endRedraw);
+    endRedraw = setTimeout(() => {
+      paint();
+      process.stdout.write("\x1b[?2026l");
+    }, 25);
+    return;
+  }
   buffered += chunk;
   while (buffered.length) {
     if (pasted) {
@@ -315,6 +329,12 @@ process.stdin.on("data", chunk => {
     if (buffered.startsWith("\x1b[1;2A")) {
       report("Shift Arrow Up");
       buffered = buffered.slice(6);
+      continue;
+    }
+    const page = /^\x1b\[([56])~/.exec(buffered);
+    if (page) {
+      report(page[1] === "5" ? "Native Page Up" : "Native Page Down");
+      buffered = buffered.slice(page[0].length);
       continue;
     }
     const char = buffered[0];

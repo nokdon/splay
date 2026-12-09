@@ -14,6 +14,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import statistics
 import struct
 import subprocess
 import sys
@@ -36,6 +37,7 @@ CTRL_UP, CTRL_DOWN = b"\x1b[1;5A", b"\x1b[1;5B"
 CTRL_RIGHT, CTRL_LEFT = b"\x1b[1;5C", b"\x1b[1;5D"
 SHIFT_UP, SHIFT_DOWN = b"\x1b[1;2A", b"\x1b[1;2B"
 SHIFT_RIGHT, SHIFT_LEFT = b"\x1b[1;2C", b"\x1b[1;2D"
+PAGE_UP, PAGE_DOWN = b"\x1b[5~", b"\x1b[6~"
 SPACE_UP, SPACE_DOWN = b"\x1b[1;6A", b"\x1b[1;6B"
 WHEEL_DOWN, WHEEL_UP = b"\x1b[<65;62;12M", b"\x1b[<64;62;12M"
 ALT_WHEEL_DOWN, ALT_WHEEL_UP = b"\x1b[<73;62;12M", b"\x1b[<72;62;12M"
@@ -475,7 +477,8 @@ def test_input_and_resize(env, info):
         assert "界" in term.screen.text()
         for key, text in ((b"jkaq\r", "Input jkaq"), (b"/model\r", "Input /model"),
                           (b"\x1b[A", "Arrow Up"), (SHIFT_UP, "Shift Arrow Up"),
-                          (b"\x1b", "Native Escape"), (b"\x03", "Native Ctrl+C")):
+                          (b"\x1b", "Native Escape"), (b"\x03", "Native Ctrl+C"),
+                          (PAGE_UP, "Native Page Up"), (PAGE_DOWN, "Native Page Down")):
             term.press(key, has(text))
         term.press(b"\x1b[200~alpha\nbeta\x1b[201~", has("Paste alpha|beta"))
         for key, text in ((f"\x1b[<0;{SIDEBAR + 4};4M".encode(), "Mouse 0·4·3"),
@@ -529,6 +532,75 @@ def test_input_and_resize(env, info):
     finally:
         later.close()
     print("Detach kept the native process and its screen alive, including output produced with no client")
+
+
+def test_synchronized_editing(env, folder):
+    repo = make_repo(env, folder, "typing")
+    term = terminal(env, repo, "--agent", "codex")
+    try:
+        term.wait(has("Native codex"))
+        term.press(b"editor sync\r", has("Editor: []"))
+        def edit(key, count):
+            time.sleep(.025)
+            return term.press(key, has(f"Editor: [{'a' * count}]"))
+
+        added = [edit(b"a", count) for count in range(1, 9)]
+        removed = [edit(b"\x7f", count) for count in range(7, -1, -1)]
+        # The fixture closes each redraw after 25 ms. A stuck sync watchdog delays it to 100 ms.
+        assert statistics.median(added) < 70 and statistics.median(removed) < 70, (added, removed)
+        assert b"SPLAY_PARTIAL_FRAME" not in term.output
+        term.press(b"a" * 32, has(f"Editor: [{'a' * 32}]"))
+        term.press(b"\x7f" * 32, has("Editor: []"))
+        term.recover()
+    finally:
+        term.close()
+    print("Repeated typing and Backspace follow completed native synchronized redraws promptly")
+
+
+def test_live_paging(env, folder):
+    repo = make_repo(env, folder, "live-scroll")
+    term = terminal(env, repo, "--agent", "shell")
+    try:
+        term.wait(lambda text: re.search(r"[#$] *$", text, re.MULTILINE) is not None)
+        term.press(b"printf '\\x53croll row %03d\\n' {1..120}\r", has("Scroll row 120"))
+        earlier = lambda text: "Scroll row 067" in text and "Scroll row 120" not in text
+        term.press(PAGE_UP, earlier)
+        term.press(PAGE_DOWN, has("Scroll row 120"))
+        term.press(PAGE_UP, earlier)
+        term.press(b"p", lambda text: "Scroll row 120" in text and re.search(r"[#$] p$", text, re.MULTILINE))
+        term.recover()
+    finally:
+        term.close()
+    print("Page Up and Page Down scroll the live terminal. Typing returns to the prompt.")
+
+
+def test_worktree_wheel(env, folder):
+    repo = make_repo(env, folder, "worktree-wheel")
+    command(env, "node", str(SPLAY), "--worktree", str(repo))
+    state = rpc(env, "snapshot", {"metadata": True})
+    space = next(item for item in state["workspaces"] if item["root"] == str(repo))
+    for i in range(1, 11):
+        rpc(env, "fork", {"branchId": space["mainBranchId"], "turnId": space["rootTurnId"], "name": f"wheel-{i:02}"})
+    term = terminal(env, repo, "--agent", "codex", rows=24)
+
+    def sidebar_has(branch):
+        return lambda text: any(branch in line[:SIDEBAR] for line in text.splitlines()[1:])
+
+    try:
+        term.wait(has("Native codex"))
+        active = re.search(r"Native codex [^\n]+ pid=(\d+)", term.screen.text())
+        assert active and not sidebar_has("wheel-10")(term.screen.text())
+        term.press(click(term, "worktrees", sidebar=True, button=65) * 10, sidebar_has("wheel-10"))
+        assert f"pid={active[1]}" in term.screen.text()
+        term.press(click(term, "worktrees", sidebar=True, button=64) * 10, sidebar_has("wheel-01"))
+        assert not sidebar_has("wheel-10")(term.screen.text()) and f"pid={active[1]}" in term.screen.text()
+        term.press(click(term, "worktrees", sidebar=True, button=65) * 10, sidebar_has("wheel-10"))
+        term.press(click(term, "wheel-10", sidebar=True), lambda text: any("Native codex" in row and f"pid={active[1]}" not in row
+                                                                           for row in text.splitlines()))
+        term.recover()
+    finally:
+        term.close()
+    print("The worktree sidebar scrolls independently while preserving the active pane and click targets")
 
 
 def test_recovery(env, info):
@@ -716,6 +788,8 @@ def test_live_turns(env, folder):
                    and "hello there" in text and "add fib" not in text)
         term.press(b"\x1b[6~", has("Proof row 52"))
         top = next(line.rsplit("│", 1)[-1].strip() for line in term.screen.text().splitlines() if "Proof row " in line)
+        term.press(PAGE_UP, lambda text: "Proof row 1\n" in text and "Proof row 52" not in text)
+        term.press(PAGE_DOWN, lambda text: top in text and "Proof row 52" in text)
         term.press(SHIFT_UP, has("Archived codex answer to hello there"))
         term.press(SHIFT_DOWN, lambda text: "[Z2: long proof]" in text and top in text and "Proof row 52" in text)
         term.press(ALT_WHEEL_DOWN, has("Archived codex answer to add fib"))
@@ -1637,6 +1711,9 @@ def main():
                     test_daemon_startup(env, folder)
                     test_stale_daemon(env, folder)
                     test_input_and_resize(env, info)
+                    test_synchronized_editing(env, folder)
+                    test_live_paging(env, folder)
+                    test_worktree_wheel(env, folder)
                     test_recovery(env, info)
                     test_tmux(env, info)
                     test_git_drawer(env, folder)
