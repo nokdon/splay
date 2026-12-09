@@ -262,7 +262,11 @@ export class PaneHistory {
           break;
         }
         if (busyLine.test(line.text)) { busy = true; continue; }
-        if (footer.test(line.text)) continue;
+        if (footer.test(line.text)) {
+          // Below Claude's composer divider, the effort indicator looks like a reply bullet.
+          if (this.agent === "claude" && !response.length) break;
+          continue;
+        }
         const answer = replyGlyph.exec(line.text);
         const content = answer?.[1] ?? (response.length ? line.text : undefined);
         if (content === undefined) continue;

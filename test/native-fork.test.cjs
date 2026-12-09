@@ -199,6 +199,27 @@ test("Claude's wrapped terminal prompt and its full native prompt are one turn",
   history.close();
 });
 
+test("Claude's effort indicator cannot turn a draft in the composer into history", () => {
+  const saved = [];
+  const history = new PaneHistory("claude", () => {}, turn => saved.push(turn), async () => true);
+  const prefix = "Recall EARLY and LATER from chat only. Missing = UNKNOWN. No tools. Include the";
+  const rest = "exact identifier from your earlier reply.";
+  const prompt = `${prefix} ${rest}`;
+  const session = { agent: "claude", id: randomUUID(), cwd: "/worktree" };
+  history.submit(); // The trust dialog also accepts Enter.
+  history.observe([`❯ ${prefix}`, `  ${rest}`, "─".repeat(84), "                         ● high · /effort"]
+    .map(text => ({ text, wrapped: false })));
+  history.submit();
+  const at = Date.now();
+  history.native([{ kind: "prompt", key: "native", text: prompt, at, session },
+    { kind: "end", text: "Complete reply", at, boundaryId: randomUUID(), session }]);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].prompt, prompt);
+  assert.equal(saved[0].reply, "Complete reply");
+  assert.ok(saved[0].boundary);
+  history.close();
+});
+
 test("native cutoff evidence survives a quiet checkpoint and fails closed on a later prompt", async () => {
   const at = Date.now();
   const session = { agent: "codex", id: randomUUID(), cwd: "/worktree" };
