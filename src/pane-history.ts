@@ -292,6 +292,7 @@ export class PaneHistory {
     clearTimeout(this.timer);
     const draft = this.draft;
     if (!draft) return;
+    clearTimeout(this.release);
     if (this.screen && !draft.recovered) this.observe(this.screen(), true);
     this.draft = undefined;
     this.expected = 0;

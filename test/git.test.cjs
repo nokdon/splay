@@ -150,13 +150,16 @@ test("a worktree snapshot cannot inherit a conversation boundary across pane act
   assert.deepEqual((await engine.checkpoint(branch.id, "Idle checkpoint")).native, boundary);
 
   const original = gitOps.workingTree;
+  let submit = false;
   gitOps.workingTree = async (...args) => {
-    engine.paneTurnActivity(branch.id, true);
-    await writeFile(join(branch.path, "code.js"), "changed during the turn\n");
+    if (submit) engine.paneTurnActivity(branch.id, true);
+    await writeFile(join(branch.path, "code.js"), submit ? "changed during the turn\n" : "idle edit\n");
     engine.paneTurnActivity(branch.id, false);
     return original(...args);
   };
   try {
+    assert.deepEqual((await engine.capture(branch.id)).native, boundary);
+    submit = true;
     const captured = await engine.capture(branch.id);
     assert.equal(captured.native, undefined);
     assert.equal(git(repo, "show", `${captured.oid}:code.js`), "changed during the turn");

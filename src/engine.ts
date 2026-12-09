@@ -502,7 +502,7 @@ export class Engine {
   }
 
   paneTurnActivity(branchId: string, active: boolean): void {
-    this.paneActivity.set(branchId, { active });
+    if (active || this.paneActivity.get(branchId)?.active) this.paneActivity.set(branchId, { active });
     if (!active && this.deferredCaptures.delete(branchId)) void this.capture(branchId, false).catch(() => {});
   }
 
