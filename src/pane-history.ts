@@ -1,12 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
-import type { ForkContext } from "./agents/fork-context";
 import { paneStyle, sliceCells } from "./cells";
 import { cellWidth } from "./text";
 import type { NativeWatch } from "./native-turn-worker";
 import type { NativeEvent } from "./native-turns";
-import type { AgentName, CellRun, StyledLine } from "./types";
+import type { AgentName, CellRun, NativeBoundary, NativeSession, StyledLine } from "./types";
 
 export interface DialogueCapture {
   agent: AgentName;
@@ -16,6 +15,10 @@ export interface DialogueCapture {
   at: number;
   recovered?: boolean;
   rendered?: StyledLine[];
+  session?: NativeSession;
+  boundary?: NativeBoundary;
+  verifyBoundary?: () => Promise<boolean>;
+  previousKey?: string;
 }
 
 export interface TerminalLine { text: string; wrapped: boolean; runs?: () => CellRun[] }
@@ -23,14 +26,14 @@ export interface TerminalLine { text: string; wrapped: boolean; runs?: () => Cel
 export class NativeTurnWatch {
   private worker?: Worker;
   private readonly receivers = new Map<string, (events: NativeEvent[]) => void>();
-  private readonly flushed = new Map<string, { done: Promise<void>; finish: () => void }>();
+  private readonly flushed = new Map<string, { done: Promise<boolean>; finish: (ok: boolean) => void }>();
 
   track(watch: NativeWatch, onEvents: (events: NativeEvent[]) => void): void {
     if (!this.worker) {
       this.worker = new Worker(join(__dirname, "native-turn-worker.js"));
-      this.worker.on("message", ({ id, events, flushed }: { id?: string; events?: NativeEvent[]; flushed?: string }) => {
+      this.worker.on("message", ({ id, events, flushed, ok }: { id?: string; events?: NativeEvent[]; flushed?: string; ok?: boolean }) => {
         if (id && events) this.receivers.get(id)?.(events);
-        if (flushed) this.flushed.get(flushed)?.finish();
+        if (flushed) this.flushed.get(flushed)?.finish(ok === true);
       });
       this.worker.on("error", error => process.stderr.write(`splayd: native transcript: ${error.message}\n`));
       this.worker.on("exit", () => { this.worker = undefined; });
@@ -44,18 +47,18 @@ export class NativeTurnWatch {
     this.worker?.postMessage({ remove: id });
   }
 
-  flush(id: string): Promise<void> {
-    if (!this.worker || !this.receivers.has(id)) return Promise.resolve();
+  flush(id: string): Promise<boolean> {
+    if (!this.worker || !this.receivers.has(id)) return Promise.resolve(false);
     const pending = this.flushed.get(id);
     if (pending) return pending.done;
-    let resolve!: () => void;
-    const done = new Promise<void>(complete => { resolve = complete; });
-    const finish = () => {
+    let resolve!: (ok: boolean) => void;
+    const done = new Promise<boolean>(complete => { resolve = complete; });
+    const finish = (ok: boolean) => {
       clearTimeout(timeout);
       this.flushed.delete(id);
-      resolve();
+      resolve(ok);
     };
-    const timeout = setTimeout(finish, 550).unref();
+    const timeout = setTimeout(finish, 1000, false).unref();
     this.flushed.set(id, { done, finish });
     this.worker.postMessage({ flush: id });
     return done;
@@ -70,18 +73,23 @@ interface Draft {
   key: string;
   native: boolean;
   prompt: string;
-  archivePrompt: string | null;
+  session?: NativeSession;
+  turnId?: string;
   at: number;
   parts: Set<string>;
+  length: number;
+  truncated?: boolean;
   terminalReply?: string;
   rendered?: StyledLine[];
   recovered?: boolean;
+  previousKey?: string;
 }
 
 const promptGlyph = /^\s*[›❯»>][ \t]*(.*)$/u;
 const replyGlyph = /^\s*[•⏺✦●][ \t]+(.*)$/u;
 const footer = /^\s*(?:[─━═]{3,}|[╰╭└┌][─━═]{3,}|\? for shortcuts\b|\d+% context left\b)/u;
 const busyLine = /(?:esc to (?:interrupt|cancel)|ctrl\+c to (?:stop|interrupt)|waiting for approval|tool permission)/i;
+const modeHint = /\(shift\+tab to cycle\)\s*$/i;
 const limit = 2 * 1024 * 1024;
 
 function comparable(value: string): string {
@@ -96,25 +104,23 @@ export class PaneHistory {
   private invalidNative = false;
   private startedLive = false;
   private readonly seen = new Set<string>();
-  private fallback?: { prompt: string; at: number };
+  private fallback?: { prompt: string; at: number; key: string; generation: number };
   private timer?: NodeJS.Timeout;
   private release?: NodeJS.Timeout;
   private finished = false;
-  private waitingForHandoff: boolean;
-  private handoffComplete = false;
+  private generation = 0;
+  private lastSubmit = 0;
   private screen?: () => TerminalLine[];
 
   constructor(
     private readonly agent: AgentName,
     private readonly busy: (active: boolean) => void,
     private readonly store: (capture: DialogueCapture) => void,
-    private readonly refreshNative: () => Promise<void>,
+    private readonly refreshNative: () => Promise<boolean>,
     initial?: string,
     private readonly recover = false,
     private readonly onPrompt?: (prompt: string) => void,
-    private readonly handoff?: Pick<ForkContext, "marker" | "request">,
   ) {
-    this.waitingForHandoff = !!handoff;
     if (initial) this.expectPrompt();
   }
 
@@ -127,7 +133,8 @@ export class PaneHistory {
   }
 
   submit(): void {
-    this.waitingForHandoff = false;
+    this.generation++;
+    this.lastSubmit = Date.now();
     this.expectPrompt();
   }
 
@@ -141,26 +148,23 @@ export class PaneHistory {
     }, 1850).unref();
   }
 
-  private isHandoff(prompt: string): boolean {
-    return !!this.handoff && prompt.trimStart().startsWith(this.handoff.marker);
-  }
-
-  private promptKey(prompt: string): string {
-    return this.isHandoff(prompt) ? this.handoff!.marker : comparable(prompt);
-  }
-
-  private begin(key: string, value: string, at: number, native: boolean, recovered = false): void {
+  private begin(key: string, value: string, at: number, native: boolean, recovered = false, previousKey?: string): void {
     this.finishTurn();
-    this.waitingForHandoff = false;
-    const archivePrompt = this.isHandoff(value) ? this.handoff!.request ?? null : value;
-    this.draft = { key, prompt: value, archivePrompt, at, native, parts: new Set(), recovered };
+    this.generation++;
+    this.draft = { key, prompt: value, at, native, parts: new Set(), length: 0, recovered, previousKey };
     this.busy(true);
-    if (archivePrompt !== null) this.onPrompt?.(archivePrompt);
+    this.onPrompt?.(value);
   }
 
   private append(text: string): void {
-    if (!this.draft || !text.trim()) return;
-    this.draft.parts.add(text.slice(0, limit));
+    const draft = this.draft;
+    if (!draft || !text.trim() || draft.parts.has(text)) return;
+    const room = limit - draft.length;
+    if (text.length > room) draft.truncated = true;
+    if (room > 0) {
+      draft.parts.add(text.slice(0, room));
+      draft.length += Math.min(room, text.length + 2);
+    }
   }
 
   native(events: NativeEvent[]): void {
@@ -171,26 +175,39 @@ export class PaneHistory {
         const recovered = !!event.at && event.at < this.since - 1000;
         if (recovered && (!this.recover || this.startedLive)) { this.invalidNative = true; continue; }
         if (!recovered) this.startedLive = true;
-        if (this.draft?.key === event.key) continue;
-        if (this.seen.has(event.key) || (this.handoffComplete && this.isHandoff(event.text))) {
+        if (this.seen.has(event.key)) {
           this.invalidNative = true;
           continue;
         }
-        const promptKey = this.promptKey(event.text);
-        if (this.draft && (!this.draft.native || this.isHandoff(event.text)) && this.promptKey(this.draft.prompt) === promptKey) {
+        const promptKey = comparable(event.text);
+        if (this.draft?.key === event.key) {
+          // A provider can publish the same authored item twice.
+        } else if (this.draft && this.draft.turnId && this.draft.turnId === event.turnId && this.draft.session?.id === event.session?.id) {
+          if (comparable(this.draft.prompt) !== promptKey) this.draft.prompt += "\n\n" + event.text;
+          this.draft.key = event.key;
+        } else if (this.draft && !this.draft.native && comparable(this.draft.prompt) === promptKey) {
           this.draft.key = event.key;
           this.draft.native = true;
         } else if (this.fallback && Math.abs((event.at || Date.now()) - this.fallback.at) < 4000 &&
                    promptKey === this.fallback.prompt) {
-          this.seen.add(event.key);
+          const previous = this.fallback;
           this.fallback = undefined;
-          this.invalidNative = true;
+          if (previous.generation === this.generation && !this.draft) {
+            this.begin(event.key, event.text, event.at || Date.now(), true, recovered, previous.key);
+          } else {
+            this.seen.add(event.key);
+            this.invalidNative = true;
+          }
         } else {
           this.begin(event.key, event.text, event.at || Date.now(), true, recovered);
         }
+        if (this.draft?.key === event.key) {
+          this.draft.session = event.session;
+          this.draft.turnId = event.turnId;
+        }
       } else if (!this.invalidNative && this.draft?.native && this.draft.key === this.nativeKey) {
         if (event.text) this.append(event.text);
-        if (event.kind === "end") this.finishTurn();
+        if (event.kind === "end") this.finishTurn(event);
       }
     }
   }
@@ -205,9 +222,8 @@ export class PaneHistory {
       let prompt = match[1].trim();
       let from = i + 1;
       while (lines[from]?.wrapped) prompt += lines[from++].text.trimEnd();
-      const handoff = this.isHandoff(prompt);
-      if (handoff ? this.handoffComplete : this.waitingForHandoff) continue;
-      if (this.draft && this.promptKey(prompt) !== this.promptKey(this.draft.prompt)) continue;
+      if (modeHint.test(prompt)) continue;
+      if (this.draft && comparable(prompt) !== comparable(this.draft.prompt)) continue;
       const response: string[] = [];
       const styled: StyledLine[] = [];
       let ready = false;
@@ -236,7 +252,7 @@ export class PaneHistory {
         }
       }
       const reply = response.join("\n").trimEnd();
-      if (!reply && !busy && !this.draft) return;
+      if (!reply && !this.draft) return;
       if (!this.draft) {
         if (Date.now() > this.expected) return;
         this.begin("terminal:" + randomUUID(), prompt, Date.now(), false);
@@ -264,7 +280,7 @@ export class PaneHistory {
     }
   }
 
-  private finishTurn(): void {
+  private finishTurn(end?: Extract<NativeEvent, { kind: "end" }>): void {
     clearTimeout(this.timer);
     const draft = this.draft;
     if (!draft) return;
@@ -272,19 +288,16 @@ export class PaneHistory {
     this.draft = undefined;
     this.expected = 0;
     this.seen.add(draft.key);
-    if (this.isHandoff(draft.prompt)) this.handoffComplete = true;
-    if (!draft.native) this.fallback = { prompt: this.promptKey(draft.prompt), at: draft.at };
-    const pieces: string[] = [];
-    let length = 0;
-    for (const part of draft.parts) {
-      if (length >= limit) break;
-      pieces.push(part.slice(0, limit - length));
-      length += part.length + 2;
-    }
-    if (draft.archivePrompt !== null) {
-      this.store({ agent: this.agent, key: draft.key, prompt: draft.archivePrompt, recovered: draft.recovered, rendered: draft.rendered,
-        at: draft.at, reply: pieces.join("\n\n") || draft.terminalReply?.slice(0, limit) || "" });
-    }
+    if (!draft.native) this.fallback = { prompt: comparable(draft.prompt), at: draft.at, key: draft.key, generation: this.generation };
+    const session = !draft.recovered ? draft.session : undefined;
+    const boundary = session && end?.boundaryId && end.at && this.lastSubmit <= end.at && end.session?.id === session.id &&
+      (this.agent !== "codex" || draft.turnId === end.boundaryId) ? { session, id: end.boundaryId } : undefined;
+    const generation = this.generation;
+    const verifyBoundary = boundary ? async () => await this.refreshNative() && generation === this.generation : undefined;
+    const reply = [...draft.parts].join("\n\n") || draft.terminalReply?.slice(0, limit) || "";
+    this.store({ agent: this.agent, key: draft.key, prompt: draft.prompt, recovered: draft.recovered, rendered: draft.rendered,
+      at: draft.at, session, boundary, verifyBoundary, previousKey: draft.previousKey,
+      reply: draft.truncated || (draft.terminalReply?.length ?? 0) > limit ? reply + "\n\n[Splay display archive truncated.]" : reply });
     this.busy(false);
   }
 

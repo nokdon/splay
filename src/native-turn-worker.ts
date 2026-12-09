@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { parentPort } from "node:worker_threads";
 import { nativeEvents, type NativeEvent } from "./native-turns";
-import type { AgentName } from "./types";
+import type { AgentName, NativeSession } from "./types";
 
 export interface NativeWatch {
   id: string;
@@ -13,6 +13,11 @@ export interface NativeWatch {
   codexHome?: string;
   claudeHome?: string;
   agyHome?: string;
+  openedAt: number;
+  session?: NativeSession;
+  expectedId?: string;
+  resumeOffset?: number;
+  recover?: boolean;
 }
 
 interface Source {
@@ -23,12 +28,13 @@ interface Source {
   prefix: Buffer;
   valid: boolean;
   carry: Buffer;
+  session?: NativeSession;
 }
 
 interface Watch extends NativeWatch {
   discovering: number;
   source?: Source;
-  polling?: Promise<void>;
+  polling?: Promise<boolean>;
 }
 
 const watches = new Map<string, Watch>();
@@ -60,8 +66,9 @@ async function codexFile(watch: Watch): Promise<string | undefined> {
     // Rollout discovery below also supports installations without a thread index.
   } finally { db?.close(); }
 
-  const paths = await Promise.all([0, 1].map(async days => {
-    const parts = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10).split("-");
+  const paths = await Promise.all([0, 1, -1].map(async days => {
+    const date = new Date(Date.now() - days * 86400000);
+    const parts = [date.getFullYear(), date.getMonth() + 1, date.getDate()].map(value => String(value).padStart(2, "0"));
     const folder = join(sessions, ...parts);
     return (await readdir(folder).catch(() => [])).filter(name => /^rollout-.*\.jsonl$/.test(name)).sort()
       .slice(-32).map(name => join(folder, name));
@@ -96,10 +103,20 @@ async function newestFile(files: string[]): Promise<string | undefined> {
 }
 
 async function discover(watch: Watch): Promise<string | undefined> {
+  if (watch.program !== "claude" && watch.session) return watch.session.path;
+  if (watch.source?.session) return watch.source.file;
   if (watch.program === "codex") return codexFile(watch);
   if (watch.program === "claude") {
     const root = watch.claudeHome || join(homedir(), ".claude");
-    const directory = join(root, "projects", watch.cwd.replace(/[^a-zA-Z0-9-]/g, "-"));
+    const projects = join(root, "projects");
+    const slug = watch.cwd.replace(/[^a-zA-Z0-9-]/g, "-");
+    const directory = join(projects, slug);
+    const exact = watch.session?.id ?? watch.expectedId;
+    if (exact) {
+      const directories = slug.length > 200 ? (await readdir(projects).catch(() => []))
+        .filter(name => name.startsWith(slug.slice(0, 180))).map(name => join(projects, name)) : [directory];
+      return newestFile(directories.map(path => join(path, exact + ".jsonl")));
+    }
     const names = await readdir(directory).catch(() => []);
     return newestFile(names.filter(name => /^[a-zA-Z0-9-]+\.jsonl$/.test(name)).map(name => join(directory, name)));
   }
@@ -123,6 +140,16 @@ async function verifyCodex(source: Source, watch: Watch): Promise<boolean> {
     if (newline < 0) return false;
     const row = JSON.parse(head.toString("utf8", 0, newline));
     source.valid = row.type === "session_meta" && row.payload?.cwd === watch.cwd;
+    if (source.valid) {
+      const identity = row.payload.id;
+      const started = Date.parse(row.payload.timestamp ?? row.timestamp);
+      if (watch.session && identity !== watch.session.id) return source.valid = false;
+      const interactive = row.payload.source === "cli" || (row.payload.source === "vscode" && row.payload.originator === "codex-tui");
+      if (watch.session || (typeof identity === "string" && started >= watch.openedAt - 1000 && interactive)) {
+        source.session = { agent: "codex", id: identity, cwd: watch.cwd, path: source.file, version: row.payload.cli_version,
+          home: watch.codexHome || join(homedir(), ".codex") };
+      } else if (!watch.recover) return source.valid = false;
+    }
     return source.valid;
   } finally { await fd.close(); }
 }
@@ -130,13 +157,27 @@ async function verifyCodex(source: Source, watch: Watch): Promise<boolean> {
 function send(watch: Watch, source: Source, events: NativeEvent[]): void {
   if (!events.length || watches.get(watch.id) !== watch) return;
   const name = watch.program === "agy" ? basename(dirname(dirname(dirname(source.file)))) : basename(source.file);
-  for (const event of events) if (event.kind === "prompt") event.key = name + ":" + event.key;
+  for (const event of events) {
+    if (event.kind === "prompt") event.key = `${source.session?.id ?? name}:${event.key}`;
+    if (event.kind === "prompt" || event.kind === "end") event.session = source.session;
+  }
   parentPort!.postMessage({ id: watch.id, events });
 }
 
-async function tail(watch: Watch, source: Source): Promise<void> {
+function verifyClaude(row: Record<string, unknown>, source: Source, watch: Watch): boolean {
+  const expected = source.session?.id ?? watch.session?.id ?? watch.expectedId;
+  const id = row.sessionId;
+  if ((expected && id !== expected) || typeof id !== "string" || row.cwd !== watch.cwd || row.isSidechain) return false;
+  if (!source.session && (watch.session || Date.parse(String(row.timestamp)) >= watch.openedAt - 1000)) {
+    source.session = { agent: "claude", id, cwd: watch.cwd, path: source.file, version: typeof row.version === "string" ? row.version : undefined,
+      home: watch.claudeHome || join(homedir(), ".claude") };
+  }
+  return !!source.session || !!watch.recover;
+}
+
+async function tail(watch: Watch, source: Source): Promise<boolean> {
   const info = await stat(source.file);
-  if (source.time === info.mtimeMs && source.offset >= info.size) return;
+  if (source.time === info.mtimeMs && source.offset >= info.size) return !source.carry.length;
   const fd = await open(source.file, "r");
   try {
     // Antigravity can replace the display transcript instead of appending to it.
@@ -146,12 +187,18 @@ async function tail(watch: Watch, source: Source): Promise<void> {
       if (!prefix.equals(source.prefix)) source.offset = 0;
     }
     if (source.inode !== info.ino || source.offset > info.size || source.offset === 0) {
-      source.offset = 0;
+      source.offset = source.inode === 0 && watch.session?.path === source.file
+        ? Math.min(watch.resumeOffset ?? 0, info.size) : 0;
       source.carry = Buffer.alloc(0);
       source.inode = info.ino;
       source.valid = false;
     }
-    if (!await verifyCodex(source, watch)) return;
+    if (!await verifyCodex(source, watch)) return false;
+    if (watch.program === "agy" && !source.session && (watch.session || info.birthtimeMs >= watch.openedAt - 1000)) {
+      const id = basename(dirname(dirname(dirname(source.file))));
+      source.session = { agent: "agy", id, cwd: watch.cwd, path: source.file,
+        home: watch.agyHome || join(homedir(), ".gemini", "antigravity-cli") };
+    }
     source.time = info.mtimeMs;
     const buffer = Buffer.alloc(readBlock);
     let count = 0;
@@ -166,7 +213,9 @@ async function tail(watch: Watch, source: Source): Promise<void> {
         if (newline - start <= maxLine) {
           try {
             const row = JSON.parse(data.toString("utf8", start, newline));
-            events.push(...nativeEvents(watch.program, row, end - data.length + start, watch.cwd));
+            if (watch.program !== "claude" || verifyClaude(row, source, watch)) {
+              events.push(...nativeEvents(watch.program, row, end - data.length + start, watch.cwd));
+            }
           } catch { /* Tool output and partially written records are not turns. */ }
         }
         start = newline + 1;
@@ -177,21 +226,23 @@ async function tail(watch: Watch, source: Source): Promise<void> {
       source.prefix = Buffer.from(buffer.subarray(Math.max(0, bytesRead - 64), bytesRead));
     }
     send(watch, source, events);
+    return source.offset >= info.size && !source.carry.length;
   } finally { await fd.close(); }
 }
 
-async function poll(watch: Watch, force = false): Promise<void> {
+async function poll(watch: Watch, force = false): Promise<boolean> {
   if (watch.polling) {
-    if (!force) return;
+    if (!force) return watch.polling;
     await watch.polling;
   }
   const task = read(watch, force);
   watch.polling = task;
-  await task;
+  const result = await task;
   if (watch.polling === task) watch.polling = undefined;
+  return result;
 }
 
-async function read(watch: Watch, force: boolean): Promise<void> {
+async function read(watch: Watch, force: boolean): Promise<boolean> {
   try {
     const now = Date.now();
     if (force || now >= watch.discovering) {
@@ -201,9 +252,10 @@ async function read(watch: Watch, force: boolean): Promise<void> {
         watch.source = { file: resolve(file), offset: 0, inode: 0, time: 0, prefix: Buffer.alloc(0), carry: Buffer.alloc(0), valid: false };
       }
     }
-    if (watch.source) await tail(watch, watch.source);
+    return !!watch.source && await tail(watch, watch.source);
   } catch {
     // Native logs are optional and can rotate or briefly be unavailable.
+    return false;
   }
 }
 
@@ -212,7 +264,7 @@ timer.unref();
 parentPort!.on("message", (message: { watch?: NativeWatch; remove?: string; flush?: string }) => {
   if (message.flush) {
     const watch = watches.get(message.flush);
-    void (watch ? poll(watch, true) : Promise.resolve()).finally(() => parentPort!.postMessage({ flushed: message.flush }));
+    void (watch ? poll(watch, true) : Promise.resolve(false)).then(ok => parentPort!.postMessage({ flushed: message.flush, ok }));
   }
   if (message.remove) watches.delete(message.remove);
   if (message.watch) {

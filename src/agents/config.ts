@@ -25,6 +25,12 @@ export function currentAgentEnvironment(): AgentEnvironment {
   };
 }
 
+export function agentHome(agent: AgentName, environment: AgentEnvironment): string {
+  if (agent === "codex") return environment.codexHome || join(homedir(), ".codex");
+  if (agent === "claude") return environment.claudeHome || join(homedir(), ".claude");
+  return environment.agyHome || join(homedir(), ".gemini", "antigravity-cli");
+}
+
 export function readAgentEnvironment(value: unknown): AgentEnvironment {
   if (value === undefined) return currentAgentEnvironment();
   const environment = object(value);

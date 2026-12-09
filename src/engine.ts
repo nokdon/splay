@@ -5,12 +5,13 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import * as git from "./git";
 import { agentNames, installedAgents, resolveAgents } from "./agents/config";
+import { nativeFork, nativeProvider, sessionFile } from "./agents/native-fork";
 import { runAgent, type AdapterRequest, type AdapterResult } from "./agents/run";
 import { carryOver, makeAgentFiles, Transcript } from "./agents/transcript";
 import { Store, type JournalEntry } from "./store";
 import { WorktreeWatch } from "./worktree-watch";
 import type { DialogueCapture } from "./pane-history";
-import type { AgentEnvironment, AgentName, AgentSession, AgentTurn, ApplyPreview, ApplyResult, Approval, Branch, ExportResult, LiveTurn, PaneProgram, PatchSource, PrunePreview, PruneResult, RaceEntry, Repository, Snapshot, Turn, ViewState, Workspace } from "./types";
+import type { AgentEnvironment, AgentName, AgentSession, AgentTurn, ApplyPreview, ApplyResult, Approval, Branch, ExportResult, LiveTurn, NativeBoundary, NativeSession, PaneProgram, PatchSource, PrunePreview, PruneResult, RaceEntry, Repository, Snapshot, Turn, ViewState, Workspace } from "./types";
 import { errorMessage } from "./types";
 
 interface Run {
@@ -29,11 +30,17 @@ interface Checkpoint {
   tree?: string;
   agent?: { metadata: AgentTurn; logPath: string };
   dialogue?: NonNullable<Turn["dialogue"]> & { id: string };
+  boundary?: NativeBoundary;
+  verifyBoundary?: () => Promise<boolean>;
 }
 
 function required<T>(value: T | undefined, what: string): T {
   if (!value) throw new Error(`${what} was not found`);
   return value;
+}
+
+async function statDirectory(path: string): Promise<boolean> {
+  return (await lstat(path).catch(() => undefined))?.isDirectory() === true && await realpath(path) === path;
 }
 
 function signalGroup(pid: number, signal: NodeJS.Signals): void {
@@ -122,6 +129,17 @@ export class Engine {
   }
 
   private async reconcile(entry: JournalEntry): Promise<boolean> {
+    if (entry.forked?.session && entry.path && await statDirectory(entry.path)) {
+      const expected = this.store.turn(entry.forked.forkTurnId);
+      const current = await git.head({ ...entry.repo, root: entry.path }).catch(() => undefined);
+      if (expected && expected.oid === current && await sessionFile(entry.forked.session).catch(() => undefined)) {
+        this.store.transaction(() => {
+          this.store.putBranch(entry.forked!);
+          this.store.finish(entry.id);
+        });
+        return true;
+      }
+    }
     if (entry.mode === "close-space") {
       const workspaceId = entry.workspaceId!;
       const snapshot = this.snapshot(true);
@@ -213,8 +231,8 @@ export class Engine {
     return this.revision === revision ? null : this.snapshot(true);
   }
 
-  saveView(view: ViewState): void {
-    this.store.saveView(view);
+  saveView(view: ViewState, previous?: ViewState): void {
+    this.store.saveView(view, previous);
   }
 
   private checkSpaceOpen(workspaceId: string): void {
@@ -288,13 +306,18 @@ export class Engine {
     });
   }
 
-  fork(turnId: string, fromBranchId: string, requestedName?: string): Promise<Branch> {
+  fork(turnId: string, fromBranchId: string, requestedName?: string, native?: AgentEnvironment): Promise<Branch> {
     return this.mutate(async () => {
       const turn = required(this.store.turn(turnId), "Turn");
       const workspace = required(this.store.workspace(turn.workspaceId), "Workspace");
       const from = required(this.store.branch(fromBranchId), "Branch");
       if (from.workspaceId !== workspace.id) throw new Error("Branch and turn are from different workspaces");
       this.checkBranchOpen(from);
+      let ancestor = this.store.turn(from.tipId);
+      while (ancestor?.parentId && ancestor.depth > turn.depth) ancestor = this.store.turn(ancestor.parentId);
+      if (ancestor?.id !== turn.id) throw new Error("The selected checkpoint is outside this worktree's history");
+      if (turn.codeUnverified) throw new Error("This reply has no verified code checkpoint. Select another turn to fork.");
+      if (native && !turn.native) throw new Error("This checkpoint has no verified native conversation boundary. Choose a code-only fork.");
       const names = this.store.branchNames(workspace.id);
       const requested = requestedName?.trim();
       if (requested && (!validName(requested) || names.has(requested))) {
@@ -315,6 +338,12 @@ export class Engine {
       return this.withJournal(entry, async () => {
         await git.addWorktree(workspace, branch.path!, turn.oid);
         await git.hydrate(workspace.root, branch.path!, process.env.SPLAY_HYDRATE === "copy");
+        if (native && turn.native) {
+          branch.session = await nativeFork(turn.native, branch.path!, native);
+          branch.program = branch.session.agent;
+          entry.forked = branch;
+          this.store.updateJournal(entry);
+        }
         this.store.transaction(() => {
           this.store.putBranch(branch);
           this.store.finish(entry.id);
@@ -324,6 +353,15 @@ export class Engine {
         return branch;
       });
     });
+  }
+
+  async forkCapability(turnId: string, client: AgentEnvironment): Promise<{ agent?: AgentName; reason?: string }> {
+    const turn = required(this.store.turn(turnId), "Turn");
+    if (!turn.native) return { reason: turn.dialogue?.agent === "agy" || turn.agent?.agent === "agy"
+      ? "Antigravity CLI has no historical cutoff" : "No verified native boundary at this checkpoint" };
+    try { await nativeProvider(turn.native, client); }
+    catch (error) { return { reason: errorMessage(error) }; }
+    return { agent: turn.native.session.agent };
   }
 
   rename(branchId: string, value: string): Promise<Branch> {
@@ -401,13 +439,17 @@ export class Engine {
   }
 
   capture(branchId: string, manual = true): Promise<Turn> {
-    return this.mutate(() => this.captureEdits(branchId, manual));
+    return this.mutate(() => this.captureEdits(branchId, manual, !manual));
   }
 
-  private async captureEdits(branchId: string, manual = false): Promise<Turn> {
+  private async captureEdits(branchId: string, manual = false, deferActive = false): Promise<Turn> {
     const branch = required(this.store.branch(branchId), "Branch");
     const tip = required(this.store.turn(branch.tipId), "Branch tip");
     if (!branch.path) throw new Error("This branch has no worktree");
+    if (deferActive && this.interactiveTurn.has(branchId)) {
+      this.deferredCaptures.add(branchId);
+      return tip;
+    }
     // The existing one-shot adapters own their turn boundary.
     if (this.runs.has(branchId) || this.agentRuns.has(branchId)) {
       if (manual) throw new Error("Wait for the current run before recording a checkpoint");
@@ -427,7 +469,7 @@ export class Engine {
     return tip;
   }
 
-  startPane<T>(branchId: string, start: (branch: Branch, workspace: Workspace) => Promise<{ program: PaneProgram; pane: T }>): Promise<T> {
+  startPane<T>(branchId: string, start: (branch: Branch, workspace: Workspace) => Promise<{ program: PaneProgram; pane: T; session?: NativeSession }>): Promise<T> {
     return this.mutate(async () => {
       const branch = required(this.store.branch(branchId), "Branch");
       this.checkBranchOpen(branch);
@@ -436,10 +478,10 @@ export class Engine {
         throw new Error("This branch already has a running process");
       }
       const workspace = required(this.store.workspace(branch.workspaceId), "Workspace");
-      const { pane, program } = await start(branch, workspace);
+      const { pane, program, session } = await start(branch, workspace);
       this.interactive.add(branchId);
-      if (branch.program !== program) {
-        this.store.putBranch({ ...branch, program });
+      if (branch.program !== program || (session?.id ?? null) !== (branch.session?.id ?? null)) {
+        this.store.putBranch({ ...branch, program, session, sessionUncertain: undefined });
         this.changed();
       }
       return pane;
@@ -460,11 +502,28 @@ export class Engine {
   }
 
   recordDialogue(branchId: string, capture: DialogueCapture): Promise<Turn> {
-    const id = createHash("sha256").update(branchId).update("\0").update(capture.key).digest("hex");
+    const turnId = (key: string) => createHash("sha256").update(branchId).update("\0").update(key).digest("hex");
+    const id = turnId(capture.key);
     return this.mutate(async () => {
       const existing = this.store.turn(id);
       if (existing) return existing;
       const branch = required(this.store.branch(branchId), "Branch");
+      const previous = capture.previousKey ? this.store.turn(turnId(capture.previousKey)) : undefined;
+      if (previous) {
+        // A terminal reply can be visible before the provider flushes its log.
+        // Bind the existing Git checkpoint only when its worktree still agrees.
+        if (previous.id !== branch.tipId || !branch.path || !capture.session) return previous;
+        const workspace = required(this.store.workspace(branch.workspaceId), "Workspace");
+        const [tree, saved] = await Promise.all([git.workingTree(branch.path, this.scratch), git.treeOf(workspace, previous.oid)]);
+        const native = tree === saved && capture.boundary && await capture.verifyBoundary?.() ? capture.boundary : undefined;
+        const revised = { ...previous, native };
+        this.store.transaction(() => {
+          this.store.putTurn(revised);
+          this.store.putBranch({ ...branch, session: capture.session, sessionUncertain: undefined });
+        });
+        this.changed();
+        return revised;
+      }
       const path = join(this.logs, id + ".turn.json");
       const prompt = capture.prompt;
       // Older prompts can share a known unchanged checkpoint. Never use newer
@@ -475,8 +534,12 @@ export class Engine {
         : undefined;
       await writeFile(path, JSON.stringify({ prompt, reply: capture.reply, rendered: capture.rendered }), { mode: 0o600 });
       try {
-        return await this.recordCheckpoint(this.withPromptName(branch, prompt), prompt.replace(/\s+/gu, " ").trim().slice(0, 92), {
+        const session = capture.session ?? branch.session;
+        const sessionUncertain = !!session && !capture.session && !capture.recovered;
+        const named = this.withPromptName({ ...branch, session, sessionUncertain: sessionUncertain || undefined }, prompt);
+        return await this.recordCheckpoint(named, prompt.replace(/\s+/gu, " ").trim().slice(0, 92), {
           tree: recoveredTree, dialogue: { id, agent: capture.agent, path, at: capture.at },
+          boundary: capture.boundary, verifyBoundary: capture.verifyBoundary,
         });
       } catch (error) {
         await rm(path, { force: true });
@@ -491,6 +554,7 @@ export class Engine {
     const parent = required(this.store.turn(branch.tipId), "Parent turn");
     const workspace = required(this.store.workspace(branch.workspaceId), "Workspace");
     const baseline = required(this.store.turn(workspace.rootTurnId), "Task baseline");
+    const activeAtStart = this.interactiveTurn.has(branch.id);
     const { tree, agent, dialogue } = options;
     const turnId = dialogue?.id ?? randomUUID();
     const ref = git.turnRef(workspace.id, turnId);
@@ -505,11 +569,25 @@ export class Engine {
         branchStats,
         parent.id === baseline.id ? branchStats : git.diffStat(workspace, parent.oid, oid),
       ]);
+      const session = branch.session;
+      const inheritedId = session && parent.native ? session.id === parent.native.session.id ? parent.native.id
+        : session.inherited?.source === parent.native.id ? session.inherited.local : undefined : undefined;
+      const inherited = session && inheritedId ? { session, id: inheritedId } : undefined;
+      let native: NativeBoundary | undefined;
+      let codeUnverified = false;
+      if (dialogue) {
+        codeUnverified = !!tree;
+        if (options.boundary) {
+          if (await options.verifyBoundary?.()) native = options.boundary;
+          else codeUnverified = true;
+        }
+      } else if (!agent && !branch.sessionUncertain && !activeAtStart && !this.interactiveTurn.has(branch.id)) native = inherited;
       const turn: Turn = {
         id: turnId, workspaceId: workspace.id, branchId: branch.id, parentId: parent.id, oid,
         depth: parent.depth + 1, label: label.trim() || `Checkpoint ${parent.depth + 1}`,
         logPath: agent?.logPath ?? null, diffPath, agent: agent?.metadata, changes: turnChanges,
         dialogue: dialogue && { agent: dialogue.agent, path: dialogue.path, at: dialogue.at },
+        native, codeUnverified: codeUnverified || undefined,
       };
       this.store.transaction(() => {
         this.store.putTurn(turn);

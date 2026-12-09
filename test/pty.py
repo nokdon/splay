@@ -18,8 +18,10 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import unicodedata
+from uuid import uuid4
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -243,13 +245,27 @@ def command(env, *args, timeout=30):
 
 def rpc(env, method, params=None):
     path = env["SPLAY_SOCKET"]
+    attach = None
+    if method == "forkNative":
+        build = SPLAY.with_name("build-id").read_text().strip()
+        snapshot = rpc(env, "snapshot", {"metadata": True})
+        branch = next(item for item in snapshot["branches"] if item["id"] == params["branchId"])
+        space = next(item for item in snapshot["workspaces"] if item["id"] == branch["workspaceId"])
+        attach = [{"id": 0, "method": "hello", "params": {"version": 2, "build": build}},
+                  {"id": -1, "method": "attach", "params": {"directory": space["root"], "name": space["name"],
+                   "environment": {"cwd": space["root"], "path": env["PATH"], "codexHome": env.get("CODEX_HOME"),
+                                   "claudeHome": env.get("CLAUDE_CONFIG_DIR"), "agyHome": env.get("ANTIGRAVITY_CLI_HOME")}}}]
     with socket.socket(socket.AF_UNIX) as link:
         link.settimeout(8)
         link.connect(path)
+        if attach:
+            link.sendall("".join(json.dumps(message) + "\n" for message in attach).encode())
         link.sendall((json.dumps({"id": 1, "method": method, "params": params}) + "\n").encode())
         with link.makefile("rb") as stream:
             for line in stream:
                 response = json.loads(line)
+                if attach and response.get("id") in (0, -1) and "error" in response:
+                    raise AssertionError(f"Fork client setup: {response['error']}")
                 if response.get("id") != 1:
                     continue
                 if "error" in response:
@@ -285,6 +301,34 @@ def until(condition, timeout=5):
             return result
         time.sleep(0.015)
     raise AssertionError("Condition timed out")
+
+
+def test_stale_daemon(env, folder):
+    repo = make_repo(env, folder, "upgrade")
+    path = str(Path(env["SPLAY_SOCKET"]).with_name("old.sock"))
+    calls = []
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(path)
+        server.listen(1)
+        server.settimeout(5)
+
+        def old_protocol():
+            link, _ = server.accept()
+            with link, link.makefile("rb") as stream:
+                for line in stream:
+                    message = json.loads(line)
+                    calls.append(message["method"])
+                    link.sendall((json.dumps({"id": message["id"], "error": "Unknown daemon command"}) + "\n").encode())
+
+        older = threading.Thread(target=old_protocol, daemon=True)
+        older.start()
+        result = subprocess.run(["node", str(SPLAY), "--worktree", str(repo)],
+                                env=dict(env, SPLAY_SOCKET=path), cwd=ROOT, capture_output=True, text=True, timeout=8)
+        older.join(timeout=3)
+        assert result.returncode == 1 and "daemon belongs to a different build" in result.stderr
+        assert calls == ["hello"], calls
+        assert Path(path).exists()
+    print("Upgrade handshake rejected an old daemon without attaching or sending shutdown")
 
 
 def test_daemon_lock(env):
@@ -464,14 +508,25 @@ def test_tmux(env, info):
         until(lambda: ready("Z3  R1B1T003")(screen()))
         tmux(env, "send-keys", "-t", target, "C-g")
         until(lambda: "Native codex" in screen())
+        screen()
+        before_wheel = len(attached.output)
         os.write(attached.master, WHEEL_DOWN)
         until(lambda: f"Mouse 65·{62 - SIDEBAR}·11" in screen())
 
         def synchronized():
             screen()
-            return 0 < attached.output.count(SYNC_ON) == attached.output.count(SYNC_OFF)
+            output = attached.output[before_wheel:]
+            begin = output.find(SYNC_ON)
+            # tmux can emit a standalone mode reset as it attaches to the client.
+            # Inspect the redraw after wheel input, with its own start and end.
+            return begin >= 0 and output.rfind(SYNC_OFF) > output.rfind(SYNC_ON)
 
-        until(synchronized)
+        try:
+            until(synchronized)
+        except AssertionError as error:
+            output = attached.output[before_wheel:]
+            version = command(env, "tmux", "-V").strip()
+            raise AssertionError(f"{version} sent {output.count(SYNC_ON)} sync starts and {output.count(SYNC_OFF)} ends after wheel input") from error
         tmux(env, "kill-pane", "-t", target)
         assert any(pane["activity"] != "exited" for pane in rpc(env, "panes"))
     finally:
@@ -494,7 +549,7 @@ def test_git_drawer(env, folder):
         term.press(b"c", lambda text: "Manual checkpoint" in text and "+second" in text)
         term.press(b"k", lambda text: "Z1  Worktree edits" in text and "+first" in text)
         term.press(b"f", has("Start a fork at Z1"))
-        term.press(click(term, "agy"), has("Native agy"))
+        term.press(click(term, "New Antigravity session"), has("Native agy"))
         state = rpc(env, "snapshot")
         workspace = next(w for w in state["workspaces"] if w["root"] == str(repo))
         branch = next(b for b in state["branches"] if b["name"] == "fork-1" and b["workspaceId"] == workspace["id"])
@@ -602,7 +657,7 @@ def test_live_turns(env, folder):
         term.press(CTRL_UP, has("[Z2: long proof]"))
         term.press(CTRL_UP, has("[Z1: hello there]"))
         term.press(b"b", has("Start a fork at Z1"))
-        term.press(click(term, "agy"), has("Native agy"))
+        term.press(click(term, "New Antigravity session"), has("Native agy"))
         snapshot = rpc(env, "snapshot")
         workspace = next(item for item in snapshot["workspaces"] if item["root"] == str(repo))
         fork = next(branch for branch in snapshot["branches"] if branch["workspaceId"] == workspace["id"] and branch["name"] == "fork-1")
@@ -652,6 +707,8 @@ def test_historical_fork_context(env, folder):
                 recorded.append(until(lambda: turn if (turn := task_tip(env, repo))["label"] == prompt else None))
             first, selected, future = recorded
             assert selected["changes"]["files"] == 0
+            native_fork = agent != "agy"
+            assert bool(selected.get("native")) == native_fork, selected
             term.wait(lambda text: "+2" in text.splitlines()[0])
             snapshot = rpc(env, "snapshot")
             space = next(item for item in snapshot["workspaces"] if item["root"] == str(repo))
@@ -659,10 +716,10 @@ def test_historical_fork_context(env, folder):
             term.press(CTRL_UP, has(f"[Z{future['depth']}: replace fib]"))
             term.press(CTRL_UP, has(f"[Z{selected['depth']}: remember early answer]"))
             term.press(b"b", has(f"Start a fork at Z{selected['depth']}"))
-            term.wait(has("Carry archived conversation"))
-            row = next(y for y, line in enumerate(term.screen.text().splitlines())
-                       if re.search(rf"\b{agent}\s+Carry archived conversation", line))
-            term.press(click(term, "Carry archived conversation", row=row), has("Fork context ready"))
+            action = {"codex": "Continue with Codex", "claude": "Continue with Claude Code", "agy": "New Antigravity session"}[agent]
+            if not native_fork:
+                assert "Antigravity CLI has no historical cutoff" in term.screen.text()
+            term.press(click(term, action), has("Native conversation loaded" if native_fork else "Native agy"))
             assert native.search(term.screen.text())[1] != source_pid
             fork = next(branch for branch in rpc(env, "snapshot")["branches"] if branch["workspaceId"] == space["id"]
                         and branch["id"] != main["id"])
@@ -670,25 +727,30 @@ def test_historical_fork_context(env, folder):
             assert Path(fork["path"], "fib.js").read_text().startswith("export const fib")
             assert Path(main["path"], "fib.js").read_text() == "future file state\nsecond line\n"
 
-            args = json.loads(Path(env["SPLAY_STATE_DIR"], "native-handoffs", fork["id"] + ".json").read_text())
-            if agent == "agy":
-                assert len(args) == 1 and args[0].startswith("--prompt-interactive=")
-                handoff = args[0].split("=", 1)[1]
+            launch_path = Path(env["SPLAY_STATE_DIR"], "native-resumes", fork["id"] + ".json")
+            if native_fork:
+                launch = json.loads(launch_path.read_text())
+                session = fork["session"]
+                assert session["id"] == launch["sessionId"] != selected["native"]["session"]["id"]
+                assert session["cwd"] == fork["path"]
+                archive = Path(session["path"]).read_text()
+                assert "remember early answer" in archive and "add fib" in archive
+                assert "replace fib" not in archive and "Splay fork context" not in archive
+                if agent == "codex":
+                    assert launch["args"][-2:] == ["resume", session["id"]]
+                    assert "features.memories=false" in launch["args"]
+                else:
+                    assert launch["args"] == ["--resume", session["id"]] and launch["memory"] == "1"
             else:
-                assert args[-2] == "--" and not {"resume", "--resume", "--fork-session", "--last"}.intersection(args)
-                handoff = args[-1]
-            if agent == "codex":
-                assert "features.memories=false" in args
-            archive = json.loads(handoff.split("\n\n")[1])
-            assert [entry["user"] for entry in archive] == ["add fib", "remember early answer"], archive
-            assert [entry["turn"] for entry in archive] == [first["depth"], selected["depth"]]
-            assert f"Archived {agent} answer to **remember early answer**" in archive[1]["assistant"]
-            assert "replace fib" not in handoff
+                assert "session" not in fork and not launch_path.exists()
 
             term.press(b"ask child continuation\r", has("Live reply child continuation"))
             until(lambda: task_tip(env, repo, branch=fork["id"])["label"] == "child continuation")
             child = task_tip(env, repo, branch=fork["id"])
             assert child["parentId"] == selected["id"] and child["depth"] == selected["depth"] + 1
+            if native_fork:
+                assert child.get("native"), (agent, child)
+                assert child["native"]["session"]["id"] == fork["session"]["id"]
             assert task_tip(env, repo)["label"] == "replace fib"
             term.press(CTRL_LEFT, has("Live reply replace fib"))
             assert native.search(term.screen.text())[1] == source_pid
@@ -696,10 +758,23 @@ def test_historical_fork_context(env, folder):
             until(lambda: task_tip(env, repo)["label"] == "source continuation")
             assert task_tip(env, repo)["depth"] == future["depth"] + 1
             assert task_tip(env, repo, branch=fork["id"])["id"] == child["id"]
+            if native_fork:
+                sibling = rpc(env, "forkNative", {"branchId": main["id"], "turnId": selected["id"]})
+                assert sibling["session"]["id"] != fork["session"]["id"]
+                assert "source continuation" not in Path(sibling["session"]["path"]).read_text()
+                Path(fork["path"], "child.txt").write_text("independent worktree\n")
+                manual = rpc(env, "checkpoint", {"branchId": fork["id"], "label": "Manual child checkpoint"})
+                assert manual["native"]["id"] == child["native"]["id"], manual
+                nested = rpc(env, "forkNative", {"branchId": fork["id"], "turnId": manual["id"]})
+                assert nested["session"]["id"] != fork["session"]["id"]
+                assert Path(nested["path"], "child.txt").read_text() == "independent worktree\n"
+                assert not Path(main["path"], "child.txt").exists()
+                archive = Path(nested["session"]["path"]).read_text()
+                assert "child continuation" in archive and "source continuation" not in archive
             term.recover()
         finally:
             term.close()
-    print("Historical forks carried the exact archived prefix and Git state, and both PTYs continued independently for Codex, Claude, and agy")
+    print("Codex and Claude native historical forks, Antigravity code-only forks, and independent follow-up passed")
 
 
 def test_color_and_spaces(env, folder):
@@ -798,14 +873,14 @@ def test_management(env, folder):
         term.press(b"\x02", lambda text: all(title in text for title in (
             "Type a command...", "Branches (X)", "Spaces (W)", "Checkpoints & Diffs (Z)", "Session & View")))
         term.press(b"fork work\r", has("Start a fork at Z0"))
-        term.press(click(term, "agy"), has("Native agy"))
+        term.press(click(term, "New Antigravity session"), has("Native agy"))
         fork = next(branch for branch in snapshot()["branches"] if branch["fromBranchId"] == root["id"])
         term.press(click(term, "fork-1", button=2, sidebar=True), has("Diff / Apply"))
         term.press(click(term, "Rename"), has("fork-1▏"))
         term.press(b"\x7f" * 6 + b"Preview\r", has("Renamed to Preview"))
 
         run_command("switch branch ag", "Switch branch agent")
-        term.press(click(term, "claude"), has("Ends the current terminal session"))
+        term.press(click(term, "New Claude Code session"), has("Ends the current terminal session"))
         term.press(b"\x1b[B\r", has("Native claude"))
         term.press(b"edit draft\r", has("Input edit draft"))
         assert Path(fork["path"], "agent-output.txt").read_text() == "draft\n"
@@ -953,6 +1028,15 @@ def test_activation(env, folder, shell_job):
         term.recover()
     finally:
         term.close()
+    native_repo = make_repo(env, folder, "native-restart")
+    native = terminal(env, native_repo, "--agent", "codex")
+    try:
+        native.wait(has("Native codex"))
+        native.press(b"ask save native session\r", has("Live reply save native session"))
+        saved = until(lambda: turn if (turn := task_tip(env, native_repo)).get("native") else None)
+        native.recover()
+    finally:
+        native.close()
     linked = shutil.which("splay", path=env["PATH"])
     launcher = [linked] if linked and Path(linked).resolve() == SPLAY.resolve() else ["node", str(SPLAY)]
     command(env, *launcher, "--shutdown")
@@ -970,7 +1054,17 @@ def test_activation(env, folder, shell_job):
         reopened.recover()
     finally:
         reopened.close()
-    print("Shutdown reaped a detached pane's separate job group, and restart recovered a prior Q&A")
+    restarted = terminal(env, native_repo)
+    try:
+        restarted.wait(has("Native conversation loaded"))
+        assert task_tip(env, native_repo)["id"] == saved["id"]
+        restarted.press(b"ask after restart\r", has("Live reply after restart"))
+        continued = until(lambda: turn if (turn := task_tip(env, native_repo))["label"] == "after restart" else None)
+        assert continued["parentId"] == saved["id"] and continued["native"]["session"]["id"] == saved["native"]["session"]["id"]
+        restarted.recover()
+    finally:
+        restarted.close()
+    print("Shutdown reaped a detached job group, and restart recovered both a legacy Q&A and an identified native session")
 
 
 def benchmark(env, info, gate):
@@ -1087,11 +1181,118 @@ def live(env, folder, providers):
             term.close()
 
 
+def live_fork(env, folder, provider, inference_count=None):
+    repo = make_repo(env, folder, "native-" + provider)
+    term = terminal(env, repo, "--agent", provider)
+    early = "SPLAY_EARLY_" + uuid4().hex[:12]
+    later = "SPLAY_LATER_" + uuid4().hex[:12]
+
+    def drain_ready_frames(seconds=1):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            term.next_output(0.1)
+
+    def assert_conversation_parent(turn, ancestor):
+        turns = {item["id"]: item for item in rpc(env, "snapshot", {"metadata": True})["turns"]}
+        intermediate = []
+        while turn["parentId"] and turn["parentId"] != ancestor["id"]:
+            turn = turns[turn["parentId"]]
+            intermediate.append(turn)
+        assert turn["parentId"] == ancestor["id"] and not any(item.get("dialogue") for item in intermediate), intermediate
+
+    def wait_for_input():
+        trust = r"trust and continue|yes, i trust|yes, proceed"
+        def ready(text):
+            body = "\n".join(line[SIDEBAR:] for line in text.splitlines()[1:])
+            if provider == "codex":
+                return "› Ask Codex" in body
+            return re.search(r"(?m)^\s*[›❯>]\s(?!\d+[.)])", body) and "Resume Session" not in body
+        term.wait(lambda text: ready(text) or re.search(trust, text, re.IGNORECASE), timeout=30)
+        drain_ready_frames()
+        if re.search(trust, term.screen.text(), re.IGNORECASE):
+            os.write(term.master, b"\r")
+            term.wait(lambda text: ready(text) and not re.search(trust, text, re.IGNORECASE), timeout=30)
+        drain_ready_frames()
+
+    def ask(branch, prompt):
+        previous = task_tip(env, repo, branch=branch)["id"]
+        os.write(term.master, b"\x1b[200~" + prompt.encode() + b"\x1b[201~")
+        term.wait(has(prompt[:30]), timeout=15)
+        # Drain the external PTY and let the native input settle before Enter.
+        drain_ready_frames()
+        os.write(term.master, b"\r")
+
+        def recorded():
+            term.next_output(0.1)
+            turn = task_tip(env, repo, branch=branch)
+            if turn["id"] != previous and turn.get("dialogue"):
+                archive = json.loads(Path(turn["dialogue"]["path"]).read_text())
+                if archive["prompt"] == prompt and (provider == "agy" or turn.get("native")):
+                    return turn, archive["reply"]
+            return None
+
+        try:
+            return until(recorded, timeout=90)
+        except AssertionError as error:
+            tip = task_tip(env, repo, branch=branch)
+            screen = "\n".join(line for line in term.screen.text().splitlines() if "│" in line and line.split("│", 1)[1].strip())
+            raise AssertionError(f"{provider} did not record the submitted prompt. Last checkpoint: {tip['label']}\n{screen[-2200:]}") from error
+
+    try:
+        wait_for_input()
+        snap = rpc(env, "snapshot")
+        workspace = next(item for item in snap["workspaces"] if item["root"] == str(repo))
+        source = next(item for item in snap["branches"] if item["id"] == workspace["mainBranchId"])
+        path = Path(source["path"], "fixture.txt")
+        path.write_text("early\n")
+        rpc(env, "checkpoint", {"branchId": source["id"], "label": "Early file state"})
+        first, _ = ask(source["id"], f"Remember EARLY={early}. Reply RECORDED-EARLY. No tools.")
+        path.write_text("later\n")
+        rpc(env, "checkpoint", {"branchId": source["id"], "label": "Later file state"})
+        future, _ = ask(source["id"], f"Remember LATER={later}. Reply RECORDED-LATER. No tools.")
+        term.press(CTRL_UP, has(f"[Z{future['depth']}: Remember"))
+        term.press(CTRL_UP, has(f"[Z{first['depth']}: Remember"))
+        term.press(b"b", has(f"Start a fork at Z{first['depth']}"))
+        action = {"codex": "Continue with Codex", "claude": "Continue with Claude Code", "agy": "New Antigravity session"}[provider]
+        before_fork = inference_count() if inference_count else None
+        os.write(term.master, click(term, action))
+
+        def child_branch():
+            term.next_output(0.1)
+            return next((item for item in rpc(env, "snapshot")["branches"] if item["workspaceId"] == workspace["id"]
+                         and item["id"] != source["id"]), None)
+
+        branch = until(child_branch, timeout=30)
+        term.wait(lambda text: "Start a fork" not in text and "● LIVE" in text, timeout=20)
+        wait_for_input()
+        assert branch["forkTurnId"] == first["id"] and Path(branch["path"], "fixture.txt").read_text() == "early\n"
+        assert path.read_text() == "later\n" and task_tip(env, repo, branch=branch["id"])["id"] == first["id"]
+        if provider != "agy":
+            assert branch["session"]["id"] != first["native"]["session"]["id"]
+        if inference_count:
+            assert inference_count() == before_fork, "Fork launch sent a model request"
+        recall = "Recall EARLY and LATER from chat only. Missing = UNKNOWN. No tools."
+        child, reply = ask(branch["id"], recall)
+        assert later not in reply, reply
+        assert (early in reply) == (provider != "agy"), reply
+        assert_conversation_parent(child, first)
+        term.press(CTRL_LEFT, has("RECORDED-LATER"))
+        original, reply = ask(source["id"], recall)
+        assert early in reply and later in reply, reply
+        assert_conversation_parent(original, future)
+        assert task_tip(env, repo, branch=branch["id"])["id"] == child["id"]
+        term.recover()
+        print(f"Live {provider}: exact historical Git state, expected identifier isolation, and independent follow-ups", flush=True)
+    finally:
+        term.close()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--latency-gate", choices=("max", "p99"), default="max")
     parser.add_argument("--live", choices=("codex", "agy", "claude"), nargs="+")
+    parser.add_argument("--live-fork", choices=("codex", "agy", "claude"))
     args = parser.parse_args()
     mode = "benchmark" if args.benchmark else "test"
     with (tempfile.TemporaryDirectory(prefix=".splay-test-", dir=ROOT) as folder,
@@ -1100,7 +1301,7 @@ def main():
         env = dict(os.environ, SPLAY_STATE_DIR=state, SPLAY_SOCKET=str(Path(sockets, "splay.sock")),
                    XDG_CONFIG_HOME=str(Path(state, "config")), TERM="xterm-256color")
         env.pop("TMUX", None)
-        if not args.live:
+        if not args.live and not args.live_fork:
             bins = Path(state, "bin")
             bins.mkdir()
             for name in ("codex", "claude", "agy"):
@@ -1114,6 +1315,8 @@ def main():
         try:
             if args.live:
                 live(env, folder, args.live)
+            elif args.live_fork:
+                live_fork(env, folder, args.live_fork)
             else:
                 info = json.loads(command(env, "node", str(ROOT / "test/fixture.cjs"), folder, state, mode,
                                           timeout=90 if args.benchmark else 30))
@@ -1123,6 +1326,7 @@ def main():
                     benchmark(env, info, args.latency_gate)
                 else:
                     test_daemon_lock(env)
+                    test_stale_daemon(env, folder)
                     test_input_and_resize(env, info)
                     test_recovery(env, info)
                     test_tmux(env, info)

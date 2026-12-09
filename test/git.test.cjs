@@ -110,6 +110,57 @@ test("captures the dirty checkout without changing its HEAD or index, and forks 
   }
 });
 
+test("an unsupported provider fork rolls back its worktree and leaves the source in place", async t => {
+  const { repo, engine } = await fresh(t);
+  const workspace = await engine.attach(repo);
+  const original = engine.store.branch(workspace.mainBranchId);
+  const tip = engine.store.turn(original.tipId);
+  engine.store.putTurn({ ...tip, native: { id: randomUUID(), session: { agent: "agy", id: randomUUID(), cwd: original.path } } });
+  const before = git(repo, "worktree", "list", "--porcelain");
+  await assert.rejects(engine.fork(tip.id, original.id, undefined, { cwd: repo, path: process.env.PATH }), /cannot fork at a historical turn/);
+  assert.equal(git(repo, "worktree", "list", "--porcelain"), before);
+  assert.equal(engine.snapshot().branches.length, 1);
+  assert.deepEqual(engine.store.journalEntries(), []);
+});
+
+test("binds late native completion to an existing terminal checkpoint without adding a turn", async t => {
+  const { repo, engine } = await fresh(t);
+  const workspace = await engine.attach(repo);
+  const branch = engine.store.branch(workspace.mainBranchId);
+  const dialogue = { agent: "codex", key: "terminal", prompt: "earlier question", reply: "answer", at: Date.now() };
+  const before = await engine.recordDialogue(branch.id, dialogue);
+  const session = { agent: "codex", id: randomUUID(), cwd: branch.path };
+  const boundary = { session, id: randomUUID() };
+  const revised = await engine.recordDialogue(branch.id, { ...dialogue, previousKey: dialogue.key, key: "persisted",
+    session, boundary, verifyBoundary: async () => true });
+  assert.equal(revised.id, before.id);
+  assert.equal(revised.oid, before.oid);
+  assert.deepEqual(revised.native, boundary);
+  assert.equal(engine.snapshot().turns.length, 2);
+});
+
+test("startup completes a journaled native fork whose child and detached checkpoint exist", async t => {
+  const fixture = await fresh(t);
+  const { repo, state, engine } = fixture;
+  const workspace = await engine.attach(repo);
+  const fork = await engine.fork(workspace.rootTurnId, workspace.mainBranchId);
+  const home = join(state, "claude");
+  const id = randomUUID();
+  const directory = join(home, "projects", "fixture");
+  const path = join(directory, id + ".jsonl");
+  await mkdir(directory, { recursive: true });
+  await writeFile(path, JSON.stringify({ type: "user", sessionId: id }) + "\n", { mode: 0o600 });
+  const staged = { ...fork, program: "claude", session: { agent: "claude", id, path, home, cwd: fork.path } };
+  engine.store.removePruned([fork.id], []);
+  engine.store.begin({ id: randomUUID(), mode: "create", repo: workspace, path: fork.path, forked: staged });
+  await engine.close();
+  fixture.engine = new Engine(state);
+  await fixture.engine.recover();
+  assert.deepEqual(fixture.engine.store.branch(fork.id), staged);
+  assert.ok(existsSync(fork.path));
+  assert.deepEqual(fixture.engine.store.journalEntries(), []);
+});
+
 test("replays interrupted worktree creation and deletion without pruning other worktrees", async t => {
   const fixture = await fresh(t);
   const { repo, state } = fixture;

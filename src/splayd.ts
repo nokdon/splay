@@ -4,6 +4,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { currentAgentEnvironment, readAgentEnvironment } from "./agents/config";
+import { buildId, upgradeMessage, wireVersion } from "./protocol";
 import { errorMessage, type ViewState, type AgentName, type AgentEnvironment, type PaneSize } from "./types";
 import { prepareRuntime, type Runtime } from "./runtime";
 import { Client, listenFrames, sendFrame, type Call } from "./wire";
@@ -77,8 +78,11 @@ async function socketAvailable(path: string): Promise<boolean> {
 }
 
 async function serve(paths: Runtime): Promise<void> {
+  const build = buildId();
   const clients = new Set<Socket>();
+  const compatible = new WeakSet<Socket>();
   const agentEnvironments = new WeakMap<Socket, AgentEnvironment>();
+  const views = new WeakMap<Socket, ViewState>();
   const { Engine: LocalEngine } = await import("./engine.js");
   const engine: Engine = new LocalEngine(paths.state, revision => {
     for (const client of clients) sendFrame(client, { revision });
@@ -130,22 +134,41 @@ async function serve(paths: Runtime): Promise<void> {
       const parameters = (call.params ?? {}) as Record<string, unknown>;
       let result: unknown = null;
       switch (call.method) {
+        case "hello":
+          if (parameters.version !== wireVersion || parameters.build !== build) throw new Error(upgradeMessage);
+          compatible.add(socket);
+          result = { version: wireVersion, build };
+          break;
         case "attach":
+          if (!compatible.has(socket)) throw new Error("This Splay client needs to be updated to connect to the running daemon");
           if (parameters.environment !== undefined || !agentEnvironments.has(socket)) {
             agentEnvironments.set(socket, readAgentEnvironment(parameters.environment));
           }
           result = await engine.attach(text(parameters.directory),
             parameters.name === undefined ? undefined : text(parameters.name), parameters.newTask === true);
           break;
-        case "snapshot":
-          result = engine.snapshot(parameters.metadata === true);
+        case "snapshot": {
+          const snapshot = engine.snapshot(parameters.metadata === true);
+          if (compatible.has(socket) && !views.has(socket)) views.set(socket, snapshot.view ?? {
+            workspaceId: "", positions: {}, offsets: {}, lastChild: {},
+          });
+          result = snapshot;
           break;
+        }
         case "snapshotIfChanged":
           result = engine.snapshotIfChanged(integer(parameters.revision, 0, Number.MAX_SAFE_INTEGER));
           break;
         case "fork":
           result = await engine.fork(text(parameters.turnId), text(parameters.branchId),
             parameters.name === undefined ? undefined : text(parameters.name));
+          break;
+        case "forkNative":
+          if (!compatible.has(socket)) throw new Error("Connect with the current Splay client to fork a native conversation");
+          result = await engine.fork(text(parameters.turnId), text(parameters.branchId),
+            parameters.name === undefined ? undefined : text(parameters.name), agentEnvironments.get(socket) ?? currentAgentEnvironment());
+          break;
+        case "forkCapability":
+          result = await engine.forkCapability(text(parameters.turnId), agentEnvironments.get(socket) ?? currentAgentEnvironment());
           break;
         case "rename":
           result = await engine.rename(text(parameters.branchId), text(parameters.name));
@@ -162,9 +185,12 @@ async function serve(paths: Runtime): Promise<void> {
         case "prune":
           result = await engine.pruneUnused(text(parameters.workspaceId), text(parameters.branchId), text(parameters.token));
           break;
-        case "checkpoint":
-          result = await engine.checkpoint(text(parameters.branchId), text(parameters.label));
+        case "checkpoint": {
+          const id = text(parameters.branchId);
+          await panes.flushHistory(id);
+          result = await engine.checkpoint(id, text(parameters.label));
           break;
+        }
         case "patch":
           result = await engine.patch(text(parameters.turnId));
           break;
@@ -175,12 +201,16 @@ async function serve(paths: Runtime): Promise<void> {
           result = await engine.compareLive(text(parameters.from), text(parameters.to));
           break;
         case "capture":
+          await panes.flushHistory(text(parameters.branchId));
           result = await engine.capture(text(parameters.branchId));
           break;
-        case "view":
+        case "view": {
           if (!call.params || typeof call.params !== "object") throw new Error("Invalid view state");
-          engine.saveView(call.params as ViewState);
+          const view = call.params as ViewState;
+          engine.saveView(view, views.get(socket));
+          if (compatible.has(socket)) views.set(socket, view);
           break;
+        }
         case "delete":
           await engine.deleteBranch(text(parameters.branchId), id => panes.remove(id));
           break;

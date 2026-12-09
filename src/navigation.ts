@@ -109,13 +109,14 @@ export class Navigation {
     if (!workspace) return;
     this.state.workspaceId = id;
     const existing = this.state.positions[id];
-    if (existing && this.branches.get(existing.branchId)?.path && this.turns.has(existing.turnId)) {
+    const previous = existing && this.branches.get(existing.branchId);
+    const saved = existing && this.turns.get(existing.turnId);
+    if (previous?.path && previous.workspaceId === id && saved && this.atDepth(previous, saved.depth).id === saved.id) {
       existing.forkTurnId = this.family(existing.branchId, this.turn.depth, existing.forkTurnId);
       return;
     }
     const branch = this.branches.get(workspace.mainBranchId)!;
     const peers = this.workspaceBranches(id);
-    const previous = existing && this.branches.get(existing.branchId);
     let parent = previous?.fromBranchId ? this.branches.get(previous.fromBranchId) : undefined;
     while (parent && !parent.path && parent.fromBranchId) parent = this.branches.get(parent.fromBranchId);
     const sibling = previous && peers.find(item => item.path && item.fromBranchId === previous.fromBranchId &&

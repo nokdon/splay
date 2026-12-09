@@ -48,7 +48,7 @@ export interface PaneInfo {
   program: PaneProgram;
   activity: "working" | "idle" | "attention" | "exited";
   exitCode?: number;
-  forkContext?: { depth: number; carried: boolean };
+  resumed?: boolean;
 }
 
 // Each run has an explicit cell width and optional synthesized SGR parameters.
@@ -74,6 +74,22 @@ export interface PaneStart extends PaneSize {
   branchId: string;
   program?: PaneProgram;
   prompt?: string;
+  fresh?: boolean;
+}
+
+export interface NativeSession {
+  agent: AgentName;
+  id: string;
+  cwd: string;
+  home: string;
+  path: string;
+  version?: string;
+  inherited?: { source: string; local: string };
+}
+
+export interface NativeBoundary {
+  session: NativeSession;
+  id: string;
 }
 
 export interface AgentSession {
@@ -137,6 +153,8 @@ export interface Branch {
   status: BranchStatus;
   live?: LiveTurn;
   program?: PaneProgram;
+  session?: NativeSession;
+  sessionUncertain?: boolean;
   changes?: DiffStat;
 }
 
@@ -152,6 +170,8 @@ export interface Turn {
   diffPath?: string;
   agent?: AgentTurn;
   dialogue?: { agent: AgentName; path: string; at: number };
+  native?: NativeBoundary;
+  codeUnverified?: boolean;
   changes?: DiffStat;
 }
 
@@ -221,10 +241,13 @@ export interface PrunePreview {
 export interface PruneResult { worktrees: number; checkpoints: number }
 
 export interface RequestMap {
+  hello: { params: { version: number; build: string }; result: { version: number; build: string } };
   attach: { params: { directory: string; name?: string; environment?: AgentEnvironment; newTask?: boolean }; result: Workspace };
   snapshot: { params: null | { metadata: true }; result: Snapshot };
   snapshotIfChanged: { params: { revision: number }; result: Snapshot | null };
   fork: { params: { turnId: string; branchId: string; name?: string }; result: Branch };
+  forkNative: { params: { turnId: string; branchId: string; name?: string }; result: Branch };
+  forkCapability: { params: { turnId: string }; result: { agent?: AgentName; reason?: string } };
   rename: { params: { branchId: string; name: string }; result: Branch };
   renameSpace: { params: { workspaceId: string; name: string }; result: Workspace };
   deleteSpace: { params: { workspaceId: string }; result: null };

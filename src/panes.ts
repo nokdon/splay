@@ -1,8 +1,9 @@
-import { access } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { access, stat } from "node:fs/promises";
 import { constants } from "node:fs";
 import type { Socket } from "node:net";
-import { agentNames, codexTrustArgs, resolveAgents } from "./agents/config";
-import { checkpointContext } from "./agents/fork-context";
+import { agentHome, agentNames, codexTrustArgs, resolveAgents } from "./agents/config";
+import { checkClaudeResume, sessionFile, uuid } from "./agents/native-fork";
 import type { Engine } from "./engine";
 import { Pane, type PaneScreen } from "./pane";
 import { NativeTurnWatch, PaneHistory } from "./pane-history";
@@ -31,13 +32,17 @@ export class Panes {
     return [...this.panes.values()].map(pane => pane.info);
   }
 
+  flushHistory(id: string): Promise<boolean> {
+    return this.transcripts.flush(id);
+  }
+
   open(request: PaneStart, client: AgentEnvironment, replace = false): Promise<PaneInfo> {
     if (this.closing) return Promise.reject(new Error("Splay is shutting down"));
     const { branchId } = request;
     const pending = this.starting.get(branchId);
     if (pending) return pending;
     const existing = this.panes.get(branchId);
-    if (existing && existing.info.activity !== "exited" && (!replace || request.program === existing.info.program)) {
+    if (existing && existing.info.activity !== "exited" && (!replace || (!request.fresh && request.program === existing.info.program))) {
       return Promise.resolve(existing.info);
     }
     const stopped = existing ? this.discard(branchId, existing) : Promise.resolve();
@@ -65,9 +70,9 @@ export class Panes {
         delete environment.LC_ALL;
         environment.LC_CTYPE = process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8";
       }
-      if (client.codexHome) environment.CODEX_HOME = client.codexHome;
-      if (client.claudeHome) environment.CLAUDE_CONFIG_DIR = client.claudeHome;
-      if (client.agyHome) environment.ANTIGRAVITY_CLI_HOME = client.agyHome;
+      environment.CODEX_HOME = agentHome("codex", client);
+      environment.CLAUDE_CONFIG_DIR = agentHome("claude", client);
+      environment.ANTIGRAVITY_CLI_HOME = agentHome("agy", client);
       for (const key of ["TMUX", "TMUX_PANE", "STY", "LINES", "COLUMNS", "TERM_PROGRAM", "GIT_INDEX_FILE",
         "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
         "NO_COLOR", "NODE_DISABLE_COLORS", "CLICOLOR", "CLICOLOR_FORCE"]) {
@@ -77,25 +82,40 @@ export class Panes {
       if (program === "codex") {
         args.push("-s", "workspace-write", ...await codexTrustArgs(workspace.root, workspace.pool, cwd, environment.CODEX_HOME));
       }
-      // A fork's immutable ancestry includes the chosen checkpoint and any turns
-      // on this worktree since. The source session may already have moved on.
-      const agentFork = program !== "shell" && !!branch.fromBranchId;
-      const tip = agentFork ? this.engine.store.turn(branch.tipId) : undefined;
-      if (agentFork && !tip) throw new Error("The branch checkpoint is unavailable");
-      const context = tip ? await checkpointContext(tip, id => this.engine.store.turn(id), request.prompt) : undefined;
-      if (tip) {
+      if (branch.fromBranchId) {
         // These stores can contain facts learned on the source after the fork point.
         if (program === "codex") args.push("-c", "features.memories=false");
         if (program === "claude") environment.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
       }
-      const initial = context?.prompt ?? request.prompt;
+      const session = branch.session?.agent === program && !request.fresh ? branch.session : undefined;
+      let resumeOffset: number | undefined;
+      if (session) {
+        if (branch.sessionUncertain) throw new Error("Splay lost track of the current native session. Start a new session explicitly from the command palette.");
+        if (session.cwd !== cwd || agentHome(session.agent, client) !== session.home) {
+          throw new Error(`Open Splay with the ${program} profile and worktree that own this conversation`);
+        }
+        if (!uuid(session.id) || request.prompt) throw new Error("Invalid request to resume the saved native session");
+        const file = await sessionFile(session).catch(() => {
+          throw new Error(`The saved ${program} session is unavailable. Use the command palette to start a new session explicitly.`);
+        });
+        resumeOffset = (await stat(file)).size;
+        if (program === "codex") args.push("resume", session.id);
+        if (program === "claude") {
+          await checkClaudeResume(executable, environment, cwd);
+          args.push("--resume", session.id);
+        }
+        if (program === "agy") args.push("--conversation", session.id);
+      }
+      const expectedId = program === "claude" && !session ? randomUUID() : undefined;
+      if (expectedId) args.push("--session-id", expectedId);
+      const initial = request.prompt;
       if (program === "shell") args.push("-i");
       else if (initial) {
         if (program === "agy") args.push(`--prompt-interactive=${initial}`);
         else args.push("--", initial);
       }
       const size = this.controller(branchId) ?? request;
-      const recoverHistory = !initial && branch.program === program && branch.tipId === branch.forkTurnId;
+      const recoverHistory = !session && !request.fresh && !initial && branch.program === program && branch.tipId === branch.forkTurnId;
       const history = program === "shell" ? undefined : new PaneHistory(program,
         active => this.engine.paneTurnActivity(branchId, active),
         capture => {
@@ -103,7 +123,7 @@ export class Panes {
             process.stderr.write(`splayd: save turn: ${error.message}\n`);
           });
         }, () => this.transcripts.flush(branchId), initial, recoverHistory,
-        prompt => { void this.engine.nameFromPrompt(branchId, prompt).catch(() => {}); }, context);
+        prompt => { void this.engine.nameFromPrompt(branchId, prompt).catch(() => {}); });
       if (request.prompt) void this.engine.nameFromPrompt(branchId, request.prompt).catch(() => {});
       const pane = new Pane(branchId, program, { cols: size.cols, rows: size.rows, cwd, environment, args, executable },
         () => this.schedule(branchId), () => this.publishInfo(branchId), async () => {
@@ -113,10 +133,11 @@ export class Panes {
           this.engine.endPane(branchId);
           if (!this.closing) void this.engine.capture(branchId, false).catch(() => {});
         }, history);
-      if (tip) pane.info.forkContext = { depth: tip.depth, carried: !!context };
+      if (session) pane.info.resumed = true;
       if (history && program !== "shell") this.transcripts.track({
         id: branchId, program, cwd, codexHome: environment.CODEX_HOME,
         claudeHome: environment.CLAUDE_CONFIG_DIR, agyHome: environment.ANTIGRAVITY_CLI_HOME,
+        session, resumeOffset, expectedId, openedAt: history.since, recover: recoverHistory,
       }, events => history.native(events));
       this.panes.set(branchId, pane);
       for (const subscription of this.subscriptions.values()) {
@@ -125,7 +146,7 @@ export class Panes {
       pane.setFocus(!!this.controller(branchId));
       this.publishInfo(branchId);
       this.schedule(branchId);
-      return { program, pane: pane.info };
+      return { program, pane: pane.info, session };
     })).finally(() => this.starting.delete(branchId));
     this.starting.set(branchId, starting);
     return starting;
@@ -258,5 +279,5 @@ export function readPaneStart(parameters: Record<string, unknown>, size: PaneSiz
   if (prompt !== undefined && (typeof prompt !== "string" || prompt.length > 24000 || prompt.includes("\0") || program === "shell")) {
     throw new Error("Invalid initial prompt");
   }
-  return { ...size, branchId, prompt, program: program as PaneStart["program"] };
+  return { ...size, branchId, prompt, program: program as PaneStart["program"], fresh: parameters.fresh === true };
 }

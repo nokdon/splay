@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { Navigation } = require("../dist/navigation");
+const { Store } = require("../dist/store");
 
 test("Y, Z, X and W round trips preserve offsets and requested depth", () => {
   const workspace = id => ({ id, mainBranchId: id + "a", rootTurnId: id + "0", name: id });
@@ -37,4 +38,20 @@ test("Y, Z, X and W round trips preserve offsets and requested depth", () => {
   nav.x(-1);
   assert.equal(nav.turn.id, "r2");
   assert.equal(nav.offset, 55);
+  nav.state.positions.r.turnId = "rb1";
+  nav.selectWorkspace("r");
+  assert.equal(nav.turn.id, "r2");
+});
+
+test("a detached client preserves reading positions changed by another client", t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const initial = { workspaceId: "r", positions: {}, offsets: { r1: 20, s1: 21 }, lastChild: {} };
+  store.saveView(initial);
+  store.saveView({ ...initial, workspaceId: "s", offsets: { r1: 20, s1: 70 }, spaceViews: { s: { screen: "history", mode: "diff" } } }, initial);
+  store.saveView({ ...initial, offsets: { r1: 81, s1: 21 } }, initial);
+  const saved = store.view();
+  assert.equal(saved.workspaceId, "s");
+  assert.deepEqual(saved.offsets, { r1: 81, s1: 70 });
+  assert.deepEqual(saved.spaceViews, { s: { screen: "history", mode: "diff" } });
 });

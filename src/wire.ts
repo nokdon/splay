@@ -3,6 +3,7 @@ import { open } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { buildId, upgradeMessage, wireVersion } from "./protocol";
 import { prepareRuntime, type Runtime } from "./runtime";
 import type { PaneFrame, PaneInfo, RequestMap } from "./types";
 
@@ -94,17 +95,38 @@ export class Client {
     });
   }
 
-  call<K extends Method>(method: K, params: RequestMap[K]["params"]): Promise<RequestMap[K]["result"]> {
+  call<K extends Method>(method: K, params: RequestMap[K]["params"], timeout?: number): Promise<RequestMap[K]["result"]> {
     if (this.socket.destroyed) return Promise.reject(new Error("Splay daemon disconnected"));
     const id = ++this.nextId;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve: value => resolve(value as RequestMap[K]["result"]), reject });
+      const timer = timeout === undefined ? undefined : setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Splay daemon did not reply to ${method}`));
+      }, timeout).unref();
+      this.pending.set(id, {
+        resolve: value => { clearTimeout(timer); resolve(value as RequestMap[K]["result"]); },
+        reject: error => { clearTimeout(timer); reject(error); },
+      });
       sendFrame(this.socket, { id, method, params });
     });
   }
 
   close(): void {
     this.socket.end();
+  }
+}
+
+async function connectCompatible(socket: string): Promise<Client> {
+  const client = await Client.connect(socket);
+  try {
+    const build = buildId();
+    const daemon = await client.call("hello", { version: wireVersion, build }, 2500);
+    if (daemon?.version !== wireVersion || daemon.build !== build) throw new Error(upgradeMessage);
+    return client;
+  } catch (error) {
+    client.close();
+    if ((error as Error).message === "Unknown daemon command") throw new Error(upgradeMessage);
+    throw error;
   }
 }
 
@@ -129,7 +151,7 @@ async function launch(paths: Runtime): Promise<void> {
 export async function connectOrStart(): Promise<Client> {
   const paths = await prepareRuntime();
   try {
-    return await Client.connect(paths.socket);
+    return await connectCompatible(paths.socket);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "ENOENT" && code !== "ECONNREFUSED") throw error;
@@ -138,7 +160,7 @@ export async function connectOrStart(): Promise<Client> {
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
     try {
-      return await Client.connect(paths.socket);
+      return await connectCompatible(paths.socket);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "ENOENT" && code !== "ECONNREFUSED") throw error;

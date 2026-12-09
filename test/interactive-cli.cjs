@@ -3,9 +3,52 @@ const { basename, dirname, join } = require("node:path");
 const { execFileSync } = require("node:child_process");
 const { appendFileSync, mkdirSync, readFileSync, writeFileSync } = require("node:fs");
 const { randomUUID } = require("node:crypto");
+const { createInterface } = require("node:readline");
 
 const agent = basename(process.argv[1]);
 const args = process.argv.slice(2);
+if (agent === "claude" && args[0] === "--version") {
+  process.stdout.write("2.1.121 (Claude Code)\n");
+  return;
+}
+const after = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
+const codexPath = id => join(process.env.CODEX_HOME, "sessions", `rollout-${id}.jsonl`);
+const readRows = path => readFileSync(path, "utf8").trim().split("\n").map(line => JSON.parse(line));
+const rowsText = rows => rows.map(row => JSON.stringify(row)).join("\n") + "\n";
+
+if (agent === "codex" && args[0] === "app-server") {
+  if (args[1] === "generate-json-schema") {
+    const root = join(after("--out"), "v2");
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, "ThreadForkParams.json"), JSON.stringify({ properties: { lastTurnId: {}, cwd: {}, excludeTurns: {} } }));
+    return;
+  }
+  const methods = {
+    initialize: () => ({}),
+    "thread/fork": ({ threadId, lastTurnId, cwd, excludeTurns }) => {
+      if (!lastTurnId || !excludeTurns) throw new Error("An exact cutoff is required");
+      const rows = readRows(codexPath(threadId));
+      const end = rows.findIndex(row => row.payload?.type === "task_complete" && row.payload.turn_id === lastTurnId);
+      if (end < 0) throw new Error("Unknown native turn");
+      const id = randomUUID();
+      const file = codexPath(id);
+      const selected = rows.slice(0, end + 1);
+      Object.assign(selected[0].payload, { id, cwd, source: "vscode", forked_from_id: threadId });
+      writeFileSync(file, rowsText(selected));
+      return { thread: { id, cwd, path: file, forkedFromId: threadId } };
+    },
+    "thread/turns/list": ({ threadId, limit }) => ({ data: readRows(codexPath(threadId))
+      .filter(row => row.payload?.type === "task_complete").map(row => ({ id: row.payload.turn_id, status: "completed" }))
+      .reverse().slice(0, limit) }),
+  };
+  createInterface({ input: process.stdin }).on("line", line => {
+    const { method, params, id } = JSON.parse(line);
+    if (id === undefined) return;
+    try { process.stdout.write(JSON.stringify({ id, result: methods[method](params) }) + "\n"); }
+    catch (error) { process.stdout.write(JSON.stringify({ id, error: { message: error.message } }) + "\n"); }
+  });
+  return;
+}
 if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("Missing controlling PTY");
 if (agent === "codex" && !args.includes("workspace-write")) throw new Error("Missing writable sandbox");
 if (process.env.SPLAY_MOCK_CHECK_PATH) {
@@ -17,23 +60,21 @@ if (process.env.SPLAY_MOCK_CHECK_PATH) {
   }
 }
 const prompt = args.find(arg => arg.startsWith("--prompt-interactive="))?.split("=").slice(1).join("=")
-  ?? (args.includes("--") ? args[args.indexOf("--") + 1] : "");
-const handoff = prompt?.startsWith("[Splay fork context ");
-if (handoff && agent === "claude" && process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY !== "1") {
-  throw new Error("Claude fork loaded shared auto memory");
-}
-const request = handoff ? /^Current user request \(JSON string\):\n(.*)$/m.exec(prompt)?.[1] : undefined;
-const current = request ? JSON.parse(request) : undefined;
-let screen = "Ready";
+  ?? after("--") ?? "";
+const claudeResume = agent === "claude" ? after("--resume") : undefined;
+const resumedId = claudeResume ?? after(agent === "agy" ? "--conversation" : "resume");
+if (resumedId && prompt) throw new Error("Resuming should not supply an initial prompt");
+const sessionId = resumedId ?? after("--session-id") ?? randomUUID();
+let screen = resumedId ? "Native conversation loaded" : "Ready";
 let edge = false;
-let nativePath;
+let nativePath = resumedId && agent === "codex" ? codexPath(sessionId) : undefined;
+let claudeParent;
 let ordinal = 0;
-const sessionId = randomUUID();
 const warning = "▲ 1 warning · f2 to view";
 const paint = () => {
   process.stdout.write("\x1b[2J\x1b[H\x1b[38;2;13;42;75;48;2;49;27;11m" +
     `Native ${agent} ${process.stdout.columns}x${process.stdout.rows} pid=${process.pid} 界\x1b[0m\r\n` +
-    (current || (prompt && !handoff) ? `Race prompt: ${current ?? prompt}\r\n` : "") + screen + (edge
+    (prompt ? `Race prompt: ${prompt}\r\n` : "") + screen + (edge
       ? "\x1b[16;1H" + "界" + ".".repeat(Math.max(0, process.stdout.columns - 11)) + "visualize" +
         `\x1b[${process.stdout.rows};${Math.max(1, process.stdout.columns - warning.length + 1)}H${warning}`
       : "") + "\x1b[5 q");
@@ -78,24 +119,29 @@ function submit() {
 }
 
 function writeEvents(events) {
-  appendFileSync(nativePath, events.map(event => JSON.stringify(event)).join("\n") + "\n");
+  appendFileSync(nativePath, rowsText(events));
 }
 
 function openNativeLog() {
   const cwd = process.cwd();
   if (agent === "codex") {
     const root = process.env.CODEX_HOME;
-    nativePath = join(root, "sessions", `rollout-${sessionId}.jsonl`);
+    nativePath = codexPath(sessionId);
     mkdirSync(dirname(nativePath), { recursive: true });
     const { DatabaseSync } = require("node:sqlite");
     const db = new DatabaseSync(join(root, "state_5.sqlite"));
     db.exec("CREATE TABLE IF NOT EXISTS threads (id TEXT, cwd TEXT, source TEXT, archived INTEGER, rollout_path TEXT, updated_at INTEGER)");
     db.prepare("INSERT INTO threads VALUES (?, ?, 'cli', 0, ?, ?)").run(sessionId, cwd, nativePath, Date.now());
     db.close();
-    writeEvents([{ type: "session_meta", payload: { cwd, source: "cli" } }]);
+    writeEvents([{ type: "session_meta", timestamp: new Date().toISOString(),
+      payload: { id: sessionId, cwd, source: "vscode", originator: "codex-tui", cli_version: "0.174.0" } }]);
   } else if (agent === "claude") {
     nativePath = join(process.env.CLAUDE_CONFIG_DIR, "projects", cwd.replace(/[^a-zA-Z0-9-]/g, "-"), sessionId + ".jsonl");
     mkdirSync(dirname(nativePath), { recursive: true });
+    if (claudeResume) {
+      const previous = readRows(nativePath);
+      claudeParent = previous.findLast(row => row.type === "assistant")?.uuid;
+    }
   } else {
     const root = process.env.ANTIGRAVITY_CLI_HOME;
     const cache = join(root, "cache", "last_conversations.json");
@@ -111,21 +157,19 @@ function openNativeLog() {
 
 function question(value, native, age = 0) {
   const body = value.slice(value.indexOf(" ") + 1);
-  const starting = handoff && body === prompt;
-  const startupReply = current ? "Fork reply " + current : "Fork context ready";
   const styled = body === "color reply";
   const emphasis = "\x1b[38:2::17:83:149;48:2::23:31:47;1;2;3;4:3;58:2::113:91:77;7;9m";
   const indexed = "\x1b[38;5;112;48;5;234m";
   if (!age) {
-    const reply = starting ? startupReply : styled ? emphasis + "Exact RGB and modifiers\x1b[0m\r\n" + indexed + "Indexed colors\x1b[0m"
+    const reply = styled ? emphasis + "Exact RGB and modifiers\x1b[0m\r\n" + indexed + "Indexed colors\x1b[0m"
       : (native ? "Live reply " : "Screen reply ") + body;
-    screen = "Ready\r\n› " + (starting ? body.split("\n", 1)[0] : body) + "\r\n• " + reply + "\r\n› ";
+    screen = "Ready\r\n› " + body + "\r\n• " + reply + "\r\n› ";
     paint();
   }
   if (!native) return;
   if (!nativePath) openNativeLog();
   const timestamp = new Date(Date.now() - age).toISOString();
-  const content = starting ? startupReply : styled ? "Exact RGB and modifiers\nIndexed colors"
+  const content = styled ? "Exact RGB and modifiers\nIndexed colors"
     : `Archived ${agent} answer to **${body}** with \`code\`\n\n` +
     (body === "long proof" ? Array.from({ length: 60 }, (_, i) => `Proof row ${i + 1}`).join("\n")
       : body === "sample code" ? "\`\`\`js\nconst evidence = 42;\n\`\`\`\nDone." : "Finished.");
@@ -133,18 +177,21 @@ function question(value, native, age = 0) {
   if (body === "replace fib") writeFileSync("fib.js", "future file state\nsecond line\n");
   const id = String(ordinal++);
   if (agent === "codex") {
-    const event = payload => ({ type: "event_msg", timestamp, payload });
+    const turnId = randomUUID();
+    const event = payload => ({ type: "event_msg", timestamp, payload: { ...payload, turn_id: turnId } });
     writeEvents([
-      event({ type: "item_completed", item: { type: "UserMessage", id, content: [{ type: "text", text: body }] } }),
+      event({ type: "item_completed", item: { type: "UserMessage", id: turnId, content: [{ type: "text", text: body }] } }),
       event({ type: "item_completed", item: { type: "AgentMessage", id, content: [{ type: "Text", text: content }] } }),
       event({ type: "task_complete", last_agent_message: content }),
     ]);
   } else if (agent === "claude") {
-    const base = { cwd: process.cwd(), timestamp, uuid: id };
+    const base = { cwd: process.cwd(), timestamp, sessionId, userType: "external", version: "2.1.120", isSidechain: false };
+    const user = randomUUID(), assistant = randomUUID();
     writeEvents([
-      { ...base, type: "user", message: { role: "user", content: body } },
-      { ...base, type: "assistant", message: { role: "assistant", content: [{ type: "text", text: content }], stop_reason: "end_turn" } },
+      { ...base, type: "user", uuid: user, parentUuid: claudeParent ?? null, message: { role: "user", content: body } },
+      { ...base, type: "assistant", uuid: assistant, parentUuid: user, message: { role: "assistant", id: "msg_" + assistant, content: [{ type: "text", text: content }], stop_reason: "end_turn" } },
     ]);
+    claudeParent = assistant;
   } else {
     writeEvents([
       { type: "USER_INPUT", step_index: Number(id) * 2, created_at: timestamp, status: "DONE", content: `<USER_REQUEST>\n${body}\n</USER_REQUEST>` },
@@ -196,9 +243,9 @@ process.stdin.on("data", chunk => {
     else value += char;
   }
 });
-if (handoff) {
-  const directory = join(process.env.SPLAY_STATE_DIR, "native-handoffs");
+if (resumedId) {
+  const directory = join(process.env.SPLAY_STATE_DIR, "native-resumes");
   mkdirSync(directory, { recursive: true });
-  writeFileSync(join(directory, `${basename(process.cwd())}.json`), JSON.stringify(args));
-  question("ask " + prompt, true);
-} else paint();
+  writeFileSync(join(directory, `${basename(process.cwd())}.json`), JSON.stringify({ args, sessionId, memory: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY }));
+}
+paint();

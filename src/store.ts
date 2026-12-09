@@ -12,10 +12,19 @@ export interface JournalEntry {
   pruneTree?: string;
   unusedAt?: string;
   pruned?: { workspaceId: string; branches: string[]; turns: { id: string; oid: string }[] };
+  forked?: Branch;
 }
 
 function decode<T>(row: Record<string, unknown> | undefined): T | undefined {
   return row ? JSON.parse(String(row.data)) as T : undefined;
+}
+
+function mergeViewFields<T>(saved: Record<string, T>, previous: Record<string, T>, next: Record<string, T>): Record<string, T> {
+  const merged = { ...saved };
+  for (const [key, value] of Object.entries(next)) {
+    if (JSON.stringify(value) !== JSON.stringify(previous[key])) merged[key] = value;
+  }
+  return merged;
 }
 
 export class Store {
@@ -171,11 +180,28 @@ export class Store {
     this.db.prepare("INSERT INTO journal VALUES (?, ?)").run(entry.id, JSON.stringify(entry));
   }
 
+  updateJournal(entry: JournalEntry): void {
+    this.db.prepare("UPDATE journal SET data = ? WHERE id = ?").run(JSON.stringify(entry), entry.id);
+  }
+
   finish(id: string): void {
     this.db.prepare("DELETE FROM journal WHERE id = ?").run(id);
   }
 
-  saveView(view: ViewState): void {
+  view(): ViewState | undefined {
+    return decode(this.db.prepare("SELECT data FROM view_state WHERE id = 1").get());
+  }
+
+  saveView(view: ViewState, previous?: ViewState): void {
+    const saved = previous ? this.view() : undefined;
+    if (previous && saved) view = {
+      workspaceId: view.workspaceId === previous.workspaceId ? saved.workspaceId : view.workspaceId,
+      sidebar: view.sidebar === previous.sidebar ? saved.sidebar : view.sidebar,
+      positions: mergeViewFields(saved.positions, previous.positions, view.positions),
+      offsets: mergeViewFields(saved.offsets, previous.offsets, view.offsets),
+      lastChild: mergeViewFields(saved.lastChild, previous.lastChild, view.lastChild),
+      spaceViews: mergeViewFields(saved.spaceViews ?? {}, previous.spaceViews ?? {}, view.spaceViews ?? {}),
+    };
     this.db.prepare(`INSERT INTO view_state VALUES (1, ?)
       ON CONFLICT(id) DO UPDATE SET data = excluded.data`).run(JSON.stringify(view));
   }
@@ -189,7 +215,7 @@ export class Store {
       workspaces: this.workspaces(),
       branches: this.db.prepare("SELECT data FROM branches ORDER BY rowid").all().map(row => decode<Branch>(row)!),
       turns: turns.all().map(row => decode<Turn>(row)!),
-      view: decode<ViewState>(this.db.prepare("SELECT data FROM view_state WHERE id = 1").get()) ?? null,
+      view: this.view() ?? null,
     };
   }
 }

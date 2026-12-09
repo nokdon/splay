@@ -394,21 +394,20 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     void client.call("paneInput", { branchId, data, paste }).catch(error => notice(errorMessage(error)));
   }
 
-  async function openPane(branchId: string, program?: PaneProgram, prompt?: string, replace = false): Promise<void> {
+  async function openPane(branchId: string, program?: PaneProgram, prompt?: string, replace = false, fresh = false): Promise<void> {
     if (opening.has(branchId)) return;
     opening.add(branchId);
     failed.delete(branchId);
     schedule();
     try {
       const { cols, rows } = geometry();
-      const info = await client.call("paneOpen", { branchId, program, prompt, replace, cols, rows });
+      const info = await client.call("paneOpen", { branchId, program, prompt, replace, fresh, cols, rows });
       infos.set(branchId, info);
       paneInfoRevision++;
       if (queued?.branchId === branchId) {
         if (focus?.branchId === branchId) for (const key of queued.keys) sendInput(branchId, key.data, key.paste);
         queued = undefined;
       }
-      if (nav.hasSpace && branchId === nav.branch.id) showForkContext(info);
     } catch (error) {
       failed.set(branchId, errorMessage(error));
       if (queued?.branchId === branchId) queued = undefined;
@@ -1306,41 +1305,52 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     return point.live ? (await client.call("capture", { branchId: point.branchId })).id : point.turnId;
   }
 
-  function chooseProgram(mode: "fork" | "new" | "restart" | "switch", name?: string): void {
-    const point = forkPoint(mode === "new");
-    const depth = nav.turn.depth;
+  function chooseProgram(mode: "fork" | "new" | "restart" | "switch", name?: string,
+    point = forkPoint(mode === "new")): void {
+    const branch = nav.branch;
+    const names: Record<PaneProgram, string> = { codex: "Codex", claude: "Claude Code", agy: "Antigravity", shell: "Shell" };
     command(async () => {
       const available = await programs();
-      const title = mode === "switch" ? "Switch branch agent" : mode === "restart" ? "Open Program Here"
-        : `Start ${mode === "new" ? "a new tab" : `a fork at Z${depth}`}`;
-      showChoices(title, [
-        ...available.map(program => ({ label: program, detail: program === "shell" ? "$SHELL"
-          : mode === "fork" || mode === "new" ? "Carry archived conversation" : undefined, run: () => {
-          if (mode === "restart" || mode === "switch") {
-            const info = infos.get(point.branchId);
-            const replace = mode === "switch" && !!info && info.activity !== "exited" && info.program !== program;
-            const start = () => command(async () => {
-              await openPane(point.branchId, program, undefined, replace);
-              if (nav.hasSpace && nav.branch.id === point.branchId) returnLive();
-            });
-            if (replace) {
-              showChoices(`Switch to ${program}?`, [
-                { label: "Keep current agent", run: () => setOverlay() },
-                { label: `Switch to ${program}`, run: start },
-              ], { hint: "Ends the current terminal session on this branch" });
-            } else start();
-          } else {
-            command(async () => {
-              const turnId = await checkpointFor(point);
-              const branch = await client.call("fork", { branchId: point.branchId, turnId, name });
-              try { await openPane(branch.id, program); }
-              finally { await showBranch(branch.id); }
-            });
-          }
-        } })),
+      const freshLabel = (program: PaneProgram) => program === "shell" ? "Open a shell" : `New ${names[program]} session`;
+      if (mode === "restart" || mode === "switch") {
+        const start = (program: PaneProgram, fresh: boolean) => {
+          const info = infos.get(point.branchId);
+          const replace = !!info && info.activity !== "exited";
+          const launch = () => command(async () => {
+            await openPane(point.branchId, program, undefined, replace, fresh);
+            if (nav.hasSpace && nav.branch.id === point.branchId) returnLive();
+          });
+          if (replace) showChoices(`Switch to ${names[program]}?`, [
+            { label: "Keep current agent", run: () => setOverlay() },
+            { label: `Switch to ${names[program]}`, run: launch },
+          ], { hint: "Ends the current terminal session on this branch" });
+          else launch();
+        };
+        const saved = branch.session?.agent;
+        showChoices(mode === "switch" ? "Switch branch agent" : "Open Program Here", [
+          ...(mode === "restart" && saved && available.includes(saved)
+            ? [{ label: `Resume ${names[saved]}`, run: () => start(saved, false) }] : []),
+          ...available.map(program => ({ label: freshLabel(program), run: () => start(program, true) })),
+        ]);
+        return;
+      }
+
+      const checkpoint = point.live ? await client.call("capture", { branchId: point.branchId }) : nav.checkpoint(point.turnId);
+      if (!checkpoint) throw new Error("The selected checkpoint is unavailable");
+      if (checkpoint.codeUnverified) throw new Error("This reply has no verified code checkpoint. Select another turn to fork.");
+      const capability = mode === "fork" ? await client.call("forkCapability", { turnId: checkpoint.id }) : undefined;
+      const fork = (program: PaneProgram, native: boolean) => command(async () => {
+        const created = await client.call(native ? "forkNative" : "fork", { branchId: point.branchId, turnId: checkpoint.id, name });
+        try { await openPane(created.id, program); }
+        finally { await showBranch(created.id); }
+      });
+      const agent = capability?.agent;
+      showChoices(mode === "new" ? "Start a new tab" : `Start a fork at Z${checkpoint.depth}`, [
+        ...(agent ? [{ label: `Continue with ${names[agent]}`, detail: "Native conversation", run: () => fork(agent, true) }] : []),
+        ...available.map(program => ({ label: freshLabel(program), detail: "Code only", run: () => fork(program, false) })),
         ...(mode === "fork" && !name ? [{ label: "Name the worktree…", run: () => showField("Worktree name", "Enter continue  ·  Esc cancel",
-          value => { if (value) chooseProgram(mode, value); }) }] : []),
-      ]);
+          value => { if (value) chooseProgram(mode, value, { ...point, live: false, turnId: checkpoint.id }); }) }] : []),
+      ], { hint: capability?.reason });
     });
   }
 
@@ -1350,13 +1360,6 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     history = false;
     nav.selectBranch(id, true);
     afterNav();
-    showForkContext(infos.get(id));
-  }
-
-  function showForkContext(info?: PaneInfo): void {
-    const context = info?.forkContext;
-    if (context) notice(context.carried ? `Carried archived conversation through Z${context.depth}`
-      : `No archived conversation through Z${context.depth}`);
   }
 
   function chooseRace(): void {
@@ -1367,7 +1370,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       if (available.length < 2) { notice("Install at least two coding agents to start a race"); return; }
       showChoices("Parallel Race Worktrees", [], {
         choices: () => available.map(program => ({ label: `${picked.has(program) ? "●" : "○"}  ${program}`, run: () => {} })),
-        hint: "Space or click select  ·  Enter continue  ·  Esc close",
+        hint: "Code only  ·  Space or click select  ·  Enter continue",
         toggle: index => { const name = available[index]; if (picked.has(name)) picked.delete(name); else picked.add(name); },
         accept: () => {
           if (picked.size < 2) { notice("Select at least two agents"); return; }
