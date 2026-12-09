@@ -12,6 +12,8 @@ Works with **Codex, Claude Code, and Antigravity** directly in your terminal. Us
 
 [Install](#install) · [Watch the demo](docs/demo.mp4) · [Keybindings](#keybindings)
 
+![Splay in action. Revisit a cache implementation, fork it, and switch tasks without losing your place.](docs/demo.gif)
+
 ## Degrees of freedom
 
 | Axis | Movement | Keys |
