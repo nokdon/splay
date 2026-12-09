@@ -28,6 +28,7 @@ interface Source {
   prefix: Buffer;
   valid: boolean;
   carry: Buffer;
+  discarding: boolean;
   session?: NativeSession;
 }
 
@@ -177,7 +178,9 @@ function verifyClaude(row: Record<string, unknown>, source: Source, watch: Watch
 
 async function tail(watch: Watch, source: Source): Promise<boolean> {
   const info = await stat(source.file);
-  if (source.time === info.mtimeMs && source.offset >= info.size) return !source.carry.length;
+  if (source.inode === info.ino && source.time === info.mtimeMs && source.offset >= info.size) {
+    return !source.carry.length && !source.discarding;
+  }
   const fd = await open(source.file, "r");
   try {
     // Antigravity can replace the display transcript instead of appending to it.
@@ -190,6 +193,7 @@ async function tail(watch: Watch, source: Source): Promise<boolean> {
       source.offset = source.inode === 0 && watch.session?.path === source.file
         ? Math.min(watch.resumeOffset ?? 0, info.size) : 0;
       source.carry = Buffer.alloc(0);
+      source.discarding = false;
       source.inode = info.ino;
       source.valid = false;
     }
@@ -210,23 +214,29 @@ async function tail(watch: Watch, source: Source): Promise<boolean> {
       const data = Buffer.concat([source.carry, buffer.subarray(0, bytesRead)]);
       let start = 0;
       for (let newline = data.indexOf(10); newline >= 0; newline = data.indexOf(10, start)) {
-        if (newline - start <= maxLine) {
+        if (source.discarding) source.discarding = false;
+        else if (newline - start > maxLine) events.push({ kind: "gap" });
+        else if (newline > start) {
           try {
             const row = JSON.parse(data.toString("utf8", start, newline));
             if (watch.program !== "claude" || verifyClaude(row, source, watch)) {
               events.push(...nativeEvents(watch.program, row, end - data.length + start, watch.cwd));
             }
-          } catch { /* Tool output and partially written records are not turns. */ }
+          } catch { events.push({ kind: "gap" }); }
         }
         start = newline + 1;
       }
-      source.carry = data.subarray(start).length <= maxLine ? data.subarray(start) : Buffer.alloc(0);
+      if (!source.discarding && data.length - start > maxLine) {
+        source.discarding = true;
+        events.push({ kind: "gap" });
+      }
+      source.carry = source.discarding ? Buffer.alloc(0) : data.subarray(start);
       source.offset = end;
       count += bytesRead;
       source.prefix = Buffer.from(buffer.subarray(Math.max(0, bytesRead - 64), bytesRead));
     }
     send(watch, source, events);
-    return source.offset >= info.size && !source.carry.length;
+    return source.offset >= info.size && !source.carry.length && !source.discarding;
   } finally { await fd.close(); }
 }
 
@@ -249,7 +259,8 @@ async function read(watch: Watch, force: boolean): Promise<boolean> {
       watch.discovering = now + (watch.source ? 1800 : 550);
       const file = await discover(watch);
       if (file && resolve(file) !== watch.source?.file) {
-        watch.source = { file: resolve(file), offset: 0, inode: 0, time: 0, prefix: Buffer.alloc(0), carry: Buffer.alloc(0), valid: false };
+        watch.source = { file: resolve(file), offset: 0, inode: 0, time: 0, prefix: Buffer.alloc(0),
+          carry: Buffer.alloc(0), valid: false, discarding: false };
       }
     }
     return !!watch.source && await tail(watch, watch.source);

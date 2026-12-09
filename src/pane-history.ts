@@ -16,6 +16,7 @@ export interface DialogueCapture {
   recovered?: boolean;
   rendered?: StyledLine[];
   session?: NativeSession;
+  codeUnverified?: boolean;
   boundary?: NativeBoundary;
   verifyBoundary?: () => Promise<boolean>;
   previousKey?: string;
@@ -79,6 +80,7 @@ interface Draft {
   parts: Set<string>;
   length: number;
   truncated?: boolean;
+  gap?: boolean;
   terminalReply?: string;
   rendered?: StyledLine[];
   recovered?: boolean;
@@ -149,7 +151,7 @@ export class PaneHistory {
   }
 
   private begin(key: string, value: string, at: number, native: boolean, recovered = false, previousKey?: string): void {
-    this.finishTurn();
+    this.finishTurn(undefined, true);
     this.generation++;
     this.draft = { key, prompt: value, at, native, parts: new Set(), length: 0, recovered, previousKey };
     this.busy(true);
@@ -206,6 +208,12 @@ export class PaneHistory {
           this.draft.turnId = event.turnId;
         }
       } else if (!this.invalidNative && this.draft?.native && this.draft.key === this.nativeKey) {
+        if (event.kind === "gap") {
+          this.draft.gap = true;
+          continue;
+        }
+        const ended = event.kind === "end" ? event.turnId : undefined;
+        if (ended && this.draft.turnId && ended !== this.draft.turnId) continue;
         if (event.text) this.append(event.text);
         if (event.kind === "end") this.finishTurn(event);
       }
@@ -280,7 +288,7 @@ export class PaneHistory {
     }
   }
 
-  private finishTurn(end?: Extract<NativeEvent, { kind: "end" }>): void {
+  private finishTurn(end?: Extract<NativeEvent, { kind: "end" }>, superseded = false): void {
     clearTimeout(this.timer);
     const draft = this.draft;
     if (!draft) return;
@@ -290,14 +298,16 @@ export class PaneHistory {
     this.seen.add(draft.key);
     if (!draft.native) this.fallback = { prompt: comparable(draft.prompt), at: draft.at, key: draft.key, generation: this.generation };
     const session = !draft.recovered ? draft.session : undefined;
-    const boundary = session && end?.boundaryId && end.at && this.lastSubmit <= end.at && end.session?.id === session.id &&
+    const codeUnverified = superseded || !!draft.gap || (!!end?.at && this.lastSubmit > end.at);
+    const boundary = !codeUnverified && session && end?.boundaryId && end.at && end.session?.id === session.id &&
       (this.agent !== "codex" || draft.turnId === end.boundaryId) ? { session, id: end.boundaryId } : undefined;
     const generation = this.generation;
     const verifyBoundary = boundary ? async () => await this.refreshNative() && generation === this.generation : undefined;
     const reply = [...draft.parts].join("\n\n") || draft.terminalReply?.slice(0, limit) || "";
     this.store({ agent: this.agent, key: draft.key, prompt: draft.prompt, recovered: draft.recovered, rendered: draft.rendered,
-      at: draft.at, session, boundary, verifyBoundary, previousKey: draft.previousKey,
-      reply: draft.truncated || (draft.terminalReply?.length ?? 0) > limit ? reply + "\n\n[Splay display archive truncated.]" : reply });
+      at: draft.at, session, boundary, verifyBoundary, previousKey: draft.previousKey, codeUnverified,
+      reply: draft.gap || draft.truncated || (draft.terminalReply?.length ?? 0) > limit
+        ? reply + "\n\n[Splay display archive incomplete.]" : reply });
     this.busy(false);
   }
 

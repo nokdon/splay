@@ -1281,6 +1281,23 @@ def live_fork(env, folder, provider, inference_count=None):
         assert early in reply and later in reply, reply
         assert_conversation_parent(original, future)
         assert task_tip(env, repo, branch=branch["id"])["id"] == child["id"]
+        if provider != "agy":
+            before_forks = inference_count() if inference_count else None
+            native_ids = {source_turn["native"]["session"]["id"] for source_turn in (first, child)}
+            for name, parent, turn, code in (
+                ("Sibling fork", source, first, "early\n"),
+                ("Middle fork", source, future, "later\n"),
+                ("Latest fork", source, original, "later\n"),
+                ("Nested fork", branch, child, "early\n"),
+            ):
+                extra = rpc(env, "forkNative", {"branchId": parent["id"], "turnId": turn["id"], "name": name})
+                assert extra["forkTurnId"] == turn["id"] and extra["session"]["id"] not in native_ids, extra
+                native_ids.add(extra["session"]["id"])
+                assert Path(extra["path"], "fixture.txt").read_text() == code
+            assert task_tip(env, repo, branch=source["id"])["id"] == original["id"]
+            assert task_tip(env, repo, branch=branch["id"])["id"] == child["id"]
+            if inference_count:
+                assert inference_count() == before_forks, "Native fork creation sent a model request"
         term.recover()
         print(f"Live {provider}: exact historical Git state, expected identifier isolation, and independent follow-ups", flush=True)
     finally:

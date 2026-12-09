@@ -139,6 +139,30 @@ test("binds late native completion to an existing terminal checkpoint without ad
   assert.equal(engine.snapshot().turns.length, 2);
 });
 
+test("a worktree snapshot cannot inherit a conversation boundary across pane activity", async t => {
+  const { repo, engine } = await fresh(t);
+  const workspace = await engine.attach(repo);
+  const branch = engine.store.branch(workspace.mainBranchId);
+  const session = { agent: "codex", id: randomUUID(), cwd: branch.path };
+  const boundary = { session, id: randomUUID() };
+  await engine.recordDialogue(branch.id, { agent: "codex", key: "known", prompt: "question", reply: "answer",
+    at: Date.now(), session, boundary, verifyBoundary: async () => true });
+  assert.deepEqual((await engine.checkpoint(branch.id, "Idle checkpoint")).native, boundary);
+
+  const original = gitOps.workingTree;
+  gitOps.workingTree = async (...args) => {
+    engine.paneTurnActivity(branch.id, true);
+    await writeFile(join(branch.path, "code.js"), "changed during the turn\n");
+    engine.paneTurnActivity(branch.id, false);
+    return original(...args);
+  };
+  try {
+    const captured = await engine.capture(branch.id);
+    assert.equal(captured.native, undefined);
+    assert.equal(git(repo, "show", `${captured.oid}:code.js`), "changed during the turn");
+  } finally { gitOps.workingTree = original; }
+});
+
 test("startup completes a journaled native fork whose child and detached checkpoint exist", async t => {
   const fixture = await fresh(t);
   const { repo, state, engine } = fixture;

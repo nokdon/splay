@@ -3,7 +3,8 @@ import type { AgentName, NativeSession } from "./types";
 export type NativeEvent =
   | { kind: "prompt"; key: string; text: string; at: number; turnId?: string; session?: NativeSession }
   | { kind: "reply"; text: string }
-  | { kind: "end"; text?: string; at?: number; boundaryId?: string; session?: NativeSession };
+  | { kind: "gap" }
+  | { kind: "end"; text?: string; at?: number; turnId?: string; boundaryId?: string; session?: NativeSession };
 
 type Fields = Record<string, unknown>;
 
@@ -57,7 +58,7 @@ export function nativeEvents(agent: AgentName, value: unknown, cursor: number, c
     if (payload.type === "item_completed" && item.type === "AgentMessage") return reply(content(item.content));
     if (payload.type === "agent_message") return reply(text(payload.message));
     if (["task_complete", "turn_completed", "task_aborted", "turn_aborted"].includes(text(payload.type))) {
-      return [{ kind: "end", text: text(payload.last_agent_message), at: timestamp(row.timestamp),
+      return [{ kind: "end", text: text(payload.last_agent_message), at: timestamp(row.timestamp), turnId: turnId || undefined,
         boundaryId: payload.type === "task_complete" || payload.type === "turn_completed" ? turnId || undefined : undefined }];
     }
     return [];

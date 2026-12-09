@@ -26,10 +26,16 @@ interface AgentJob {
   permissions: Map<string, { request: Approval; settle: (answer: boolean | null) => void }>;
 }
 
+interface PaneActivity {
+  active: boolean;
+}
+
 interface Checkpoint {
   tree?: string;
   agent?: { metadata: AgentTurn; logPath: string };
   dialogue?: NonNullable<Turn["dialogue"]> & { id: string };
+  activity?: PaneActivity | null;
+  codeUnverified?: boolean;
   boundary?: NativeBoundary;
   verifyBoundary?: () => Promise<boolean>;
 }
@@ -74,7 +80,7 @@ export class Engine {
   private readonly agentRuns = new Map<string, AgentJob>();
   private readonly sessionLocks = new Set<string>();
   private readonly interactive = new Set<string>();
-  private readonly interactiveTurn = new Set<string>();
+  private readonly paneActivity = new Map<string, PaneActivity>();
   private readonly deferredCaptures = new Set<string>();
   private readonly removing = new Set<string>();
   private readonly closingSpaces = new Map<string, JournalEntry>();
@@ -89,7 +95,7 @@ export class Engine {
     this.patches = join(state, "patches");
     this.logs = join(state, "logs");
     if (watchWorktrees) this.watches = new WorktreeWatch(id => this.mutate(async () => {
-      if (this.interactiveTurn.has(id)) this.deferredCaptures.add(id);
+      if (this.paneActivity.get(id)?.active) this.deferredCaptures.add(id);
       else await this.captureEdits(id);
     }));
   }
@@ -446,7 +452,8 @@ export class Engine {
     const branch = required(this.store.branch(branchId), "Branch");
     const tip = required(this.store.turn(branch.tipId), "Branch tip");
     if (!branch.path) throw new Error("This branch has no worktree");
-    if (deferActive && this.interactiveTurn.has(branchId)) {
+    const activity = this.paneActivity.get(branchId) ?? null;
+    if (deferActive && activity?.active) {
       this.deferredCaptures.add(branchId);
       return tip;
     }
@@ -460,7 +467,7 @@ export class Engine {
       git.workingTree(branch.path, this.scratch),
       git.treeOf(workspace, tip.oid),
     ]);
-    if (tree !== previous) return this.recordCheckpoint(branch, manual ? "Manual checkpoint" : "Worktree edits", { tree });
+    if (tree !== previous) return this.recordCheckpoint(branch, manual ? "Manual checkpoint" : "Worktree edits", { tree, activity });
     if (!branch.changes) {
       const baseline = required(this.store.turn(workspace.rootTurnId), "Task baseline");
       this.store.putBranch({ ...branch, changes: await git.diffStat(workspace, baseline.oid, tip.oid) });
@@ -480,6 +487,7 @@ export class Engine {
       const workspace = required(this.store.workspace(branch.workspaceId), "Workspace");
       const { pane, program, session } = await start(branch, workspace);
       this.interactive.add(branchId);
+      if (!this.paneActivity.has(branchId)) this.paneActivity.set(branchId, { active: false });
       if (branch.program !== program || (session?.id ?? null) !== (branch.session?.id ?? null)) {
         this.store.putBranch({ ...branch, program, session, sessionUncertain: undefined });
         this.changed();
@@ -490,15 +498,12 @@ export class Engine {
 
   endPane(branchId: string): void {
     this.interactive.delete(branchId);
-    this.interactiveTurn.delete(branchId);
+    this.paneActivity.delete(branchId);
   }
 
   paneTurnActivity(branchId: string, active: boolean): void {
-    if (active) this.interactiveTurn.add(branchId);
-    else {
-      this.interactiveTurn.delete(branchId);
-      if (this.deferredCaptures.delete(branchId)) void this.capture(branchId, false).catch(() => {});
-    }
+    this.paneActivity.set(branchId, { active });
+    if (!active && this.deferredCaptures.delete(branchId)) void this.capture(branchId, false).catch(() => {});
   }
 
   recordDialogue(branchId: string, capture: DialogueCapture): Promise<Turn> {
@@ -515,8 +520,9 @@ export class Engine {
         if (previous.id !== branch.tipId || !branch.path || !capture.session) return previous;
         const workspace = required(this.store.workspace(branch.workspaceId), "Workspace");
         const [tree, saved] = await Promise.all([git.workingTree(branch.path, this.scratch), git.treeOf(workspace, previous.oid)]);
-        const native = tree === saved && capture.boundary && await capture.verifyBoundary?.() ? capture.boundary : undefined;
-        const revised = { ...previous, native };
+        const codeUnverified = capture.codeUnverified || previous.codeUnverified;
+        const native = !codeUnverified && tree === saved && capture.boundary && await capture.verifyBoundary?.() ? capture.boundary : undefined;
+        const revised = { ...previous, native, codeUnverified };
         this.store.transaction(() => {
           this.store.putTurn(revised);
           this.store.putBranch({ ...branch, session: capture.session, sessionUncertain: undefined });
@@ -539,7 +545,7 @@ export class Engine {
         const named = this.withPromptName({ ...branch, session, sessionUncertain: sessionUncertain || undefined }, prompt);
         return await this.recordCheckpoint(named, prompt.replace(/\s+/gu, " ").trim().slice(0, 92), {
           tree: recoveredTree, dialogue: { id, agent: capture.agent, path, at: capture.at },
-          boundary: capture.boundary, verifyBoundary: capture.verifyBoundary,
+          codeUnverified: capture.codeUnverified, boundary: capture.boundary, verifyBoundary: capture.verifyBoundary,
         });
       } catch (error) {
         await rm(path, { force: true });
@@ -554,7 +560,7 @@ export class Engine {
     const parent = required(this.store.turn(branch.tipId), "Parent turn");
     const workspace = required(this.store.workspace(branch.workspaceId), "Workspace");
     const baseline = required(this.store.turn(workspace.rootTurnId), "Task baseline");
-    const activeAtStart = this.interactiveTurn.has(branch.id);
+    const activity = options.activity === undefined ? this.paneActivity.get(branch.id) ?? null : options.activity;
     const { tree, agent, dialogue } = options;
     const turnId = dialogue?.id ?? randomUUID();
     const ref = git.turnRef(workspace.id, turnId);
@@ -576,12 +582,14 @@ export class Engine {
       let native: NativeBoundary | undefined;
       let codeUnverified = false;
       if (dialogue) {
-        codeUnverified = !!tree;
-        if (options.boundary) {
+        codeUnverified = !!tree || !!options.codeUnverified;
+        if (!codeUnverified && options.boundary) {
           if (await options.verifyBoundary?.()) native = options.boundary;
           else codeUnverified = true;
         }
-      } else if (!agent && !branch.sessionUncertain && !activeAtStart && !this.interactiveTurn.has(branch.id)) native = inherited;
+      } else if (!agent && !branch.sessionUncertain && !activity?.active && (this.paneActivity.get(branch.id) ?? null) === activity) {
+        native = inherited;
+      }
       const turn: Turn = {
         id: turnId, workspaceId: workspace.id, branchId: branch.id, parentId: parent.id, oid,
         depth: parent.depth + 1, label: label.trim() || `Checkpoint ${parent.depth + 1}`,

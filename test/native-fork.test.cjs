@@ -5,7 +5,7 @@ const { tmpdir } = require("node:os");
 const { dirname, join } = require("node:path");
 const { test } = require("node:test");
 const { checkClaudeResume, nativeFork, sessionFile } = require("../dist/agents/native-fork");
-const { PaneHistory } = require("../dist/pane-history");
+const { NativeTurnWatch, PaneHistory } = require("../dist/pane-history");
 
 test("the official Claude SDK forks a long native session including its tool history", async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "splay-native-")));
@@ -79,9 +79,61 @@ test("native cutoff evidence survives a quiet checkpoint and fails closed on a l
   assert.equal(await saved[0].verifyBoundary(), true);
   history.native([
     { kind: "prompt", key: "later", text: "later", at, turnId: second, session },
-    { kind: "end", at, boundaryId: first, session },
+    { kind: "end", text: "duplicate completion", at, turnId: first, boundaryId: first, session },
   ]);
   assert.equal(await saved[0].verifyBoundary(), false);
-  assert.equal(saved[1].boundary, undefined);
+  assert.equal(saved.length, 1);
+  history.native([{ kind: "end", text: "later answer", at, turnId: second, boundaryId: second, session }]);
+  assert.equal(saved[1].boundary.id, second);
+  assert.equal(saved[1].reply, "later answer");
   history.close();
+});
+
+test("a superseded prompt does not get the next turn's code state", () => {
+  const at = Date.now();
+  const saved = [];
+  const history = new PaneHistory("codex", () => {}, turn => saved.push(turn), async () => true);
+  history.native([
+    { kind: "prompt", key: "first", text: "first", at, turnId: randomUUID() },
+    { kind: "prompt", key: "second", text: "second", at, turnId: randomUUID() },
+  ]);
+  assert.equal(saved[0].prompt, "first");
+  assert.equal(saved[0].codeUnverified, true);
+  history.close();
+});
+
+test("an oversized provider record marks its turn incomplete and keeps later turns readable", async t => {
+  const home = await mkdtemp(join(tmpdir(), "splay-native-watch-"));
+  const watcher = new NativeTurnWatch();
+  t.after(async () => { await watcher.close(); await rm(home, { recursive: true, force: true }); });
+  const cwd = join(home, "worktree");
+  const id = randomUUID(), first = randomUUID(), second = randomUUID();
+  const stamp = new Date().toISOString();
+  const path = join(home, "sessions", `rollout-${id}.jsonl`);
+  const event = payload => ({ type: "event_msg", timestamp: stamp, payload });
+  await mkdir(dirname(path));
+  await writeFile(path, [
+    { type: "session_meta", payload: { id, cwd, source: "cli", timestamp: stamp } },
+    event({ type: "user_message", message: "large tool result", turn_id: first }),
+    { type: "response_item", payload: { type: "tool_output", body: "x".repeat(4 * 1024 * 1024) } },
+    event({ type: "task_complete", last_agent_message: "result", turn_id: first }),
+    event({ type: "user_message", message: "follow-up", turn_id: second }),
+    event({ type: "task_complete", last_agent_message: "follow-up answer", turn_id: second }),
+  ].map(row => JSON.stringify(row)).join("\n") + "\n");
+  const session = { agent: "codex", id, cwd, path, home };
+  const saved = [];
+  const { promise, resolve } = Promise.withResolvers();
+  const history = new PaneHistory("codex", () => {}, turn => { if (saved.push(turn) === 2) resolve(); }, async () => true);
+  t.after(() => history.close());
+  const timeout = setTimeout(() => resolve(), 4000);
+  try {
+    watcher.track({ id, program: "codex", cwd, codexHome: home, session, openedAt: history.since }, events => history.native(events));
+    await promise;
+    assert.equal(saved.length, 2);
+    assert.equal(saved[0].codeUnverified, true);
+    assert.equal(saved[0].boundary, undefined);
+    assert.match(saved[0].reply, /display archive incomplete/);
+    assert.equal(saved[1].reply, "follow-up answer");
+    assert.equal(saved[1].boundary.id, second);
+  } finally { clearTimeout(timeout); }
 });

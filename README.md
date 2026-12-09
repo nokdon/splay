@@ -77,7 +77,7 @@ Start with two completed prompts in a coding session. For example, ask the agent
 | Claude Code | Available for completed messages with native IDs. Version 2.1.120 has an interactive resume crash. Verified with 2.1.121 |
 | Antigravity | Code-only. The installed CLI and ACP fork operation expose no historical cutoff |
 
-Splay resumes identified native sessions after a daemon restart when their provider files remain available. Older turns remain browsable and support code-only forks from their saved Git checkpoints. Splay explains when a native conversation or a reliable code checkpoint is unavailable. Claude's own file-undo history starts at the fork.
+Splay resumes identified native sessions after a daemon restart when you reconnect with the same provider profile and the saved session is available. Older turns remain browsable and support code-only forks from their saved Git checkpoints. Splay explains when a native conversation or a reliable code checkpoint is unavailable. Claude's own file-undo history starts at the fork.
 
 ## Keep the result you want
 
