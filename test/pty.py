@@ -142,6 +142,7 @@ class Pty:
         self.screen = Screen(cols, rows, track_colors=track_colors)
         self.colors = colors
         self.output = bytearray()
+        self.unread = None
         self.slow_navigation = None
         self.output_reads = []
         self.input_interval_ns = 0
@@ -155,22 +156,39 @@ class Pty:
     def next_output(self, seconds):
         seconds = max(0, seconds)
         deadline = time.monotonic() + seconds
-        if not select.select([self.master], [], [], seconds)[0]:
-            return None
-        data = bytearray(os.read(self.master, 65536))
-        while len(data) < 65536:
-            # Keep draining a synchronized frame while the writer is blocked by a small PTY buffer.
-            closing = data.rfind(SYNC_OFF) if self.decode_screen else -1
-            partial = self.decode_screen and (data.rfind(SYNC_ON) > closing or
-                                               (closing < 0 and self.screen.inside_frame))
+        if self.unread:
+            data, timestamp = self.unread
+            self.unread = None
+        else:
+            if not select.select([self.master], [], [], seconds)[0]:
+                return None
+            data = bytearray(os.read(self.master, 65536))
+            timestamp = time.perf_counter_ns()
+        prefix = self.screen.unparsed.encode() if self.decode_screen and self.screen.inside_frame else b""
+        while True:
+            if self.decode_screen:
+                # Surface each completed frame at the time its last byte was read.
+                # The next frame may already have started in the same PTY read.
+                closing = data.find(SYNC_OFF)
+                end = closing + len(SYNC_OFF) if closing >= 0 else None
+                if prefix and SYNC_OFF.startswith(prefix) and data.startswith(SYNC_OFF[len(prefix):]):
+                    end = len(SYNC_OFF) - len(prefix)
+                if end is not None:
+                    if end < len(data):
+                        self.unread = data[end:], timestamp
+                        del data[end:]
+                    break
+            if len(data) >= 65536:
+                break
+            partial = self.decode_screen and (self.screen.inside_frame or SYNC_ON in data)
             delay = max(0, deadline - time.monotonic()) if partial else 0
             if not select.select([self.master], [], [], delay)[0]:
                 break
             chunk = os.read(self.master, 65536 - len(data))
             if not chunk:
                 break
+            timestamp = time.perf_counter_ns()
             data.extend(chunk)
-        timestamp = time.perf_counter_ns()
         if self.slow_navigation is not None:
             self.output_reads.append((timestamp, len(data)))
         self.output.extend(data)
@@ -185,12 +203,12 @@ class Pty:
             self.screen.feed(data)
         return timestamp
 
-    def wait(self, predicate, timeout=None):
+    def wait(self, predicate, timeout=None, *, after=None):
         if timeout is None:
             timeout = 5 if self.output else 15
         deadline = time.monotonic() + timeout
         timestamp = time.perf_counter_ns()
-        while not predicate(self.screen.text()):
+        while (after is not None and timestamp < after) or not predicate(self.screen.text()):
             if time.monotonic() >= deadline:
                 details = bytes(self.output[-1200:])
                 raise AssertionError(f"Terminal did not reach expected state (exit {self.process.poll()})."
@@ -210,7 +228,7 @@ class Pty:
         os.write(self.master, keys)
         end = self.wait(lambda text: predicate(text) and (
             not synchronized or self.screen.completed_frames > baseline
-        ) and not self.screen.inside_frame)
+        ) and not self.screen.inside_frame, after=start)
         elapsed = (end - start) / 1e6
         if elapsed >= 16 and self.slow_navigation is not None:
             reads = [(round((at - start) / 1e6, 2), length) for at, length in self.output_reads]
@@ -532,6 +550,23 @@ def test_input_and_resize(env, info):
     finally:
         later.close()
     print("Detach kept the native process and its screen alive, including output produced with no client")
+
+
+def test_synchronized_frame_boundary(env):
+    first = SYNC_ON + b"\x1b[1;1Hfirst frame" + SYNC_OFF + SYNC_ON
+    second = b"\x1b[1;1Hnext frame " + SYNC_OFF
+    writer = f"import os, tty; tty.setraw(0); os.write(1, {first!r}); os.read(0, 1); os.write(1, {second!r})"
+    term = Pty([sys.executable, "-c", writer], env, support_sync=False)
+    try:
+        term.next_output(2)
+        assert "first frame" in term.screen.text()
+        assert term.screen.completed_frames == 1 and not term.screen.inside_frame
+        os.write(term.master, b"x")
+        term.wait(has("next frame"))
+        assert term.screen.completed_frames == 2 and not term.screen.inside_frame
+    finally:
+        term.close()
+    print("PTY timing observes the first complete frame while the next frame is still streaming")
 
 
 def test_synchronized_editing(env, folder):
@@ -1237,7 +1272,9 @@ def test_tree_and_background(env, folder):
         worktree = next(branch["path"] for branch in rpc(env, "snapshot", {"metadata": True})["branches"]
                         if branch["id"] == middle)
         Path(worktree, "base.txt").write_text("bounded cache\n")
-        checkpoint(middle, "Parent moved on")
+        # Reuse the edit checkpoint if the worktree watcher already created it.
+        edited = rpc(env, "capture", {"branchId": middle})
+        assert edited["id"] != origin["id"] and edited["changes"]["files"] == 1
 
         term = launch()
         try:
@@ -1764,6 +1801,7 @@ def main():
                     test_daemon_startup(env, folder)
                     test_stale_daemon(env, folder)
                     test_input_and_resize(env, info)
+                    test_synchronized_frame_boundary(env)
                     test_synchronized_editing(env, folder)
                     test_live_paging(env, folder)
                     test_worktree_wheel(env, folder)

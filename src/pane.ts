@@ -66,11 +66,12 @@ export class Pane {
   private focused = false;
   private stopping?: Promise<void>;
   private previous: DrawnLine[] = [];
+  private cachedScreen?: PaneScreen;
   private observeTimer?: NodeJS.Timeout;
 
   constructor(
     branchId: string, program: PaneProgram, start: Launch,
-    private readonly update: () => void, private readonly status: () => void, exit: () => Promise<void>,
+    private readonly onUpdate: () => void, private readonly status: () => void, exit: () => Promise<void>,
     private readonly history?: PaneHistory,
   ) {
     this.info = { branchId, program, activity: "idle" };
@@ -141,6 +142,11 @@ export class Pane {
     if (this.info.activity === state) return;
     this.info.activity = state;
     this.status();
+  }
+
+  private update(): void {
+    this.cachedScreen = undefined;
+    this.onUpdate();
   }
 
   private output(data: string | Buffer): void {
@@ -274,6 +280,7 @@ export class Pane {
   }
 
   screen(): PaneScreen {
+    if (this.cachedScreen) return this.cachedScreen;
     const { cols, rows } = this.term;
     const buffer = this.term.buffer.active;
     const nullCell = buffer.getNullCell();
@@ -289,7 +296,7 @@ export class Pane {
 
     const cursor = this.cursorVisible && this.info.activity !== "exited" && buffer.viewportY === buffer.baseY
       ? { x: Math.min(cols - 1, buffer.cursorX), y: buffer.cursorY, shape: this.cursorShape } : null;
-    return { cols, rows, lines, cursor, mouseMotion: this.term.modes.mouseTrackingMode === "any" };
+    return this.cachedScreen = { cols, rows, lines, cursor, mouseMotion: this.term.modes.mouseTrackingMode === "any" };
   }
 
   stop(): Promise<void> {
