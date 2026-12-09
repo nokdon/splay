@@ -139,6 +139,8 @@ class Pty:
         self.output = bytearray()
         self.slow_navigation = None
         self.output_reads = []
+        self.input_interval_ns = 0
+        self.last_input_ns = 0
         self.started = time.perf_counter_ns()
         self.process = subprocess.Popen(
             command, cwd=ROOT, env=env, stdin=self.slave, stdout=self.slave,
@@ -188,9 +190,14 @@ class Pty:
         return timestamp
 
     def press(self, keys, predicate, synchronized=True):
+        if self.input_interval_ns:
+            remaining = self.last_input_ns + self.input_interval_ns - time.perf_counter_ns()
+            if remaining > 0:
+                time.sleep(remaining / 1e9)
         baseline = self.screen.completed_frames
         self.output_reads.clear()
         start = time.perf_counter_ns()
+        self.last_input_ns = start
         os.write(self.master, keys)
         end = self.wait(lambda text: predicate(text) and (
             not synchronized or self.screen.completed_frames > baseline
@@ -1067,10 +1074,11 @@ def test_activation(env, folder, shell_job):
     print("Shutdown reaped a detached job group, and restart recovered both a legacy Q&A and an identified native session")
 
 
-def benchmark(env, info, gate):
+def benchmark(env, info, gate, input_hz):
     assert info["turns"] == 600 and info["lines"] == 50000
     term = terminal(env, info["repos"][0]["directory"])
     term.slow_navigation = []
+    term.input_interval_ns = 1_000_000_000 // input_hz if input_hz else 0
     try:
         started = term.wait(has("Native codex"))
         term.press(b"\x07", ready("Z119  R1B0T119"))
@@ -1129,7 +1137,8 @@ def benchmark(env, info, gate):
         term.press(b"\x1b", has("Native codex"))
         term.recover()
         slowed = []
-        print(f"Navigation gate requires {gate} < 16 ms", flush=True)
+        cadence = f"{input_hz} Hz input" if input_hz else "unrestricted input"
+        print(f"Navigation gate requires {gate} < 16 ms at {cadence}", flush=True)
         for title, values in (("Z drawer navigation", samples), ("Main-pane Z navigation", main_z),
                               ("Live PTY branch switch", panes), ("W space switch", spaces), ("50k log scroll", log_samples)):
             ordered = sorted(values)
@@ -1308,9 +1317,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--latency-gate", choices=("max", "p99"), default="max")
+    parser.add_argument("--input-hz", type=int, help="Pace benchmark input at this rate while measuring complete frame latency")
     parser.add_argument("--live", choices=("codex", "agy", "claude"), nargs="+")
     parser.add_argument("--live-fork", choices=("codex", "agy", "claude"))
     args = parser.parse_args()
+    if args.input_hz is not None and (not args.benchmark or args.input_hz < 1):
+        parser.error("--input-hz requires --benchmark and a positive rate")
     mode = "benchmark" if args.benchmark else "test"
     with (tempfile.TemporaryDirectory(prefix=".splay-test-", dir=ROOT) as folder,
           tempfile.TemporaryDirectory(prefix="splay-") as state,
@@ -1340,7 +1352,7 @@ def main():
                 command(dict(env, PATH="/usr/bin:/bin", NO_COLOR="1", FORCE_COLOR="0", LC_ALL="C"),
                         shutil.which("node"), str(SPLAY), "--worktree", info["repos"][0]["directory"])
                 if args.benchmark:
-                    benchmark(env, info, args.latency_gate)
+                    benchmark(env, info, args.latency_gate, args.input_hz)
                 else:
                     test_daemon_lock(env)
                     test_stale_daemon(env, folder)
