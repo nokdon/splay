@@ -60,30 +60,34 @@ If `node-pty` needs to build from source, install Apple's Command Line Tools on 
 Start with two completed prompts in a coding session. For example, ask the agent to make a small code change, then ask for a refinement.
 
 1. **Go back.** Press **Alt+↑** to open the latest completed turn. Press it again to visit an earlier prompt.
-2. **Fork here.** Press **b** and choose **Continue with** to carry the conversation, or choose a **New** session to start from the code checkpoint. Send a follow-up on the new branch.
+2. **Fork here.** Press **b**. Choose **Continue with** for a native fork, **Fork with context** to carry recorded text to any supported agent, or **New session** to start with the code alone.
 3. **Move across.** Press **Alt+↑** to enter history on the new branch, then **Alt+← / →** to move between related branches. Stop partway through a reply.
 4. **Change spaces.** Open **Ctrl+B → New chat / task in repo**. Use the sidebar or **Alt+1…9** to return to the previous space.
 5. **Pick up where you left off.** Your selected branch, turn, and reading position are restored. Press **Esc** to return to the live agent.
 
 ## Conversation forks
 
-**Continue with** starts an independent native session through the selected completed turn. It uses the original provider and its saved conversation, including Q&A turns. The source session keeps running. The child waits for your next prompt.
+Every fork restores the selected code checkpoint in its own worktree. The menu controls what the agent receives.
 
-**New session** restores the code checkpoint and starts a fresh conversation with any installed agent. Use it to change providers or branch from older history that lacks a verified session boundary.
+- **Continue with** creates an independent native conversation with the original provider through the selected supported turn.
+- **Fork with context** starts a new conversation with the recorded prompts and replies through that turn, including Q&A. Choose any supported installed agent. The transferred text uses context tokens on your next request and is subject to the receiving model's limits. Splay reports missing or incomplete records before starting the handoff.
+- **New session** starts a fresh agent or shell with the selected code.
 
-| Provider | Exact native historical fork |
-| --- | --- |
-| Codex | Available when the installed App Server supports a turn cutoff and can still read the saved thread |
-| Claude Code | Available for completed messages with native IDs. Version 2.1.120 has an interactive resume crash. Verified with 2.1.121 |
-| Antigravity | Code-only. The installed CLI and ACP fork operation expose no historical cutoff |
+| Provider | Continue natively | Transfer recorded text |
+| --- | --- | --- |
+| Codex | Historical turns with a verified native boundary | App Server with `thread/inject_items` |
+| Claude Code | Historical turns with a verified message UUID. Interactive resume requires a version without the 2.1.120 crash | Quoted history through `--append-system-prompt-file` |
+| Antigravity | Latest verified completed turn only on the tested 1.5.27 CLI | Quoted history through ACP with context append support |
 
-Splay resumes identified native sessions after a daemon restart when you reconnect with the same provider profile and the saved session is available. Older turns remain browsable and support code-only forks from their saved Git checkpoints. Splay explains when a native conversation or a reliable code checkpoint is unavailable. Claude's own file-undo history starts at the fork.
+Older checkpoints with complete archives can transfer recorded text. Older checkpoints with verified Git state can start a fresh session. Splay resumes identified native sessions through the same provider profile when their files are available. Claude's file-undo history starts at the fork.
 
 ## Keep the result you want
 
 Use **Ctrl+G** to review diffs. **Apply** checks for conflicts before updating your source checkout. **Export** puts the changes on a regular Git branch.
 
 Choose **Detach** in the palette to leave sessions running. Run `splay` again to reattach. `splay --task "Cache headers"` opens a separate chat in the same repo.
+
+When a managed agent exits, Splay opens your shell in the same worktree. Run commands there or choose **Ctrl+B → Resume** to reopen the saved conversation. Agents you launch from that shell run as ordinary shell commands.
 
 ## Keys
 

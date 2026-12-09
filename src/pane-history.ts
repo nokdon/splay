@@ -17,6 +17,7 @@ export interface DialogueCapture {
   rendered?: StyledLine[];
   session?: NativeSession;
   codeUnverified?: boolean;
+  incomplete?: boolean;
   boundary?: NativeBoundary;
   verifyBoundary?: () => Promise<boolean>;
   previousKey?: string;
@@ -112,6 +113,7 @@ export class PaneHistory {
   private finished = false;
   private generation = 0;
   private lastSubmit = 0;
+  private previousSubmit = 0;
   private screen?: () => TerminalLine[];
 
   constructor(
@@ -136,6 +138,7 @@ export class PaneHistory {
 
   submit(): void {
     this.generation++;
+    this.previousSubmit = this.lastSubmit;
     this.lastSubmit = Date.now();
     this.expectPrompt();
   }
@@ -299,16 +302,24 @@ export class PaneHistory {
     this.seen.add(draft.key);
     if (!draft.native) this.fallback = { prompt: comparable(draft.prompt), at: draft.at, key: draft.key, generation: this.generation };
     const session = !draft.recovered ? draft.session : undefined;
-    const codeUnverified = superseded || !!draft.gap || (!!end?.at && this.lastSubmit > end.at);
+    const coarse = (end?.timePrecision ?? 1) > 1;
+    // Antigravity records seconds. The originating submission can be later
+    // than the rounded timestamp, but a second submission in that interval is ambiguous.
+    const overlapping = end?.at && (coarse
+      ? this.lastSubmit >= draft.at + end.timePrecision! || this.previousSubmit >= draft.at
+      : this.lastSubmit > end.at);
+    const codeUnverified = superseded || !!draft.gap || !!overlapping;
     const boundary = !codeUnverified && session && end?.boundaryId && end.at && end.session?.id === session.id &&
-      (this.agent !== "codex" || draft.turnId === end.boundaryId) ? { session, id: end.boundaryId } : undefined;
+      (this.agent !== "codex" || draft.turnId === end.boundaryId) && (this.agent !== "agy" || end.transcriptDigest)
+      ? { session, id: end.boundaryId, transcriptDigest: end.transcriptDigest } : undefined;
     const generation = this.generation;
     const verifyBoundary = boundary ? async () => await this.refreshNative() && generation === this.generation : undefined;
     const reply = [...draft.parts].join("\n\n") || draft.terminalReply?.slice(0, limit) || "";
+    const clipped = draft.gap || draft.truncated || (draft.terminalReply?.length ?? 0) > limit;
     this.store({ agent: this.agent, key: draft.key, prompt: draft.prompt, recovered: draft.recovered, rendered: draft.rendered,
       at: draft.at, session, boundary, verifyBoundary, previousKey: draft.previousKey, codeUnverified,
-      reply: draft.gap || draft.truncated || (draft.terminalReply?.length ?? 0) > limit
-        ? reply + "\n\n[Splay display archive incomplete.]" : reply });
+      incomplete: !draft.native || !end?.boundaryId || clipped,
+      reply: clipped ? reply + "\n\n[Splay display archive incomplete.]" : reply });
     this.busy(false);
   }
 

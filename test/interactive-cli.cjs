@@ -13,6 +13,8 @@ if (agent === "claude" && args[0] === "--version") {
 }
 const after = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
 const codexPath = id => join(process.env.CODEX_HOME, "sessions", `rollout-${id}.jsonl`);
+const agyPath = id => join(process.env.ANTIGRAVITY_CLI_HOME, "brain", id, ".system_generated", "logs", "transcript.jsonl");
+const agyDatabase = id => join(process.env.ANTIGRAVITY_CLI_HOME, "conversations", id + ".db");
 const readRows = path => readFileSync(path, "utf8").trim().split("\n").map(line => JSON.parse(line));
 const rowsText = rows => rows.map(row => JSON.stringify(row)).join("\n") + "\n";
 
@@ -21,10 +23,21 @@ if (agent === "codex" && args[0] === "app-server") {
     const root = join(after("--out"), "v2");
     mkdirSync(root, { recursive: true });
     writeFileSync(join(root, "ThreadForkParams.json"), JSON.stringify({ properties: { lastTurnId: {}, cwd: {}, excludeTurns: {} } }));
+    writeFileSync(join(root, "ThreadInjectItemsParams.json"), JSON.stringify({ properties: { threadId: {}, items: {} } }));
     return;
   }
   const methods = {
     initialize: () => ({}),
+    "thread/start": ({ cwd }) => {
+      const id = randomUUID(), path = codexPath(id);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, rowsText([{ type: "session_meta", payload: { id, cwd, source: "app-server" } }]));
+      return { thread: { id, cwd, path } };
+    },
+    "thread/inject_items": ({ threadId, items }) => {
+      appendFileSync(codexPath(threadId), rowsText(items.map(payload => ({ type: "response_item", payload }))));
+      return {};
+    },
     "thread/fork": ({ threadId, lastTurnId, cwd, excludeTurns }) => {
       if (!lastTurnId || !excludeTurns) throw new Error("An exact cutoff is required");
       const rows = readRows(codexPath(threadId));
@@ -46,6 +59,38 @@ if (agent === "codex" && args[0] === "app-server") {
     if (id === undefined) return;
     try { process.stdout.write(JSON.stringify({ id, result: methods[method](params) }) + "\n"); }
     catch (error) { process.stdout.write(JSON.stringify({ id, error: { message: error.message } }) + "\n"); }
+  });
+  return;
+}
+if (agent === "agy" && args[0] === "acp") {
+  const send = message => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
+  const methods = {
+    initialize: () => ({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} },
+      _meta: { antigravity: { systemPrompt: { append: true } } } } }),
+    "session/new": ({ _meta }) => {
+      const sessionId = randomUUID(), path = agyDatabase(sessionId);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, _meta.antigravity.systemPrompt.append);
+      return { sessionId };
+    },
+    "session/fork": ({ sessionId: source }) => {
+      const sessionId = randomUUID(), path = agyPath(sessionId);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, readFileSync(agyPath(source)));
+      return { sessionId };
+    },
+    "session/load": ({ sessionId }) => {
+      for (const row of readRows(agyPath(sessionId))) send({ method: "session/update", params: { sessionId, update: {
+        sessionUpdate: row.type === "USER_INPUT" ? "user_message_chunk" : "agent_message_chunk",
+        content: { type: "text", text: /^<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>$/.exec(row.content)?.[1] ?? row.content },
+      } } });
+      return {};
+    },
+  };
+  createInterface({ input: process.stdin }).on("line", line => {
+    const { method, params, id } = JSON.parse(line);
+    try { send({ id, result: methods[method](params) }); }
+    catch (error) { send({ id, error: { message: error.message } }); }
   });
   return;
 }
@@ -97,6 +142,11 @@ const report = text => {
 function submit() {
   const submitted = value;
   value = "";
+  if (submitted === "/exit") {
+    process.stdin.setRawMode(false);
+    process.stdout.write("\x1b[?1049l\x1b[?1002l\x1b[?1006l\x1b[?2004l", () => process.exit(0));
+    return;
+  }
   if (submitted.startsWith("edit ")) writeFileSync("agent-output.txt", submitted.slice(5) + "\n");
   if (submitted === "edge") { edge = true; paint(); return; }
   if (submitted === "seed-old-log") {
@@ -150,8 +200,12 @@ function openNativeLog() {
     try { entries = JSON.parse(readFileSync(cache, "utf8")); } catch {}
     entries[cwd] = sessionId;
     writeFileSync(cache, JSON.stringify(entries));
-    nativePath = join(root, "brain", sessionId, ".system_generated", "logs", "transcript.jsonl");
+    nativePath = agyPath(sessionId);
     mkdirSync(dirname(nativePath), { recursive: true });
+    if (resumedId) {
+      try { ordinal = Math.floor(readRows(nativePath).at(-1).step_index / 2) + 1; }
+      catch { /* A seeded ACP session has no previous tool steps. */ }
+    }
   }
 }
 

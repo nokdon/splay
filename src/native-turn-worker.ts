@@ -1,9 +1,10 @@
+import { createHash, type Hash } from "node:crypto";
 import { open, readFile, readdir, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { homedir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { parentPort } from "node:worker_threads";
-import { nativeEvents, type NativeEvent } from "./native-turns";
+import { agyStep, nativeEvents, type NativeEvent } from "./native-turns";
 import type { AgentName, NativeSession } from "./types";
 
 export interface NativeWatch {
@@ -16,6 +17,7 @@ export interface NativeWatch {
   openedAt: number;
   session?: NativeSession;
   expectedId?: string;
+  contextFile?: string;
   resumeOffset?: number;
   recover?: boolean;
 }
@@ -29,6 +31,7 @@ interface Source {
   valid: boolean;
   carry: Buffer;
   discarding: boolean;
+  agyHash?: Hash;
   session?: NativeSession;
 }
 
@@ -104,7 +107,7 @@ async function newestFile(files: string[]): Promise<string | undefined> {
 }
 
 async function discover(watch: Watch): Promise<string | undefined> {
-  if (watch.program !== "claude" && watch.session) return watch.session.path;
+  if (watch.program === "codex" && watch.session) return watch.session.path;
   if (watch.source?.session) return watch.source.file;
   if (watch.program === "codex") return codexFile(watch);
   if (watch.program === "claude") {
@@ -123,7 +126,7 @@ async function discover(watch: Watch): Promise<string | undefined> {
   }
   const root = watch.agyHome || join(homedir(), ".gemini", "antigravity-cli");
   const mapping = JSON.parse(await readFile(join(root, "cache", "last_conversations.json"), "utf8").catch(() => "{}"));
-  const value = mapping[watch.cwd];
+  const value = watch.session?.id ?? mapping[watch.cwd];
   if (typeof value !== "string" || !/^[a-zA-Z0-9-]+$/.test(value)) return;
   const logs = join(root, "brain", value, ".system_generated", "logs");
   // The full mirror can be written after the live transcript. Tail the live one first.
@@ -171,7 +174,7 @@ function verifyClaude(row: Record<string, unknown>, source: Source, watch: Watch
   if ((expected && id !== expected) || typeof id !== "string" || row.cwd !== watch.cwd || row.isSidechain) return false;
   if (!source.session && (watch.session || Date.parse(String(row.timestamp)) >= watch.openedAt - 1000)) {
     source.session = { agent: "claude", id, cwd: watch.cwd, path: source.file, version: typeof row.version === "string" ? row.version : undefined,
-      home: watch.claudeHome || join(homedir(), ".claude") };
+      home: watch.claudeHome || join(homedir(), ".claude"), contextFile: watch.contextFile };
   }
   return !!source.session || !!watch.recover;
 }
@@ -196,11 +199,21 @@ async function tail(watch: Watch, source: Source): Promise<boolean> {
       source.discarding = false;
       source.inode = info.ino;
       source.valid = false;
+      if (watch.program === "agy") {
+        source.agyHash = createHash("sha256");
+        const prefix = Buffer.alloc(readBlock);
+        for (let position = 0; position < source.offset;) {
+          const { bytesRead } = await fd.read(prefix, 0, Math.min(prefix.length, source.offset - position), position);
+          if (!bytesRead) { source.agyHash = undefined; break; }
+          source.agyHash.update(prefix.subarray(0, bytesRead));
+          position += bytesRead;
+        }
+      }
     }
     if (!await verifyCodex(source, watch)) return false;
     if (watch.program === "agy" && !source.session && (watch.session || info.birthtimeMs >= watch.openedAt - 1000)) {
       const id = basename(dirname(dirname(dirname(source.file))));
-      source.session = { agent: "agy", id, cwd: watch.cwd, path: source.file,
+      source.session = { ...watch.session, agent: "agy", id, cwd: watch.cwd, path: source.file,
         home: watch.agyHome || join(homedir(), ".gemini", "antigravity-cli") };
     }
     source.time = info.mtimeMs;
@@ -214,20 +227,28 @@ async function tail(watch: Watch, source: Source): Promise<boolean> {
       const data = Buffer.concat([source.carry, buffer.subarray(0, bytesRead)]);
       let start = 0;
       for (let newline = data.indexOf(10); newline >= 0; newline = data.indexOf(10, start)) {
+        source.agyHash?.update(data.subarray(start, newline + 1));
         if (source.discarding) source.discarding = false;
-        else if (newline - start > maxLine) events.push({ kind: "gap" });
+        else if (newline - start > maxLine) { source.agyHash = undefined; events.push({ kind: "gap" }); }
         else if (newline > start) {
           try {
             const row = JSON.parse(data.toString("utf8", start, newline));
-            if (watch.program !== "claude" || verifyClaude(row, source, watch)) {
-              events.push(...nativeEvents(watch.program, row, end - data.length + start, watch.cwd));
+            const inherited = watch.program === "agy" ? watch.session?.inherited?.local : undefined;
+            const step = inherited === undefined ? undefined : agyStep(row.step_index);
+            // The provider can write its inherited transcript when the child first answers.
+            if ((step === undefined || step > Number(inherited)) && (watch.program !== "claude" || verifyClaude(row, source, watch))) {
+              for (const event of nativeEvents(watch.program, row, end - data.length + start, watch.cwd)) {
+                if (event.kind === "end" && event.boundaryId && source.agyHash) event.transcriptDigest = source.agyHash.copy().digest("hex");
+                events.push(event);
+              }
             }
-          } catch { events.push({ kind: "gap" }); }
+          } catch { source.agyHash = undefined; events.push({ kind: "gap" }); }
         }
         start = newline + 1;
       }
       if (!source.discarding && data.length - start > maxLine) {
         source.discarding = true;
+        source.agyHash = undefined;
         events.push({ kind: "gap" });
       }
       source.carry = source.discarding ? Buffer.alloc(0) : data.subarray(start);

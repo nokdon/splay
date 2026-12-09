@@ -7,7 +7,8 @@ import { checkClaudeResume, sessionFile, uuid } from "./agents/native-fork";
 import type { Engine } from "./engine";
 import { Pane, type PaneScreen } from "./pane";
 import { NativeTurnWatch, PaneHistory } from "./pane-history";
-import type { AgentEnvironment, PaneFrame, PaneInfo, PaneMouse, PaneSize, PaneStart } from "./types";
+import { errorMessage, type AgentEnvironment, type Branch, type PaneFrame, type PaneInfo, type PaneMouse,
+  type PaneSize, type PaneStart, type Workspace } from "./types";
 import { sendFrame } from "./wire";
 
 interface Subscription extends PaneSize {
@@ -45,75 +46,106 @@ export class Panes {
     if (existing && existing.info.activity !== "exited" && (!replace || (!request.fresh && request.program === existing.info.program))) {
       return Promise.resolve(existing.info);
     }
-    const stopped = existing ? this.discard(branchId, existing) : Promise.resolve();
-    const starting = stopped.then(() => this.engine.startPane(branchId, async (branch, workspace) => {
-      const preferred = request.program ?? branch.program ?? "codex";
-      const { binaries, path } = await resolveAgents(client, preferred === "shell" ? [] : [preferred]);
-      const program = preferred !== "shell" && !binaries[preferred] && !request.program && !branch.program
-        ? "shell" : preferred;
-      const shell = client.shell || process.env.SHELL || "/bin/sh";
-      const executable = program === "shell" ? shell : binaries[program];
-      if (!executable) throw new Error(`${program} was not found on the attaching shell's PATH`);
-      await access(executable, constants.X_OK);
-      const cwd = branch.path!;
-      const environment: NodeJS.ProcessEnv = {
-        ...process.env, PATH: path, SHELL: shell, TERM: "xterm-256color", COLORTERM: "truecolor",
-        FORCE_COLOR: "3",
-      };
-      if (client.locale) {
-        for (const key of ["LANG", "LC_ALL", "LC_CTYPE"] as const) {
-          delete environment[key];
-          if (client.locale[key]) environment[key] = client.locale[key];
-        }
-      }
-      if (!/utf-?8/i.test(environment.LC_ALL || environment.LC_CTYPE || environment.LANG || "")) {
-        delete environment.LC_ALL;
-        environment.LC_CTYPE = process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8";
-      }
-      environment.CODEX_HOME = agentHome("codex", client);
-      environment.CLAUDE_CONFIG_DIR = agentHome("claude", client);
-      environment.ANTIGRAVITY_CLI_HOME = agentHome("agy", client);
-      for (const key of ["TMUX", "TMUX_PANE", "STY", "LINES", "COLUMNS", "TERM_PROGRAM", "GIT_INDEX_FILE",
-        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "NO_COLOR", "NODE_DISABLE_COLORS", "CLICOLOR", "CLICOLOR_FORCE"]) {
+    const starting = this.start(request, client, existing).finally(() => this.starting.delete(branchId));
+    this.starting.set(branchId, starting);
+    return starting;
+  }
+
+  private async prepare(request: PaneStart, client: AgentEnvironment, branch: Branch, workspace: Workspace) {
+    const preferred = request.program ?? branch.program ?? "codex";
+    const { binaries, path } = await resolveAgents(client, preferred === "shell" ? [] : [preferred]);
+    const program = preferred !== "shell" && !binaries[preferred] && !request.program && !branch.program
+      ? "shell" : preferred;
+    let shell = client.shell || process.env.SHELL || "/bin/sh";
+    if (program === "shell") {
+      try { await access(shell, constants.X_OK); }
+      catch { shell = "/bin/sh"; }
+    }
+    const executable = program === "shell" ? shell : binaries[program];
+    if (!executable) throw new Error(`${program} was not found on the attaching shell's PATH`);
+    await access(executable, constants.X_OK);
+    const cwd = branch.path!;
+    const environment: NodeJS.ProcessEnv = {
+      ...process.env, PATH: path, SHELL: shell, TERM: "xterm-256color", COLORTERM: "truecolor",
+      FORCE_COLOR: "3",
+    };
+    if (client.locale) {
+      for (const key of ["LANG", "LC_ALL", "LC_CTYPE"] as const) {
         delete environment[key];
+        if (client.locale[key]) environment[key] = client.locale[key];
       }
-      const args: string[] = [];
-      if (program === "codex") {
-        args.push("-s", "workspace-write", ...await codexTrustArgs(workspace.root, workspace.pool, cwd, environment.CODEX_HOME));
+    }
+    if (!/utf-?8/i.test(environment.LC_ALL || environment.LC_CTYPE || environment.LANG || "")) {
+      delete environment.LC_ALL;
+      environment.LC_CTYPE = process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8";
+    }
+    environment.CODEX_HOME = agentHome("codex", client);
+    environment.CLAUDE_CONFIG_DIR = agentHome("claude", client);
+    environment.ANTIGRAVITY_CLI_HOME = agentHome("agy", client);
+    for (const key of ["TMUX", "TMUX_PANE", "STY", "LINES", "COLUMNS", "TERM_PROGRAM", "GIT_INDEX_FILE",
+      "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+      "NO_COLOR", "NODE_DISABLE_COLORS", "CLICOLOR", "CLICOLOR_FORCE"]) {
+      delete environment[key];
+    }
+    const args: string[] = [];
+    if (program === "codex") {
+      args.push("-s", "workspace-write", ...await codexTrustArgs(workspace.root, workspace.pool, cwd, environment.CODEX_HOME));
+    }
+    if (branch.fromBranchId) {
+      // These stores can contain facts learned on the source after the fork point.
+      if (program === "codex") args.push("-c", "features.memories=false");
+      if (program === "claude") environment.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
+    }
+    const session = branch.session?.agent === program && !request.fresh ? branch.session : undefined;
+    let resumeOffset: number | undefined;
+    if (session) {
+      if (branch.sessionUncertain) throw new Error("Splay lost track of the current native session. Start a new session explicitly from the command palette.");
+      if (session.cwd !== cwd || agentHome(session.agent, client) !== session.home) {
+        throw new Error(`Open Splay with the ${program} profile and worktree that own this conversation`);
       }
-      if (branch.fromBranchId) {
-        // These stores can contain facts learned on the source after the fork point.
-        if (program === "codex") args.push("-c", "features.memories=false");
-        if (program === "claude") environment.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
+      if (!uuid(session.id) || request.prompt) throw new Error("Invalid request to resume the saved native session");
+      const file = await sessionFile(session).catch(() => {
+        throw new Error(`The saved ${program} session is unavailable. Use the command palette to start a new session explicitly.`);
+      });
+      resumeOffset = file.endsWith(".jsonl") ? (await stat(file)).size : 0;
+      if (program === "codex") args.push("resume", session.id);
+      if (program === "claude") {
+        await checkClaudeResume(executable, environment, cwd);
+        args.push("--resume", session.id);
       }
-      const session = branch.session?.agent === program && !request.fresh ? branch.session : undefined;
-      let resumeOffset: number | undefined;
-      if (session) {
-        if (branch.sessionUncertain) throw new Error("Splay lost track of the current native session. Start a new session explicitly from the command palette.");
-        if (session.cwd !== cwd || agentHome(session.agent, client) !== session.home) {
-          throw new Error(`Open Splay with the ${program} profile and worktree that own this conversation`);
-        }
-        if (!uuid(session.id) || request.prompt) throw new Error("Invalid request to resume the saved native session");
-        const file = await sessionFile(session).catch(() => {
-          throw new Error(`The saved ${program} session is unavailable. Use the command palette to start a new session explicitly.`);
-        });
-        resumeOffset = (await stat(file)).size;
-        if (program === "codex") args.push("resume", session.id);
-        if (program === "claude") {
-          await checkClaudeResume(executable, environment, cwd);
-          args.push("--resume", session.id);
-        }
-        if (program === "agy") args.push("--conversation", session.id);
-      }
-      const expectedId = program === "claude" && !session ? randomUUID() : undefined;
-      if (expectedId) args.push("--session-id", expectedId);
-      const initial = request.prompt;
-      if (program === "shell") args.push("-i");
-      else if (initial) {
-        if (program === "agy") args.push(`--prompt-interactive=${initial}`);
-        else args.push("--", initial);
-      }
+      if (program === "agy") args.push("--conversation", session.id);
+    }
+    const contextFile = program === "claude" && !request.fresh ? session?.contextFile ?? branch.contextFile : undefined;
+    if (contextFile) {
+      await access(contextFile, constants.R_OK).catch(() => { throw new Error("The recorded Claude context file is unavailable"); });
+      args.push("--append-system-prompt-file", contextFile);
+    }
+    const expectedId = program === "claude" && !session ? randomUUID() : undefined;
+    if (expectedId) args.push("--session-id", expectedId);
+    const initial = request.prompt;
+    if (program === "shell") args.push("-i");
+    else if (initial) {
+      if (program === "agy") args.push(`--prompt-interactive=${initial}`);
+      else args.push("--", initial);
+    }
+    return { program, args, environment, cwd, executable, session, resumeOffset, expectedId, initial, contextFile };
+  }
+
+  private async start(request: PaneStart, client: AgentEnvironment, existing?: Pane): Promise<PaneInfo> {
+    const { branchId } = request;
+    let prepared: Awaited<ReturnType<Panes["prepare"]>> | undefined;
+    if (existing?.info.program === "shell" && existing.info.activity !== "exited") {
+      // Check the saved profile and agent binary while the shell is still usable.
+      const branch = this.engine.store.branch(branchId);
+      const workspace = branch && this.engine.store.workspace(branch.workspaceId);
+      if (!branch?.path || !workspace) throw new Error("This branch has no worktree");
+      prepared = await this.prepare(request, client, branch, workspace);
+    }
+    await existing?.stop();
+    if (this.closing) throw new Error("Splay is shutting down");
+    return this.engine.startPane(branchId, async (branch, workspace) => {
+      const { program, args, environment, cwd, executable, session, resumeOffset, expectedId, initial, contextFile } =
+        prepared ?? await this.prepare(request, client, branch, workspace);
       const size = this.controller(branchId) ?? request;
       const recoverHistory = !session && !request.fresh && !initial && branch.program === program && branch.tipId === branch.forkTurnId;
       const history = program === "shell" ? undefined : new PaneHistory(program,
@@ -133,12 +165,16 @@ export class Panes {
           this.engine.endPane(branchId);
           if (!this.closing) void this.engine.capture(branchId, false).catch(() => {});
         }, history);
+      if (program === "shell" && existing?.info.program !== "shell" && existing?.info.exitCode) {
+        pane.info.previousExitCode = existing.info.exitCode;
+      }
       if (session) pane.info.resumed = true;
       if (history && program !== "shell") this.transcripts.track({
         id: branchId, program, cwd, codexHome: environment.CODEX_HOME,
         claudeHome: environment.CLAUDE_CONFIG_DIR, agyHome: environment.ANTIGRAVITY_CLI_HOME,
-        session, resumeOffset, expectedId, openedAt: history.since, recover: recoverHistory,
+        session, resumeOffset, expectedId, contextFile, openedAt: history.since, recover: recoverHistory,
       }, events => history.native(events));
+      if (existing) this.forget(branchId, existing);
       this.panes.set(branchId, pane);
       for (const subscription of this.subscriptions.values()) {
         if (subscription.branchId === branchId) subscription.full = true;
@@ -146,10 +182,22 @@ export class Panes {
       pane.setFocus(!!this.controller(branchId));
       this.publishInfo(branchId);
       this.schedule(branchId);
-      return { program, pane: pane.info, session };
-    })).finally(() => this.starting.delete(branchId));
-    this.starting.set(branchId, starting);
-    return starting;
+      if (program !== "shell") void this.returnToShell(pane, request, client);
+      return { program, pane: pane.info, session, contextFile };
+    });
+  }
+
+  private async returnToShell(pane: Pane, size: PaneSize, client: AgentEnvironment): Promise<void> {
+    const { branchId } = pane.info;
+    await pane.exited;
+    await this.starting.get(branchId)?.catch(() => {});
+    if (this.closing || pane.stopRequested || this.panes.get(branchId) !== pane) return;
+    try { await this.open({ cols: size.cols, rows: size.rows, branchId, program: "shell" }, client); }
+    catch (error) {
+      if (this.closing || this.panes.get(branchId) !== pane) return;
+      pane.info.exitError = `Could not return to a shell. ${errorMessage(error)}`;
+      this.publishInfo(branchId);
+    }
   }
 
   private publishInfo(id: string): void {
@@ -255,6 +303,10 @@ export class Panes {
 
   private async discard(id: string, pane: Pane): Promise<void> {
     await pane.stop();
+    this.forget(id, pane);
+  }
+
+  private forget(id: string, pane: Pane): void {
     if (this.panes.get(id) !== pane) return;
     clearTimeout(this.timers.get(id));
     this.timers.delete(id);

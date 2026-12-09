@@ -253,7 +253,7 @@ def command(env, *args, timeout=30):
 def rpc(env, method, params=None):
     path = env["SPLAY_SOCKET"]
     attach = None
-    if method == "forkNative":
+    if method in ("forkNative", "forkWithContext"):
         build = SPLAY.with_name("build-id").read_text().strip()
         snapshot = rpc(env, "snapshot", {"metadata": True})
         branch = next(item for item in snapshot["branches"] if item["id"] == params["branchId"])
@@ -715,7 +715,7 @@ def test_historical_fork_context(env, folder):
             first, selected, future = recorded
             assert selected["changes"]["files"] == 0
             native_fork = agent != "agy"
-            assert bool(selected.get("native")) == native_fork, selected
+            assert selected.get("native"), selected
             term.wait(lambda text: "+2" in text.splitlines()[0])
             snapshot = rpc(env, "snapshot")
             space = next(item for item in snapshot["workspaces"] if item["root"] == str(repo))
@@ -782,6 +782,86 @@ def test_historical_fork_context(env, folder):
         finally:
             term.close()
     print("Codex and Claude native historical forks, Antigravity code-only forks, and independent follow-up passed")
+
+
+def test_agent_exit(env, folder):
+    for agent, name in (("codex", "Codex"), ("claude", "Claude Code"), ("agy", "Antigravity")):
+        repo = make_repo(env, folder, f"exit-{agent}")
+        term = terminal(env, repo, "--agent", agent)
+        try:
+            term.wait(has(f"Native {agent}"))
+            term.press(b"ask save before exit\r", has("Live reply save before exit"))
+            turn = until(lambda: found if (found := task_tip(env, repo))["label"] == "save before exit" else None)
+            branch_id = turn["branchId"]
+            def branch():
+                return next(item for item in rpc(env, "snapshot")["branches"] if item["id"] == branch_id)
+            saved = branch()["session"]["id"]
+            term.press(b"\x03", has("Native Ctrl+C"))
+            assert branch()["program"] == agent
+            term.press(b"/exit\r", has("shell"))
+            until(lambda: branch()["program"] == "shell")
+            term.press(b"printf 'shell lives\\n' > shell-test.txt && printf 'SHELL_%s\\n' READY\r", has("SHELL_READY"))
+            assert Path(branch()["path"], "shell-test.txt").read_text() == "shell lives\n"
+            mock_codex = shlex.quote(shutil.which("codex", path=env["PATH"]))
+            term.press((mock_codex + " -s workspace-write\r").encode(), has("Native codex"))
+            term.press(b"ask manual shell session\r", has("Live reply manual shell session"))
+            term.press(b"/exit\r", lambda text: "Native codex" not in text and "shell" in text)
+            assert branch()["session"]["id"] == saved and branch()["program"] == "shell"
+            assert not any(item["label"] == "manual shell session" for item in rpc(env, "snapshot")["turns"])
+            term.press(b"\x02", has(f"Resume {name}"))
+            term.press(click(term, f"Resume {name}"), has("Ends the current terminal session"))
+            term.press(b"\x1b[B\r", has("Native conversation loaded"))
+            assert branch()["session"]["id"] == saved
+            term.recover()
+        finally:
+            term.close()
+    print("Agent exits returned to the worktree shell and preserved each provider's saved conversation", flush=True)
+
+
+def test_fork_with_context(env, folder):
+    repo = make_repo(env, folder, "context-forks")
+    term = terminal(env, repo, "--agent", "codex")
+    try:
+        term.wait(has("Native codex"))
+        turns = []
+        for prompt in ("add fib", "early identifier", "replace fib"):
+            term.press(f"ask {prompt}\r".encode(), has(f"Live reply {prompt}"))
+            turns.append(until(lambda: found if (found := task_tip(env, repo))["label"] == prompt else None))
+        _, selected, later = turns
+        source = selected["branchId"]
+        term.press(CTRL_UP, has(f"[Z{later['depth']}: replace fib]"))
+        term.press(CTRL_UP, has(f"[Z{selected['depth']}: early identifier]"))
+        term.press(b"b", lambda text: all(label in text for label in (
+            "Continue conversation", "Fork with context", "New session")))
+        term.press(click(term, "Antigravity with context"), has("Native conversation loaded"))
+        snapshot = rpc(env, "snapshot")
+        child = next(branch for branch in snapshot["branches"] if branch["fromBranchId"] == source)
+        assert child["tipId"] == child["forkTurnId"] == selected["id"]
+        assert sum(turn["workspaceId"] == selected["workspaceId"] for turn in snapshot["turns"]) == later["depth"] + 1
+        for target in ("agy", "claude", "codex"):
+            branch = child if target == "agy" else rpc(env, "forkWithContext", {
+                "branchId": child["id"], "turnId": selected["id"], "agent": target,
+            })
+            if target == "agy":
+                home = Path(env["ANTIGRAVITY_CLI_HOME"], "conversations")
+                text = (home / (branch["session"]["id"] + ".db")).read_text()
+            else:
+                text = Path(branch["contextFile"] if target == "claude" else branch["session"]["path"]).read_text()
+            assert "add fib" in text and "early identifier" in text and "replace fib" not in text
+            assert text.count("early identifier") == 2  # Prompt and its recorded answer.
+            assert Path(branch["path"], "fib.js").read_text().startswith("export const fib")
+            assert branch["tipId"] == selected["id"]
+        term.press(b"ask continue Antigravity\r", has("Live reply continue Antigravity"))
+        tip = until(lambda: found if (found := task_tip(env, repo, branch=child["id"])).get("native")
+                    and found["label"] == "continue Antigravity" else None)
+        assert tip["parentId"] == selected["id"]
+        latest = rpc(env, "forkNative", {"branchId": child["id"], "turnId": tip["id"]})
+        assert latest["session"]["id"] != child["session"]["id"] and latest["tipId"] == tip["id"]
+        assert task_tip(env, repo, branch=source)["id"] == later["id"]
+        term.recover()
+    finally:
+        term.close()
+    print("The three fork choices preserve exact Git and Q&A ancestry, including a latest native Antigravity fork", flush=True)
 
 
 def test_color_and_spaces(env, folder):
@@ -1190,11 +1270,13 @@ def live(env, folder, providers):
             term.close()
 
 
-def live_fork(env, folder, provider, inference_count=None):
+def live_fork(env, folder, provider, inference_count=None, context_target=None):
     repo = make_repo(env, folder, "native-" + provider)
     term = terminal(env, repo, "--agent", provider)
     early = "SPLAY_EARLY_" + uuid4().hex[:12]
     later = "SPLAY_LATER_" + uuid4().hex[:12]
+    target = context_target or provider
+    names = {"codex": "Codex", "agy": "Antigravity", "claude": "Claude Code"}
 
     def drain_ready_frames(seconds=1):
         end = time.monotonic() + seconds
@@ -1209,11 +1291,11 @@ def live_fork(env, folder, provider, inference_count=None):
             intermediate.append(turn)
         assert turn["parentId"] == ancestor["id"] and not any(item.get("dialogue") for item in intermediate), intermediate
 
-    def wait_for_input():
+    def wait_for_input(agent=provider):
         trust = r"trust and continue|yes, i trust|yes, proceed"
         def ready(text):
             body = "\n".join(line[SIDEBAR:] for line in text.splitlines()[1:])
-            if provider == "codex":
+            if agent == "codex":
                 return "› Ask Codex" in body
             return re.search(r"(?m)^\s*[›❯>]\s(?!\d+[.)])", body) and "Resume Session" not in body
         term.wait(lambda text: ready(text) or re.search(trust, text, re.IGNORECASE), timeout=30)
@@ -1223,7 +1305,7 @@ def live_fork(env, folder, provider, inference_count=None):
             term.wait(lambda text: ready(text) and not re.search(trust, text, re.IGNORECASE), timeout=30)
         drain_ready_frames()
 
-    def ask(branch, prompt):
+    def ask(branch, prompt, agent=provider):
         previous = task_tip(env, repo, branch=branch)["id"]
         os.write(term.master, b"\x1b[200~" + prompt.encode() + b"\x1b[201~")
         term.wait(has(prompt[:30]), timeout=15)
@@ -1236,7 +1318,7 @@ def live_fork(env, folder, provider, inference_count=None):
             turn = task_tip(env, repo, branch=branch)
             if turn["id"] != previous and turn.get("dialogue"):
                 archive = json.loads(Path(turn["dialogue"]["path"]).read_text())
-                if archive["prompt"] == prompt and (provider == "agy" or turn.get("native")):
+                if archive["prompt"] == prompt and turn.get("native"):
                     return turn, archive["reply"]
             return None
 
@@ -1245,7 +1327,32 @@ def live_fork(env, folder, provider, inference_count=None):
         except AssertionError as error:
             tip = task_tip(env, repo, branch=branch)
             screen = "\n".join(line for line in term.screen.text().splitlines() if "│" in line and line.split("│", 1)[1].strip())
-            raise AssertionError(f"{provider} did not record the submitted prompt. Last checkpoint: {tip['label']}\n{screen[-2200:]}") from error
+            raise AssertionError(f"{agent} did not verify the submitted prompt at Z{tip['depth']}: {tip['label']}\n{screen[-2200:]}") from error
+
+    def exit_and_resume(expected):
+        branch_id = expected["id"]
+        def branch():
+            return next(item for item in rpc(env, "snapshot", {"metadata": True})["branches"] if item["id"] == branch_id)
+        session_id = branch()["session"]["id"]
+        before = inference_count() if inference_count else None
+        # Codex treats a rapid burst as pasted text and skips its slash command picker.
+        for key in b"/exit":
+            os.write(term.master, bytes([key]))
+            drain_ready_frames(0.08)
+        term.press(b"\r", lambda text: any("shell · " in row[:SIDEBAR] for row in text.splitlines()))
+        until(lambda: branch()["program"] == "shell")
+        assert branch()["session"]["id"] == session_id
+        command = f"test \"$PWD\" = {shlex.quote(expected['path'])} && printf 'SPLAY_SHELL_%s\\n' OK\r"
+        term.press(command.encode(), has("SPLAY_SHELL_OK"))
+        term.press(b"\x02", has(f"Resume {names[provider]}"))
+        term.press(click(term, f"Resume {names[provider]}"), has("Ends the current terminal session"))
+        os.write(term.master, b"\x1b[B\r")
+        wait_for_input()
+        until(lambda: branch()["program"] == provider)
+        assert branch()["session"]["id"] == session_id
+        if inference_count:
+            assert inference_count() == before, "Exiting and resuming sent a model request"
+        print(f"Live {provider}: shell commands ran in the worktree and Resume reopened the saved conversation", flush=True)
 
     try:
         wait_for_input()
@@ -1262,7 +1369,8 @@ def live_fork(env, folder, provider, inference_count=None):
         term.press(CTRL_UP, has(f"[Z{future['depth']}: Remember"))
         term.press(CTRL_UP, has(f"[Z{first['depth']}: Remember"))
         term.press(b"b", has(f"Start a fork at Z{first['depth']}"))
-        action = {"codex": "Continue with Codex", "claude": "Continue with Claude Code", "agy": "New Antigravity session"}[provider]
+        action = f"{names[target]} with context" if context_target else (
+            "New Antigravity session" if provider == "agy" else f"Continue with {names[provider]}")
         before_fork = inference_count() if inference_count else None
         os.write(term.master, click(term, action))
 
@@ -1273,24 +1381,25 @@ def live_fork(env, folder, provider, inference_count=None):
 
         branch = until(child_branch, timeout=30)
         term.wait(lambda text: "Start a fork" not in text and "● LIVE" in text, timeout=20)
-        wait_for_input()
+        wait_for_input(target)
         assert branch["forkTurnId"] == first["id"] and Path(branch["path"], "fixture.txt").read_text() == "early\n"
         assert path.read_text() == "later\n" and task_tip(env, repo, branch=branch["id"])["id"] == first["id"]
-        if provider != "agy":
+        if not context_target and provider != "agy":
             assert branch["session"]["id"] != first["native"]["session"]["id"]
         if inference_count:
             assert inference_count() == before_fork, "Fork launch sent a model request"
         recall = "Recall EARLY and LATER from chat only. Missing = UNKNOWN. No tools."
-        child, reply = ask(branch["id"], recall)
+        child, reply = ask(branch["id"], recall, target)
         assert later not in reply, reply
-        assert (early in reply) == (provider != "agy"), reply
+        assert (early in reply) == (context_target is not None or provider != "agy"), reply
         assert_conversation_parent(child, first)
         term.press(CTRL_LEFT, has("RECORDED-LATER"))
         original, reply = ask(source["id"], recall)
         assert early in reply and later in reply, reply
         assert_conversation_parent(original, future)
         assert task_tip(env, repo, branch=branch["id"])["id"] == child["id"]
-        if provider != "agy":
+        exit_branch = source
+        if not context_target and provider != "agy":
             before_forks = inference_count() if inference_count else None
             native_ids = {source_turn["native"]["session"]["id"] for source_turn in (first, child)}
             for name, parent, turn, code in (
@@ -1307,8 +1416,29 @@ def live_fork(env, folder, provider, inference_count=None):
             assert task_tip(env, repo, branch=branch["id"])["id"] == child["id"]
             if inference_count:
                 assert inference_count() == before_forks, "Native fork creation sent a model request"
+        if not context_target and provider == "agy":
+            existing = {item["id"] for item in rpc(env, "snapshot")["branches"]}
+            term.press(CTRL_UP, has(f"[Z{original['depth']}: Recall"))
+            term.press(b"b", has("Continue with Antigravity"))
+            os.write(term.master, click(term, "Continue with Antigravity"))
+            def latest_child():
+                term.next_output(0.1)
+                return next((item for item in rpc(env, "snapshot")["branches"] if item["id"] not in existing), None)
+            sibling = until(latest_child, timeout=35)
+            term.wait(lambda text: "Start a fork" not in text and "● LIVE" in text, timeout=20)
+            wait_for_input()
+            assert sibling["forkTurnId"] == original["id"] and sibling["session"]["id"] != original["native"]["session"]["id"]
+            assert Path(sibling["path"], "fixture.txt").read_text() == "later\n"
+            latest, answer = ask(sibling["id"], recall)
+            assert early in answer and later in answer, answer
+            assert_conversation_parent(latest, original)
+            assert task_tip(env, repo, branch=source["id"])["id"] == original["id"]
+            exit_branch = sibling
+        if not context_target:
+            exit_and_resume(exit_branch)
         term.recover()
-        print(f"Live {provider}: exact historical Git state, expected identifier isolation, and independent follow-ups", flush=True)
+        mode = f"{provider} → {target} with context" if context_target else provider
+        print(f"Live {mode}: exact historical Git state, expected identifier isolation, and independent follow-ups", flush=True)
     finally:
         term.close()
 
@@ -1320,6 +1450,7 @@ def main():
     parser.add_argument("--input-hz", type=int, help="Pace benchmark input at this rate while measuring complete frame latency")
     parser.add_argument("--live", choices=("codex", "agy", "claude"), nargs="+")
     parser.add_argument("--live-fork", choices=("codex", "agy", "claude"))
+    parser.add_argument("--live-context", choices=("codex", "agy", "claude"), nargs=2)
     args = parser.parse_args()
     if args.input_hz is not None and (not args.benchmark or args.input_hz < 1):
         parser.error("--input-hz requires --benchmark and a positive rate")
@@ -1330,7 +1461,7 @@ def main():
         env = dict(os.environ, SPLAY_STATE_DIR=state, SPLAY_SOCKET=str(Path(sockets, "splay.sock")),
                    XDG_CONFIG_HOME=str(Path(state, "config")), TERM="xterm-256color")
         env.pop("TMUX", None)
-        if not args.live and not args.live_fork:
+        if not args.live and not args.live_fork and not args.live_context:
             bins = Path(state, "bin")
             bins.mkdir()
             for name in ("codex", "claude", "agy"):
@@ -1346,6 +1477,9 @@ def main():
                 live(env, folder, args.live)
             elif args.live_fork:
                 live_fork(env, folder, args.live_fork)
+            elif args.live_context:
+                source, target = args.live_context
+                live_fork(env, folder, source, context_target=target)
             else:
                 info = json.loads(command(env, "node", str(ROOT / "test/fixture.cjs"), folder, state, mode,
                                           timeout=90 if args.benchmark else 30))
@@ -1363,6 +1497,8 @@ def main():
                     shell_job = test_race_and_shell(env, folder)
                     test_live_turns(env, folder)
                     test_historical_fork_context(env, folder)
+                    test_fork_with_context(env, folder)
+                    test_agent_exit(env, folder)
                     test_color_and_spaces(env, folder)
                     test_management(env, folder)
                     test_tree_and_background(env, folder)

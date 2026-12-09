@@ -163,12 +163,17 @@ async function serve(paths: Runtime): Promise<void> {
             parameters.name === undefined ? undefined : text(parameters.name));
           break;
         case "forkNative":
-          if (!compatible.has(socket)) throw new Error("Connect with the current Splay client to fork a native conversation");
+        case "forkWithContext": {
+          if (!compatible.has(socket)) throw new Error("Connect with the current Splay client to fork a conversation");
+          const client = agentEnvironments.get(socket) ?? currentAgentEnvironment();
           result = await engine.fork(text(parameters.turnId), text(parameters.branchId),
-            parameters.name === undefined ? undefined : text(parameters.name), agentEnvironments.get(socket) ?? currentAgentEnvironment());
+            parameters.name === undefined ? undefined : text(parameters.name), call.method === "forkNative" ? { kind: "native", client }
+              : { kind: "context", client, agent: text(parameters.agent) as AgentName });
           break;
+        }
         case "forkCapability":
-          result = await engine.forkCapability(text(parameters.turnId), agentEnvironments.get(socket) ?? currentAgentEnvironment());
+          result = await engine.forkCapability(text(parameters.turnId), agentEnvironments.get(socket) ?? currentAgentEnvironment(),
+            parameters.branchId === undefined ? undefined : text(parameters.branchId));
           break;
         case "rename":
           result = await engine.rename(text(parameters.branchId), text(parameters.name));

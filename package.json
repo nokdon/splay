@@ -25,6 +25,7 @@
     "test:live": "node test/live-agents.cjs",
     "test:live:pty": "python3 test/pty.py --live",
     "test:live:fork": "python3 test/pty.py --live-fork",
+    "test:live:context": "python3 test/pty.py --live-context",
     "test:claude:offline": "python3 test/claude-offline.py",
     "bench": "python3 test/pty.py --benchmark"
   },

@@ -1,16 +1,18 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { link, mkdir, mkdtemp, readFile, realpath, rm, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
-import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 import type { AgentEnvironment, NativeBoundary, NativeSession } from "../types";
+import { agyForkAvailable, agyLatest, agyTranscript, forkLatestAgy, seedAgy } from "./agy-session";
 import { agentHome, resolveAgents } from "./config";
-import { array, object, string, type Json } from "./events";
+import { array, object } from "./events";
+import { withLocalRpc, type LocalRpc } from "./local-rpc";
+import type { RecordedExchange } from "./recorded-context";
 
 const execute = promisify(execFile);
-const schemaChecks = new Map<string, { stamp: number; supported: Promise<boolean> }>();
+const schemaChecks = new Map<string, { stamp: number; supported: Promise<{ fork: boolean; inject: boolean }> }>();
 const claudeVersions = new Map<string, { stamp: number; version: Promise<string> }>();
 const nativeTimeout = 20_000;
 
@@ -20,7 +22,15 @@ export function uuid(value: unknown): value is string {
 
 export async function sessionFile(session: NativeSession): Promise<string> {
   const directory = await realpath(session.home);
-  const file = await realpath(session.path);
+  let file: string;
+  try { file = await realpath(session.path); }
+  catch (error) {
+    if (session.agent !== "agy" || !uuid(session.id) || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    // ACP creates the native conversation before the interactive transcript exists.
+    const database = join(directory, "conversations", session.id + ".db");
+    if (await realpath(database) !== database || !(await stat(database)).isFile()) throw error;
+    return database;
+  }
   const subpath = relative(directory, file);
   const prefix = session.agent === "codex" ? "sessions/" : session.agent === "claude" ? "projects/" : "brain/";
   if (!subpath.startsWith(prefix) || !(await stat(file)).isFile()) throw new Error("Native session is outside its provider's session directory");
@@ -47,7 +57,7 @@ export async function checkClaudeResume(executable: string, env: NodeJS.ProcessE
   if (await release.version === "2.1.120") throw new Error("Claude Code 2.1.120 has a resume bug. Update Claude Code to continue.");
 }
 
-async function supportsCodexFork(executable: string, env: NodeJS.ProcessEnv, cwd: string): Promise<boolean> {
+async function codexCapabilities(executable: string, env: NodeJS.ProcessEnv, cwd: string): Promise<{ fork: boolean; inject: boolean }> {
   const binary = await realpath(executable);
   const stamp = (await stat(binary)).mtimeMs;
   const previous = schemaChecks.get(binary);
@@ -58,42 +68,57 @@ async function supportsCodexFork(executable: string, env: NodeJS.ProcessEnv, cwd
       await execute(executable, ["app-server", "generate-json-schema", "--out", directory], {
         env, cwd, timeout: 5000, maxBuffer: 64 * 1024,
       });
-      const schema = JSON.parse(await readFile(join(directory, "v2", "ThreadForkParams.json"), "utf8"));
-      return !!schema.properties?.lastTurnId && !!schema.properties?.cwd && !!schema.properties?.excludeTurns;
-    } catch { return false; }
+      const readSchema = (name: string) => readFile(join(directory, "v2", name + ".json"), "utf8")
+        .then(value => JSON.parse(value).properties, () => undefined);
+      const [fork, inject] = await Promise.all([readSchema("ThreadForkParams"), readSchema("ThreadInjectItemsParams")]);
+      return { fork: !!fork?.lastTurnId && !!fork.cwd && !!fork.excludeTurns, inject: !!inject?.threadId && !!inject.items };
+    } catch { return { fork: false, inject: false }; }
     finally { await rm(directory, { recursive: true, force: true }); }
   })();
   schemaChecks.set(binary, { stamp, supported });
   return supported;
 }
 
-async function forkCodex(executable: string, env: NodeJS.ProcessEnv, boundary: NativeBoundary, cwd: string): Promise<NativeSession> {
-  if (!await supportsCodexFork(executable, env, cwd)) throw new Error("This Codex version cannot fork at an exact historical turn");
-  const process = spawn(executable, ["app-server", "--listen", "stdio://", "--disable", "memories"], {
-    env, cwd, stdio: ["pipe", "pipe", "ignore"], signal: AbortSignal.timeout(nativeTimeout),
-  });
-  const done = new Promise<void>(resolve => process.once("close", () => resolve()));
-  let failure: Error | undefined;
-  process.on("error", error => { failure = error; });
-  process.stdin.on("error", error => { failure = error; });
-  const lines = createInterface({ input: process.stdout, crlfDelay: Infinity });
-  const messages = lines[Symbol.asyncIterator]();
-  let requestId = 0;
-  const send = (json: Json) => process.stdin.write(JSON.stringify(json) + "\n");
-  const request = async (method: string, params: Json): Promise<Json> => {
-    const id = ++requestId;
-    send({ id, method, params });
-    for (let message = await messages.next(); !message.done; message = await messages.next()) {
-      const row = object(JSON.parse(message.value));
-      if (row.id !== id) continue;
-      if (row.error) throw new Error(`Codex ${method} failed: ${string(object(row.error).message).slice(0, 360)}`);
-      return object(row.result);
-    }
-    throw new Error(`Codex App Server stopped during ${method}${failure ? ` (${failure.name})` : ""}`);
-  };
-  try {
+async function codexServer<T>(executable: string, env: NodeJS.ProcessEnv, cwd: string, use: (rpc: LocalRpc) => Promise<T>): Promise<T> {
+  return withLocalRpc("Codex App Server", executable, ["app-server", "--listen", "stdio://", "--disable", "memories"], cwd, env, async rpc => {
+    const { request } = rpc;
     await request("initialize", { clientInfo: { name: "splay", version: "0.1.0" }, capabilities: { experimentalApi: true } });
-    send({ method: "initialized" });
+    rpc.notify("initialized");
+    return use(rpc);
+  });
+}
+
+export async function seedCodex(executable: string, env: NodeJS.ProcessEnv, cwd: string, home: string,
+  exchanges: RecordedExchange[]): Promise<NativeSession> {
+  if (!(await codexCapabilities(executable, env, cwd)).inject) {
+    throw new Error("This Codex version cannot load recorded context without starting a turn. Update Codex to use Fork with context.");
+  }
+  const session = await codexServer(executable, env, cwd, async ({ request }) => {
+    const thread = object((await request("thread/start", { cwd, ephemeral: false, sandbox: "workspace-write" })).thread);
+    if (!uuid(thread.id) || thread.cwd !== cwd || typeof thread.path !== "string" || !isAbsolute(thread.path)) {
+      throw new Error("Codex did not return a persisted conversation in the new worktree");
+    }
+    await request("thread/inject_items", { threadId: thread.id, items: exchanges.flatMap(({ prompt, reply }) => [
+      { type: "message", role: "user", content: [{ type: "input_text", text: prompt }] },
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: reply }] },
+    ]) });
+    return { agent: "codex" as const, id: thread.id, path: thread.path, cwd, home };
+  });
+  await sessionFile(session);
+  return session;
+}
+
+export async function seedAntigravity(executable: string, env: NodeJS.ProcessEnv, cwd: string, home: string,
+  context: string): Promise<NativeSession> {
+  const id = await seedAgy(executable, env, cwd, context);
+  if (!uuid(id)) throw new Error("Antigravity did not return a persisted conversation ID");
+  const session: NativeSession = { agent: "agy", id, path: agyTranscript(home, id), cwd, home };
+  await sessionFile(session);
+  return session;
+}
+
+async function forkCodex(executable: string, env: NodeJS.ProcessEnv, boundary: NativeBoundary, cwd: string): Promise<NativeSession> {
+  return codexServer(executable, env, cwd, async ({ request }) => {
     const result = await request("thread/fork", {
       threadId: boundary.session.id, lastTurnId: boundary.id, cwd, excludeTurns: true, ephemeral: false,
     });
@@ -112,11 +137,7 @@ async function forkCodex(executable: string, env: NodeJS.ProcessEnv, boundary: N
       throw new Error("Codex did not verify the selected turn as the end of the new session");
     }
     return session;
-  } finally {
-    lines.close();
-    process.stdin.end();
-    await done;
-  }
+  });
 }
 
 async function forkClaude(boundary: NativeBoundary, cwd: string): Promise<NativeSession> {
@@ -159,6 +180,13 @@ async function forkClaude(boundary: NativeBoundary, cwd: string): Promise<Native
 export async function nativeFork(boundary: NativeBoundary, cwd: string, client: AgentEnvironment): Promise<NativeSession> {
   const { executable, env } = await nativeProvider(boundary, client);
   if (boundary.session.agent === "claude") return forkClaude(boundary, cwd);
+  if (boundary.session.agent === "agy") {
+    const id = await forkLatestAgy(executable, env, cwd, boundary);
+    const session: NativeSession = { ...boundary.session, id, path: agyTranscript(boundary.session.home, id), cwd,
+      inherited: { source: boundary.id, local: boundary.id } };
+    await sessionFile(session);
+    return session;
+  }
   return forkCodex(executable, env, boundary, cwd);
 }
 
@@ -166,17 +194,24 @@ export async function nativeProvider(boundary: NativeBoundary, client: AgentEnvi
   executable: string; env: NodeJS.ProcessEnv;
 }> {
   const { agent, id, home } = boundary.session;
-  if (agent === "agy") throw new Error("Antigravity CLI cannot fork at a historical turn");
-  if (!uuid(id) || !uuid(boundary.id)) throw new Error("The selected checkpoint has an invalid native session or turn ID");
+  if (!uuid(id) || (agent === "agy" ? !/^\d+$/.test(boundary.id) : !uuid(boundary.id))) {
+    throw new Error("The selected checkpoint has an invalid native session or turn ID");
+  }
   if (home !== agentHome(agent, client)) throw new Error(`Open Splay with the ${agent} profile that owns this conversation`);
   await sessionFile(boundary.session).catch(() => { throw new Error(`The saved ${agent} session is unavailable`); });
   const found = await resolveAgents(client, [agent]);
   const executable = found.binaries[agent];
   if (!executable) throw new Error(`${agent} was not found on the attaching shell's PATH`);
-  const env = { ...process.env, PATH: found.path, CODEX_HOME: agent === "codex" ? home : process.env.CODEX_HOME };
-  if (agent === "codex" && !await supportsCodexFork(executable, env, client.cwd)) {
+  const env: NodeJS.ProcessEnv = { ...process.env, PATH: found.path };
+  if (agent === "codex") env.CODEX_HOME = home;
+  if (agent === "codex" && !(await codexCapabilities(executable, env, client.cwd)).fork) {
     throw new Error("This Codex version has no historical fork API");
   }
   if (agent === "claude") await checkClaudeResume(executable, env, client.cwd);
+  if (agent === "agy") {
+    env.ANTIGRAVITY_CLI_HOME = home;
+    await agyLatest(boundary);
+    if (!await agyForkAvailable(executable, env, client.cwd)) throw new Error("This Antigravity version does not support native forks");
+  }
   return { executable, env };
 }

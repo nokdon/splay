@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, open, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import * as git from "./git";
-import { agentNames, installedAgents, resolveAgents } from "./agents/config";
-import { nativeFork, nativeProvider, sessionFile } from "./agents/native-fork";
+import { agyHistoricalLimit } from "./agents/agy-session";
+import { agentHome, agentNames, installedAgents, resolveAgents } from "./agents/config";
+import { nativeFork, nativeProvider, seedAntigravity, seedCodex, sessionFile } from "./agents/native-fork";
+import { checkpointContext, quotedContext } from "./agents/recorded-context";
 import { runAgent, type AdapterRequest, type AdapterResult } from "./agents/run";
 import { carryOver, makeAgentFiles, Transcript } from "./agents/transcript";
 import { Store, type JournalEntry } from "./store";
@@ -29,6 +31,9 @@ interface AgentJob {
 interface PaneActivity {
   active: boolean;
 }
+
+type SessionFork = { kind: "native"; client: AgentEnvironment } |
+  { kind: "context"; client: AgentEnvironment; agent: AgentName };
 
 interface Checkpoint {
   tree?: string;
@@ -135,10 +140,13 @@ export class Engine {
   }
 
   private async reconcile(entry: JournalEntry): Promise<boolean> {
-    if (entry.forked?.session && entry.path && await statDirectory(entry.path)) {
+    if (entry.forked && entry.path && await statDirectory(entry.path)) {
       const expected = this.store.turn(entry.forked.forkTurnId);
       const current = await git.head({ ...entry.repo, root: entry.path }).catch(() => undefined);
-      if (expected && expected.oid === current && await sessionFile(entry.forked.session).catch(() => undefined)) {
+      const { session, contextFile } = entry.forked;
+      const recorded = session ? !!await sessionFile(session).catch(() => undefined) : !!contextFile &&
+        (await lstat(contextFile).catch(() => undefined))?.isFile() === true;
+      if (expected && expected.oid === current && recorded) {
         this.store.transaction(() => {
           this.store.putBranch(entry.forked!);
           this.store.finish(entry.id);
@@ -203,6 +211,7 @@ export class Engine {
       await git.removeWorktree(entry.repo, entry.path);
     }
     if (entry.ref) await git.unpin(entry.repo, entry.ref);
+    if (entry.contextFile) await rm(entry.contextFile, { force: true });
     this.store.transaction(() => {
       if (entry.mode === "delete") {
         const branch = required(this.store.branch(entry.branchId!), "Branch");
@@ -312,7 +321,7 @@ export class Engine {
     });
   }
 
-  fork(turnId: string, fromBranchId: string, requestedName?: string, native?: AgentEnvironment): Promise<Branch> {
+  fork(turnId: string, fromBranchId: string, requestedName?: string, mode?: SessionFork): Promise<Branch> {
     return this.mutate(async () => {
       const turn = required(this.store.turn(turnId), "Turn");
       const workspace = required(this.store.workspace(turn.workspaceId), "Workspace");
@@ -323,7 +332,10 @@ export class Engine {
       while (ancestor?.parentId && ancestor.depth > turn.depth) ancestor = this.store.turn(ancestor.parentId);
       if (ancestor?.id !== turn.id) throw new Error("The selected checkpoint is outside this worktree's history");
       if (turn.codeUnverified) throw new Error("This reply has no verified code checkpoint. Select another turn to fork.");
-      if (native && !turn.native) throw new Error("This checkpoint has no verified native conversation boundary. Choose a code-only fork.");
+      const native = mode?.kind === "native" ? turn.native : undefined;
+      if (mode?.kind === "native" && !native) throw new Error("This checkpoint has no verified native conversation boundary");
+      const agyActivity = native?.session.agent === "agy" ? this.agyForkPoint(turn, from) : undefined;
+      const context = mode?.kind === "context" ? await checkpointContext(turn, id => this.store.turn(id)) : undefined;
       const names = this.store.branchNames(workspace.id);
       const requested = requestedName?.trim();
       if (requested && (!validName(requested) || names.has(requested))) {
@@ -344,9 +356,34 @@ export class Engine {
       return this.withJournal(entry, async () => {
         await git.addWorktree(workspace, branch.path!, turn.oid);
         await git.hydrate(workspace.root, branch.path!, process.env.SPLAY_HYDRATE === "copy");
-        if (native && turn.native) {
-          branch.session = await nativeFork(turn.native, branch.path!, native);
+        if (mode?.kind === "native" && native) {
+          branch.session = await nativeFork(native, branch.path!, mode.client);
+          if (native.session.agent === "agy" && this.paneActivity.get(from.id) !== agyActivity) {
+            throw new Error("Antigravity advanced while forking. Select its latest turn and retry.");
+          }
           branch.program = branch.session.agent;
+        } else if (mode?.kind === "context" && context) {
+          const { agent, client } = mode;
+          if (!agentNames.includes(agent)) throw new Error("Unknown context transfer agent");
+          const { binaries, path } = await resolveAgents(client, [agent]);
+          const executable = binaries[agent];
+          if (!executable) throw new Error(`${agent} was not found on the attaching shell's PATH`);
+          const home = agentHome(agent, client);
+          const env = { ...process.env, PATH: path, CODEX_HOME: client.codexHome, ANTIGRAVITY_CLI_HOME: client.agyHome };
+          branch.program = agent;
+          if (agent === "codex") {
+            branch.session = await seedCodex(executable, { ...env, CODEX_HOME: home }, branch.path!, home, context);
+          } else if (agent === "agy") {
+            branch.session = await seedAntigravity(executable, { ...env, ANTIGRAVITY_CLI_HOME: home }, branch.path!, home, quotedContext(context));
+          } else {
+            const file = join(this.logs, `${branch.id}.context.txt`);
+            entry.contextFile = file;
+            this.store.updateJournal(entry);
+            await writeFile(file, quotedContext(context), { mode: 0o600, flag: "wx" });
+            branch.contextFile = file;
+          }
+        }
+        if (mode) {
           entry.forked = branch;
           this.store.updateJournal(entry);
         }
@@ -361,11 +398,21 @@ export class Engine {
     });
   }
 
-  async forkCapability(turnId: string, client: AgentEnvironment): Promise<{ agent?: AgentName; reason?: string }> {
+  private agyForkPoint(turn: Turn, branch: Branch): PaneActivity | undefined {
+    if (turn.id !== branch.tipId || turn.native?.session.id !== branch.session?.id) throw new Error(agyHistoricalLimit);
+    const activity = this.paneActivity.get(branch.id);
+    if (activity?.active || branch.sessionUncertain) throw new Error("Wait for a verified Antigravity turn before forking its conversation");
+    return activity;
+  }
+
+  async forkCapability(turnId: string, client: AgentEnvironment, branchId?: string): Promise<{ agent?: AgentName; reason?: string }> {
     const turn = required(this.store.turn(turnId), "Turn");
     if (!turn.native) return { reason: turn.dialogue?.agent === "agy" || turn.agent?.agent === "agy"
-      ? "Antigravity CLI has no historical cutoff" : "No verified native boundary at this checkpoint" };
-    try { await nativeProvider(turn.native, client); }
+      ? agyHistoricalLimit : "No verified native boundary at this checkpoint" };
+    try {
+      if (turn.native.session.agent === "agy") this.agyForkPoint(turn, required(branchId ? this.store.branch(branchId) : undefined, "Branch"));
+      await nativeProvider(turn.native, client);
+    }
     catch (error) { return { reason: errorMessage(error) }; }
     return { agent: turn.native.session.agent };
   }
@@ -476,7 +523,9 @@ export class Engine {
     return tip;
   }
 
-  startPane<T>(branchId: string, start: (branch: Branch, workspace: Workspace) => Promise<{ program: PaneProgram; pane: T; session?: NativeSession }>): Promise<T> {
+  startPane<T>(branchId: string, start: (branch: Branch, workspace: Workspace) => Promise<{
+    program: PaneProgram; pane: T; session?: NativeSession; contextFile?: string;
+  }>): Promise<T> {
     return this.mutate(async () => {
       const branch = required(this.store.branch(branchId), "Branch");
       this.checkBranchOpen(branch);
@@ -485,11 +534,17 @@ export class Engine {
         throw new Error("This branch already has a running process");
       }
       const workspace = required(this.store.workspace(branch.workspaceId), "Workspace");
-      const { pane, program, session } = await start(branch, workspace);
+      const { pane, program, session, contextFile } = await start(branch, workspace);
       this.interactive.add(branchId);
       if (!this.paneActivity.has(branchId)) this.paneActivity.set(branchId, { active: false });
-      if (branch.program !== program || (session?.id ?? null) !== (branch.session?.id ?? null)) {
-        this.store.putBranch({ ...branch, program, session, sessionUncertain: undefined });
+      const shell = program === "shell";
+      const agent = branch.program === "shell" ? branch.lastAgent : branch.program;
+      const lastAgent = shell ? agent ?? branch.session?.agent : undefined;
+      const savedSession = shell ? branch.session : session;
+      const savedContext = shell ? branch.contextFile : contextFile;
+      if (branch.program !== program || branch.lastAgent !== lastAgent || savedSession?.id !== branch.session?.id || branch.contextFile !== savedContext) {
+        this.store.putBranch({ ...branch, program, lastAgent, session: savedSession, contextFile: savedContext,
+          sessionUncertain: shell ? branch.sessionUncertain : undefined });
         this.changed();
       }
       return pane;
@@ -513,6 +568,8 @@ export class Engine {
       const existing = this.store.turn(id);
       if (existing) return existing;
       const branch = required(this.store.branch(branchId), "Branch");
+      const archive = () => JSON.stringify({ prompt: capture.prompt, reply: capture.reply, rendered: capture.rendered,
+        incomplete: capture.incomplete === true });
       const previous = capture.previousKey ? this.store.turn(turnId(capture.previousKey)) : undefined;
       if (previous) {
         // A terminal reply can be visible before the provider flushes its log.
@@ -523,6 +580,13 @@ export class Engine {
         const codeUnverified = capture.codeUnverified || previous.codeUnverified;
         const native = !codeUnverified && tree === saved && capture.boundary && await capture.verifyBoundary?.() ? capture.boundary : undefined;
         const revised = { ...previous, native, codeUnverified };
+        if (!capture.incomplete && previous.dialogue) {
+          const temporary = previous.dialogue.path + "." + randomUUID();
+          try {
+            await writeFile(temporary, archive(), { mode: 0o600, flag: "wx" });
+            await rename(temporary, previous.dialogue.path);
+          } finally { await rm(temporary, { force: true }); }
+        }
         this.store.transaction(() => {
           this.store.putTurn(revised);
           this.store.putBranch({ ...branch, session: capture.session, sessionUncertain: undefined });
@@ -538,7 +602,7 @@ export class Engine {
         ? await git.treeOf(required(this.store.workspace(branch.workspaceId), "Workspace"),
           required(this.store.turn(branch.tipId), "Branch tip").oid)
         : undefined;
-      await writeFile(path, JSON.stringify({ prompt, reply: capture.reply, rendered: capture.rendered }), { mode: 0o600 });
+      await writeFile(path, archive(), { mode: 0o600 });
       try {
         const session = capture.session ?? branch.session;
         const sessionUncertain = !!session && !capture.session && !capture.recovered;
@@ -578,7 +642,8 @@ export class Engine {
       const session = branch.session;
       const inheritedId = session && parent.native ? session.id === parent.native.session.id ? parent.native.id
         : session.inherited?.source === parent.native.id ? session.inherited.local : undefined : undefined;
-      const inherited = session && inheritedId ? { session, id: inheritedId } : undefined;
+      const inherited = session && inheritedId ? { ...(session.id === parent.native?.session.id ? parent.native : undefined),
+        session, id: inheritedId } : undefined;
       let native: NativeBoundary | undefined;
       let codeUnverified = false;
       if (dialogue) {

@@ -52,10 +52,10 @@ function signalGroups(groups: Iterable<number>, signal: NodeJS.Signals): void {
 
 export class Pane {
   readonly info: PaneInfo;
+  readonly exited: Promise<void>;
   private readonly term: Terminal;
   private readonly colors = new PtyColors();
   private readonly pty: IPty;
-  private readonly exited: Promise<void>;
   private pendingBytes = 0;
   private paused = false;
   private idleTimer?: NodeJS.Timeout;
@@ -80,10 +80,15 @@ export class Pane {
     });
     this.term.loadAddon(new Unicode11Addon());
     this.term.unicode.activeVersion = "11";
-    this.pty = spawn(start.executable, start.args, {
-      name: "xterm-256color", cwd: start.cwd, env: start.environment, cols: start.cols, rows: start.rows,
-      encoding: null,
-    });
+    try {
+      this.pty = spawn(start.executable, start.args, {
+        name: "xterm-256color", cwd: start.cwd, env: start.environment, cols: start.cols, rows: start.rows,
+        encoding: null,
+      });
+    } catch (error) {
+      this.term.dispose();
+      throw error;
+    }
 
     for (const final of ["h", "l"]) {
       this.term.parser.registerCsiHandler({ prefix: "?", final }, params => {
@@ -271,6 +276,10 @@ export class Pane {
 
   stop(): Promise<void> {
     return this.stopping ??= this.stopProcess();
+  }
+
+  get stopRequested(): boolean {
+    return this.stopping !== undefined;
   }
 
   private async stopProcess(): Promise<void> {

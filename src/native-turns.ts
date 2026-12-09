@@ -4,7 +4,8 @@ export type NativeEvent =
   | { kind: "prompt"; key: string; text: string; at: number; turnId?: string; session?: NativeSession }
   | { kind: "reply"; text: string }
   | { kind: "gap" }
-  | { kind: "end"; text?: string; at?: number; turnId?: string; boundaryId?: string; session?: NativeSession };
+  | { kind: "end"; text?: string; at?: number; timePrecision?: number; turnId?: string; boundaryId?: string;
+      session?: NativeSession; transcriptDigest?: string };
 
 type Fields = Record<string, unknown>;
 
@@ -30,6 +31,10 @@ function content(value: unknown): string {
 function timestamp(value: unknown): number {
   if (typeof value === "number") return value < 1e11 ? value * 1000 : value;
   return Date.parse(text(value)) || 0;
+}
+
+export function agyStep(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
 function prompt(key: string, value: string, at: number, turnId?: string): NativeEvent[] {
@@ -92,7 +97,13 @@ export function nativeEvents(agent: AgentName, value: unknown, cursor: number, c
   if (row.type === "PLANNER_RESPONSE" && (!row.status || row.status === "DONE")) {
     const value = text(row.content);
     const hasTools = Array.isArray(row.tool_calls) && row.tool_calls.length > 0;
-    return reply(value, !!value.trim() && !hasTools);
+    const events = reply(value);
+    if (value.trim() && !hasTools) {
+      const step = agyStep(row.step_index);
+      const timePrecision = typeof row.created_at === "string" && /:\d\dZ$/.test(row.created_at) ? 1000 : 1;
+      events.push({ kind: "end", at: timestamp(row.created_at), timePrecision, boundaryId: step === undefined ? undefined : String(step) });
+    }
+    return events;
   }
   if (["FINISH", "TURN_END", "ERROR"].includes(text(row.type))) return [{ kind: "end" }];
   return [];

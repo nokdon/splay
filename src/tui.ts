@@ -11,7 +11,7 @@ import type { RenderLine } from "./page-worker";
 import { TerminalScreen } from "./terminal";
 import { palette, rgbSgr } from "./theme";
 import { cellWidth, ellipsis, safeText } from "./text";
-import { errorMessage, type ApplyPreview, type Branch, type CellRun, type DiffStat, type PaneFrame, type PaneInfo,
+import { errorMessage, type AgentName, type ApplyPreview, type Branch, type CellRun, type DiffStat, type PaneFrame, type PaneInfo,
   type PaneMouse, type PaneProgram, type PaneSize, type Snapshot, type Turn, type ViewState, type Workspace } from "./types";
 import type { Client } from "./wire";
 
@@ -26,6 +26,7 @@ const panelBg = rgbSgr(48, palette.raised);
 const warmBg = rgbSgr(48, palette.selection);
 const hair = rgbSgr(38, palette.hairline);
 const connectorFg = rgbSgr(38, palette.connector);
+const programNames: Record<PaneProgram, string> = { codex: "Codex", claude: "Claude Code", agy: "Antigravity", shell: "Shell" };
 const addedBg = rgbSgr(48, palette.added);
 const removedBg = rgbSgr(48, palette.removed);
 const selected = warmFg + ";" + warmBg + ";1";
@@ -740,7 +741,13 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     const origin = activeBranch?.fromBranchId && (!parent || parent.tipId !== activeBranch.forkTurnId)
       ? nav.checkpoint(activeBranch.forkTurnId) : undefined;
     const originHint = origin ? ` from ${origin.oid.slice(0, 6)}  ` : "";
-    out.push(...fit(originHint && originHint.length <= gap ? [[originHint, originHint.length, barStyle]] : [], gap, barStyle), ...badge);
+    const pane = branchId ? infos.get(branchId) : undefined;
+    const agent = activeBranch && pane?.program === "shell" && !drawer && !history && previousAgent(activeBranch);
+    const shellHint = agent ? pane?.previousExitCode
+      ? ` ${programNames[agent]} exited (${pane.previousExitCode}) · Ctrl+B ` : ` Ctrl+B to reopen ${programNames[agent]} ` : "";
+    const hint = shellHint && shellHint.length <= gap ? shellHint : originHint;
+    if (hint && hint === shellHint) addHit(left + expandWidth + x, 0, hint.length, actionMenu);
+    out.push(...fit(hint && hint.length <= gap ? [[hint, hint.length, barStyle]] : [], gap, barStyle), ...badge);
     addHit(left + width - badgeWidth, 0, badgeWidth, toggleDrawer);
     return out;
   }
@@ -1012,7 +1019,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       if (!branch) addHit(left, 1, paneWidth, attachRepo);
     }
     if (!drawer && !history && body.length && (brief || info?.activity === "exited")) {
-      const text = brief || `${info?.program} exited (${info?.exitCode ?? 0})  ·  Ctrl+B to reopen`;
+      const text = brief || `${info?.exitError ?? `${info?.program} exited (${info?.exitCode ?? 0})`}  ·  Enter to reopen`;
       body[body.length - 1] = fit([cells(" " + ellipsis(text, paneWidth - 1), layout.barStyle)], paneWidth, layout.barStyle);
     }
     const bodyHits = hit;
@@ -1051,8 +1058,13 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     if (overlay?.kind === "menu" && overlay.title === "Command Palette") { setOverlay(); return; }
     const workspace = nav.hasSpace ? nav.workspace : undefined;
     const branch = workspace ? nav.branch : undefined;
+    const pane = branch ? infos.get(branch.id) : undefined;
+    const reopen = branch && (!pane || pane.program === "shell" || pane.activity === "exited") ? reopenAgent(branch) : undefined;
     const categories: [string, Choice[]][] = [
       ["◇  Branches (X)", branch ? [
+        ...(reopen ? [reopen] : []),
+        ...(!pane || pane.activity === "exited"
+          ? [{ label: "Open a shell", run: () => startProgram(branch.id, "shell", false) }] : []),
         { label: history ? "Fork here" : "Fork worktree", detail: history ? `Z${nav.turn.depth}` : undefined, run: () => chooseProgram("fork") },
         { label: "Parallel Agent Race", run: chooseRace },
         { label: "New agent tab", run: () => chooseProgram("new") },
@@ -1301,6 +1313,37 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     return client.call("agents", null).then(names => [...names, "shell"]);
   }
 
+  function previousAgent(branch: Branch): AgentName | undefined {
+    const program = infos.get(branch.id)?.program ?? branch.program;
+    return branch.session?.agent ?? branch.lastAgent ?? (program === "shell" ? undefined : program);
+  }
+
+  function reopenAgent(branch: Branch): Choice | undefined {
+    const agent = previousAgent(branch);
+    if (!agent) return;
+    const resume = branch.session?.agent === agent && !branch.sessionUncertain;
+    const withContext = agent === "claude" && !!branch.contextFile && !branch.session;
+    return { label: resume ? `Resume ${programNames[agent]}` : `Reopen ${programNames[agent]}`,
+      detail: resume ? "Saved conversation" : withContext ? "Transferred context" : "New conversation",
+      run: () => startProgram(branch.id, agent, !resume && !withContext) };
+  }
+
+  function startProgram(branchId: string, program: PaneProgram, fresh: boolean): void {
+    const info = infos.get(branchId);
+    const replace = !!info && info.activity !== "exited";
+    const launch = () => command(async () => {
+      const started = openPane(branchId, program, undefined, replace, fresh);
+      if (nav.hasSpace && nav.branch.id === branchId) setOverlay();
+      await started;
+      if (nav.hasSpace && nav.branch.id === branchId) returnLive();
+    });
+    if (replace) showChoices(`Switch to ${programNames[program]}?`, [
+      { label: "Keep current terminal", run: () => setOverlay() },
+      { label: `Switch to ${programNames[program]}`, run: launch },
+    ], { hint: "Ends the current terminal session on this branch" });
+    else launch();
+  }
+
   function forkPoint(live: boolean): { branchId: string; turnId: string; live: boolean } {
     return { branchId: nav.branch.id, turnId: nav.turn.id,
       live: !!nav.branch.path && (live || (!history && !drawer)) };
@@ -1313,29 +1356,15 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   function chooseProgram(mode: "fork" | "new" | "restart" | "switch", name?: string,
     point = forkPoint(mode === "new")): void {
     const branch = nav.branch;
-    const names: Record<PaneProgram, string> = { codex: "Codex", claude: "Claude Code", agy: "Antigravity", shell: "Shell" };
     command(async () => {
       const available = await programs();
-      const freshLabel = (program: PaneProgram) => program === "shell" ? "Open a shell" : `New ${names[program]} session`;
+      const freshLabel = (program: PaneProgram) => program === "shell" ? "Open a shell" : `New ${programNames[program]} session`;
       if (mode === "restart" || mode === "switch") {
-        const start = (program: PaneProgram, fresh: boolean) => {
-          const info = infos.get(point.branchId);
-          const replace = !!info && info.activity !== "exited";
-          const launch = () => command(async () => {
-            await openPane(point.branchId, program, undefined, replace, fresh);
-            if (nav.hasSpace && nav.branch.id === point.branchId) returnLive();
-          });
-          if (replace) showChoices(`Switch to ${names[program]}?`, [
-            { label: "Keep current agent", run: () => setOverlay() },
-            { label: `Switch to ${names[program]}`, run: launch },
-          ], { hint: "Ends the current terminal session on this branch" });
-          else launch();
-        };
         const saved = branch.session?.agent;
         showChoices(mode === "switch" ? "Switch branch agent" : "Open Program Here", [
-          ...(mode === "restart" && saved && available.includes(saved)
-            ? [{ label: `Resume ${names[saved]}`, run: () => start(saved, false) }] : []),
-          ...available.map(program => ({ label: freshLabel(program), run: () => start(program, true) })),
+          ...(saved && !branch.sessionUncertain && available.includes(saved) && (mode === "restart" || infos.get(branch.id)?.program === "shell")
+            ? [{ label: `Resume ${programNames[saved]}`, run: () => startProgram(point.branchId, saved, false) }] : []),
+          ...available.map(program => ({ label: freshLabel(program), run: () => startProgram(point.branchId, program, true) })),
         ]);
         return;
       }
@@ -1343,16 +1372,26 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       const checkpoint = point.live ? await client.call("capture", { branchId: point.branchId }) : nav.checkpoint(point.turnId);
       if (!checkpoint) throw new Error("The selected checkpoint is unavailable");
       if (checkpoint.codeUnverified) throw new Error("This reply has no verified code checkpoint. Select another turn to fork.");
-      const capability = mode === "fork" ? await client.call("forkCapability", { turnId: checkpoint.id }) : undefined;
-      const fork = (program: PaneProgram, native: boolean) => command(async () => {
-        const created = await client.call(native ? "forkNative" : "fork", { branchId: point.branchId, turnId: checkpoint.id, name });
+      const selection = { branchId: point.branchId, turnId: checkpoint.id, name };
+      const capability = mode === "fork" ? await client.call("forkCapability", selection) : undefined;
+      const hasContext = mode === "fork" && (checkpoint.dialogue || checkpoint.agent ||
+        nav.trail().some(turn => turn.depth <= checkpoint.depth && (turn.dialogue || turn.agent)));
+      const fork = (program: PaneProgram, choice: "native" | "context" | "fresh") => command(async () => {
+        const created = choice === "context" && program !== "shell"
+          ? await client.call("forkWithContext", { ...selection, agent: program })
+          : await client.call(choice === "native" ? "forkNative" : "fork", selection);
         try { await openPane(created.id, program); }
         finally { await showBranch(created.id); }
       });
-      const agent = capability?.agent;
+      const agent = capability?.agent && available.includes(capability.agent) ? capability.agent : undefined;
       showChoices(mode === "new" ? "Start a new tab" : `Start a fork at Z${checkpoint.depth}`, [
-        ...(agent ? [{ label: `Continue with ${names[agent]}`, detail: "Native conversation", run: () => fork(agent, true) }] : []),
-        ...available.map(program => ({ label: freshLabel(program), detail: "Code only", run: () => fork(program, false) })),
+        ...(agent ? [{ label: `Continue with ${programNames[agent]}`, group: "Continue conversation",
+          detail: agent === "agy" ? "Native · latest turn" : "Native fork", run: () => fork(agent, "native") }] : []),
+        ...(hasContext ? available.filter(program => program !== "shell").map(program => ({
+          label: `${programNames[program]} with context`, group: "Fork with context", detail: "Recorded text · uses tokens",
+          run: () => fork(program, "context"),
+        })) : []),
+        ...available.map(program => ({ label: freshLabel(program), group: "New session", detail: "Code only", run: () => fork(program, "fresh") })),
         ...(mode === "fork" && !name ? [{ label: "Name the worktree…", run: () => showField("Worktree name", "Enter continue  ·  Esc cancel",
           value => { if (value) chooseProgram(mode, value, { ...point, live: false, turnId: checkpoint.id }); }) }] : []),
       ], { hint: capability?.reason });
@@ -1603,7 +1642,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
         queued.keys.push({ data, paste });
         queued.size += data.length;
       }
-    } else if (infos.get(id)?.activity === "exited" && data === "\r") chooseProgram("restart");
+    } else if ((infos.get(id)?.activity === "exited" || (!infos.has(id) && failed.has(id))) && data === "\r") chooseProgram("restart");
     else sendInput(id, data, paste);
   }
 

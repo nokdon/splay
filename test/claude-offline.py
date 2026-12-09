@@ -2,6 +2,7 @@
 """Exercise the installed Claude TUI against a disposable local Messages API."""
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import argparse
 import json
 import os
 from pathlib import Path
@@ -34,7 +35,7 @@ class Messages(BaseHTTPRequestHandler):
         messages = body["messages"]
         last = json.dumps(messages[-1])
         marker = re.search(r"RECORDED-(EARLY|LATER)", last)
-        context = json.dumps(messages)
+        context = json.dumps({"messages": messages, "system": body.get("system")})
         if marker:
             answer = marker[0]
         else:
@@ -58,6 +59,11 @@ class Messages(BaseHTTPRequestHandler):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--context", choices=("codex", "agy", "claude"), nargs=2)
+    args = parser.parse_args()
+    if args.context and "claude" not in args.context:
+        parser.error("The local Anthropic endpoint requires Claude Code on one side of the transfer")
     with (tempfile.TemporaryDirectory(prefix=".splay-test-", dir=ROOT) as folder,
           tempfile.TemporaryDirectory(prefix="splay-claude-offline-") as state,
           ThreadingHTTPServer(("127.0.0.1", 0), Messages) as server):
@@ -76,7 +82,8 @@ def main():
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            PTY["live_fork"](env, folder, "claude", lambda: Messages.calls)
+            source, target = args.context or ("claude", None)
+            PTY["live_fork"](env, folder, source, lambda: Messages.calls, context_target=target)
         finally:
             if Path(env["SPLAY_SOCKET"]).exists():
                 PTY["rpc"](env, "shutdown")

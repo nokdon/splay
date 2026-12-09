@@ -7,6 +7,7 @@ export interface JournalEntry {
   repo: Repository;
   path?: string;
   ref?: string;
+  contextFile?: string;
   branchId?: string;
   workspaceId?: string;
   pruneTree?: string;

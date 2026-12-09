@@ -5,6 +5,7 @@ const { tmpdir } = require("node:os");
 const { dirname, join } = require("node:path");
 const { test } = require("node:test");
 const { checkClaudeResume, nativeFork, sessionFile } = require("../dist/agents/native-fork");
+const { checkpointContext, quotedContext } = require("../dist/agents/recorded-context");
 const { NativeTurnWatch, PaneHistory } = require("../dist/pane-history");
 
 test("the official Claude SDK forks a long native session including its tool history", async t => {
@@ -55,13 +56,35 @@ test("the official Claude SDK forks a long native session including its tool his
   assert.equal(await readFile(path, "utf8"), source);
   await assert.rejects(nativeFork({ session, id: randomUUID() }, child, client), /Claude could not fork this message/);
   await assert.rejects(nativeFork({ session, id: "invalid" }, child, client), /invalid native session or turn ID/);
-  await assert.rejects(nativeFork({ session: { ...session, agent: "agy" }, id: cut }, child, client), /cannot fork at a historical turn/);
+  await assert.rejects(nativeFork({ session: { ...session, agent: "agy" }, id: cut }, child, client), /invalid native session or turn ID/);
   const outside = join(root, "outside.jsonl");
   await writeFile(outside, "fixture");
   const alias = join(dirname(path), randomUUID() + ".jsonl");
   await symlink(outside, alias);
   await assert.rejects(sessionFile({ ...session, path: alias }), /outside its provider/);
   await assert.rejects(sessionFile({ ...session, id: randomUUID() }), /does not match the recorded session ID/);
+});
+
+test("context transfer reads complete recorded Q&A through its selected checkpoint", async t => {
+  const root = await mkdtemp(join(tmpdir(), "splay-context-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const base = { id: "root", workspaceId: "space", parentId: null, depth: 0 };
+  const long = "Long earlier answer. ".repeat(9000);
+  const first = { ...base, id: "first", depth: 1, parentId: base.id, dialogue: { path: join(root, "first.json") } };
+  const later = { ...base, id: "later", depth: 2, parentId: first.id, dialogue: { path: join(root, "later.json") } };
+  await writeFile(first.dialogue.path, JSON.stringify({ prompt: "EARLY", reply: long }));
+  await writeFile(later.dialogue.path, JSON.stringify({ prompt: "LATER", reply: "Future answer" }));
+  const byId = new Map([base, first, later].map(turn => [turn.id, turn]));
+  const saved = await checkpointContext(first, id => byId.get(id));
+  assert.deepEqual(saved, [{ depth: 1, prompt: "EARLY", reply: long }]);
+  assert.ok(quotedContext(saved).includes(long));
+  assert.doesNotMatch(quotedContext(saved), /LATER/);
+  await writeFile(first.dialogue.path, JSON.stringify({ prompt: "EARLY", reply: "Short preview", incomplete: true }));
+  await assert.rejects(checkpointContext(later, id => byId.get(id)), /Z1.*reply is incomplete/);
+  await rm(first.dialogue.path);
+  await assert.rejects(checkpointContext(later, id => byId.get(id)), /Z1.*archive is unavailable/);
+  const legacy = { ...first, dialogue: undefined, agent: { prompt: "EARLY", reply: "Preview only", outcome: "completed" } };
+  await assert.rejects(checkpointContext(legacy, id => byId.get(id)), /Z1.*full recorded prompt or reply is missing/);
 });
 
 test("native cutoff evidence survives a quiet checkpoint and fails closed on a later prompt", async () => {
@@ -86,6 +109,30 @@ test("native cutoff evidence survives a quiet checkpoint and fails closed on a l
   history.native([{ kind: "end", text: "later answer", at, turnId: second, boundaryId: second, session }]);
   assert.equal(saved[1].boundary.id, second);
   assert.equal(saved[1].reply, "later answer");
+  history.close();
+});
+
+test("Antigravity's rounded timestamp allows its own submission and rejects a second one", t => {
+  const at = 1765272000000;
+  let now = at + 400;
+  t.mock.method(Date, "now", () => now);
+  const session = { agent: "agy", id: randomUUID() };
+  const saved = [];
+  const history = new PaneHistory("agy", () => {}, turn => saved.push(turn), async () => true);
+  const respond = (key, second) => history.native([
+    { kind: "prompt", key, text: key, at: second, session },
+    { kind: "end", text: "answer", at: second, timePrecision: 1000, boundaryId: key, transcriptDigest: "digest", session },
+  ]);
+  history.submit();
+  respond("1", at);
+  assert.equal(saved[0].boundary.transcriptDigest, "digest");
+  now += 1000;
+  history.submit();
+  now += 250;
+  history.submit();
+  respond("3", at + 1000);
+  assert.equal(saved[1].codeUnverified, true);
+  assert.equal(saved[1].boundary, undefined);
   history.close();
 });
 

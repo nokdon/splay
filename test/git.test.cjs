@@ -110,14 +110,16 @@ test("captures the dirty checkout without changing its HEAD or index, and forks 
   }
 });
 
-test("an unsupported provider fork rolls back its worktree and leaves the source in place", async t => {
+test("an unsupported historical Antigravity fork leaves its source worktree in place", async t => {
   const { repo, engine } = await fresh(t);
   const workspace = await engine.attach(repo);
   const original = engine.store.branch(workspace.mainBranchId);
-  const tip = engine.store.turn(original.tipId);
-  engine.store.putTurn({ ...tip, native: { id: randomUUID(), session: { agent: "agy", id: randomUUID(), cwd: original.path } } });
+  const current = engine.store.turn(original.tipId);
+  engine.store.putTurn({ ...current, native: { id: "1", session: { agent: "agy", id: randomUUID(), cwd: original.path } } });
+  await engine.checkpoint(original.id, "A later checkpoint");
   const before = git(repo, "worktree", "list", "--porcelain");
-  await assert.rejects(engine.fork(tip.id, original.id, undefined, { cwd: repo, path: process.env.PATH }), /cannot fork at a historical turn/);
+  await assert.rejects(engine.fork(current.id, original.id, undefined,
+    { kind: "native", client: { cwd: repo, path: process.env.PATH } }), /no historical cutoff/);
   assert.equal(git(repo, "worktree", "list", "--porcelain"), before);
   assert.equal(engine.snapshot().branches.length, 1);
   assert.deepEqual(engine.store.journalEntries(), []);

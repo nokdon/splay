@@ -48,6 +48,8 @@ export interface PaneInfo {
   program: PaneProgram;
   activity: "working" | "idle" | "attention" | "exited";
   exitCode?: number;
+  previousExitCode?: number;
+  exitError?: string;
   resumed?: boolean;
 }
 
@@ -84,12 +86,14 @@ export interface NativeSession {
   home: string;
   path: string;
   version?: string;
+  contextFile?: string;
   inherited?: { source: string; local: string };
 }
 
 export interface NativeBoundary {
   session: NativeSession;
   id: string;
+  transcriptDigest?: string;
 }
 
 export interface AgentSession {
@@ -153,6 +157,8 @@ export interface Branch {
   status: BranchStatus;
   live?: LiveTurn;
   program?: PaneProgram;
+  lastAgent?: AgentName;
+  contextFile?: string;
   session?: NativeSession;
   sessionUncertain?: boolean;
   changes?: DiffStat;
@@ -249,7 +255,8 @@ export interface RequestMap {
   snapshotIfChanged: { params: { revision: number }; result: Snapshot | null };
   fork: { params: { turnId: string; branchId: string; name?: string }; result: Branch };
   forkNative: { params: { turnId: string; branchId: string; name?: string }; result: Branch };
-  forkCapability: { params: { turnId: string }; result: { agent?: AgentName; reason?: string } };
+  forkWithContext: { params: { turnId: string; branchId: string; agent: AgentName; name?: string }; result: Branch };
+  forkCapability: { params: { turnId: string; branchId?: string }; result: { agent?: AgentName; reason?: string } };
   rename: { params: { branchId: string; name: string }; result: Branch };
   renameSpace: { params: { workspaceId: string; name: string }; result: Workspace };
   deleteSpace: { params: { workspaceId: string }; result: null };
