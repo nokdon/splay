@@ -4,7 +4,8 @@ import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
-import { currentAgentEnvironment, readAgentEnvironment } from "./agents/config";
+import { agentNames, currentAgentEnvironment, readAgentEnvironment } from "./agents/config";
+import { Notifications } from "./notifications";
 import { buildId, upgradeMessage, wireVersion } from "./protocol";
 import { errorMessage, type ViewState, type AgentName, type AgentEnvironment, type PanePresentation } from "./types";
 import { readTerminalColors } from "./theme";
@@ -106,14 +107,21 @@ async function serve(paths: Runtime): Promise<void> {
   const compatible = new WeakSet<Socket>();
   const agentEnvironments = new WeakMap<Socket, AgentEnvironment>();
   const views = new WeakMap<Socket, ViewState>();
+  const notifications = new Notifications(notification => {
+    for (const client of clients) if (compatible.has(client)) sendFrame(client, { notification });
+  });
+  await notifications.load();
   const { Engine: LocalEngine } = await import("./engine.js");
   const engine: Engine = new LocalEngine(paths.state, revision => {
     for (const client of clients) sendFrame(client, { revision });
-  }, true);
+  }, true, (id, notice) => {
+    if (notice) notifications.report(id, notice);
+    else notifications.acknowledge(id, "request");
+  });
   const { Panes, readPaneStart } = await import("./panes.js");
   const panes = new Panes(engine, paneInfo => {
     for (const client of clients) sendFrame(client, { paneInfo });
-  });
+  }, notifications, paths.socket);
   let finish!: () => void;
   const closed = new Promise<void>(resolve => { finish = resolve; });
   let closing = false;
@@ -121,6 +129,7 @@ async function serve(paths: Runtime): Promise<void> {
     if (closing) return;
     closing = true;
     server.close();
+    notifications.close();
     try {
       await panes.close();
       await engine.close();
@@ -261,8 +270,29 @@ async function serve(paths: Runtime): Promise<void> {
             agentEnvironments.get(socket) ?? currentAgentEnvironment(), parameters.replace === true);
           break;
         case "paneFocus":
-          panes.focus(socket, call.params === null ? null : { branchId: text(parameters.branchId), ...dimensions(parameters) });
+          panes.focus(socket, call.params === null ? null : { branchId: text(parameters.branchId),
+            watching: parameters.watching !== false, ...dimensions(parameters) });
           break;
+        case "paneAttention":
+          panes.attention(text(parameters.branchId), text(parameters.token), text(parameters.sessionId));
+          break;
+        case "notifications":
+          result = { enabled: notifications.enabled, branches: notifications.list() };
+          break;
+        case "toggleNotifications":
+          if (!compatible.has(socket)) throw new Error("Connect with the current Splay client to configure notifications");
+          result = await notifications.toggle();
+          for (const client of clients) if (compatible.has(client)) sendFrame(client, { notificationSounds: result });
+          break;
+        case "previewNotification": {
+          if (!compatible.has(socket)) throw new Error("Connect with the current Splay client to preview notifications");
+          const { kind } = parameters;
+          const agent = agentNames.find(name => name === parameters.agent);
+          if (kind !== "done" && kind !== "request") throw new Error("Unknown notification sound");
+          await notifications.preview(kind, agent);
+          result = kind === "done" ? "Played completion sound" : "Played attention sound";
+          break;
+        }
         case "paneInput": {
           const { data } = parameters;
           if (typeof data !== "string" || data.length > 128 * 1024) throw new Error("Invalid terminal input");

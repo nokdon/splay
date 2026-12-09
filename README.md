@@ -79,6 +79,41 @@ Context forks submit no setup request. The recorded text uses the receiving mode
 - **Leave and return:** Detach to keep native agents running. When an agent exits, its worktree drops to your shell. Choose **Ctrl+B → Resume** to reopen its saved conversation.
 - **Start a new task:** Use **Ctrl+B → New chat / task in repo** for an independent space, or **Attach another repo**.
 
+## Agent sounds
+
+Splay chimes when an agent finishes in another branch or space, while you read history, or when your terminal loses focus. A request alert also plays in the live pane. The sidebar and branch tabs show `✓` for a completion you haven't seen and `!` for a request. Return to the live pane to acknowledge a completion, or respond to the agent to clear a request. Your view stays where you left it.
+
+Use **Ctrl+B → Toggle notification sounds**, **Preview completion sound**, or **Preview attention sound**. Sounds are on by default. In tmux, set `focus-events on` so Splay can tell when you leave the terminal. Background branches and spaces can still notify in terminals without focus reporting.
+
+Splay uses native completed-turn records from Codex, Claude Code, and Antigravity. Codex reports approvals and supported questions through its terminal notifications. Claude Code reports permission and form prompts through a session-scoped notification hook when workspace policy permits hooks. These alerts can arrive after Claude Code's own notification delay. Antigravity reports tool confirmations, including questions issued as tools, through its terminal notifications. The Antigravity ACP adapter also reports its permission requests. Audible alerts depend on the events the installed CLI exposes. Terminal inactivity and a generic bell do not trigger sounds.
+
+macOS uses `afplay`. Linux tries `pw-play`, `paplay`, `ffplay`, `mpg123`, then `mpv`. Playback uses the daemon's local audio session, even while the client is detached. The indicators remain available when audio is muted or no player is installed.
+
+<details>
+<summary>Custom sounds and per-agent settings</summary>
+
+Add `notifications` to `~/.config/splay/config.json` or `$XDG_CONFIG_HOME/splay/config.json`. Paths can be absolute, start with `~/`, or be relative to the config file. Agent keys are `codex`, `claude`, and `agy`.
+
+```json
+{
+  "notifications": {
+    "enabled": true,
+    "donePath": "sounds/done.mp3",
+    "requestPath": "sounds/request.mp3",
+    "agents": {
+      "claude": { "enabled": false },
+      "agy": { "requestPath": "sounds/agy-request.mp3" }
+    }
+  }
+}
+```
+
+The daemon reads custom paths when it starts. The palette toggle applies immediately and saves the preference. Set `SPLAY_NO_SOUND=1` in the daemon's environment to mute playback, including previews, during automated tests.
+
+</details>
+
+The bundled chimes come from Herdr and retain their Apache 2.0 license. [Sound attribution](assets/sounds/NOTICE.md)
+
 ## Keys
 
 | Key | Action |
@@ -94,6 +129,8 @@ Context forks submit no setup request. The recorded text uses the receiving mode
 | Esc | Return to the live agent |
 
 Scroll over the worktree list to browse it while the active branch stays open. Click a sidebar row or tab to switch. Right-click for space and branch actions. The sidebar's **? help** lists the rest of the keys.
+
+In Tilix, open **Preferences → Shortcuts** if W-axis keys scroll the terminal or select a Tilix pane. Disable or reassign **Scroll up** and **Scroll down** to let Splay receive Ctrl+Shift+↑ / ↓. To select a space directly with Alt+1…9, clear the matching numbered terminal shortcuts. You can also use Ctrl+B → **Switch space** with the Tilix bindings in place. [Tilix default shortcuts](https://github.com/gnunn1/tilix/blob/master/data/gsettings/com.gexperts.Tilix.gschema.xml)
 
 On macOS, use Option+arrows. In Ghostty set `macos-option-as-alt = left`. In iTerm2 set the Left Option Key to **+Esc** under **Profiles → Keys**. Ctrl+arrows also work when the desktop delivers them. [Ghostty settings](https://ghostty.org/docs/config/reference#macos-option-as-alt) · [iTerm2 keys](https://iterm2.com/documentation-preferences-profiles-keys.html)
 

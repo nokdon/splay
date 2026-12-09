@@ -14,7 +14,7 @@ import { carryOver, makeAgentFiles, Transcript } from "./agents/transcript";
 import { Store, type JournalEntry } from "./store";
 import { WorktreeWatch } from "./worktree-watch";
 import type { DialogueCapture } from "./pane-history";
-import type { AgentEnvironment, AgentName, AgentSession, AgentTurn, ApplyPreview, ApplyResult, Approval, Branch, ContextReview, ExportResult, LiveTurn, NativeBoundary, NativeSession, PaneProgram, PatchSource, PrunePreview, PruneResult, RaceEntry, Repository, Snapshot, SnapshotUpdate, Turn, ViewState, Workspace } from "./types";
+import type { AgentEnvironment, AgentName, AgentNotice, AgentSession, AgentTurn, ApplyPreview, ApplyResult, Approval, Branch, ContextReview, ExportResult, LiveTurn, NativeBoundary, NativeSession, PaneProgram, PatchSource, PrunePreview, PruneResult, RaceEntry, Repository, Snapshot, SnapshotUpdate, Turn, ViewState, Workspace } from "./types";
 import { errorMessage } from "./types";
 
 interface Run {
@@ -96,7 +96,8 @@ export class Engine {
   private readonly recentChanges: { branchId: string; appendedTurnId?: string }[] = [];
   private closing = false;
 
-  constructor(state: string, private readonly onChange: (revision: number) => void = () => {}, watchWorktrees = false) {
+  constructor(state: string, private readonly onChange: (revision: number) => void = () => {}, watchWorktrees = false,
+    private readonly onNotice?: (branchId: string, notice: AgentNotice | null) => void) {
     this.store = new Store(join(state, "splay.sqlite"));
     this.scratch = join(state, "scratch");
     this.patches = join(state, "patches");
@@ -849,6 +850,9 @@ export class Engine {
       if (outcome === "completed" && result.sessionId) {
         metadata.session = { agent, transport: result.transport, id: result.sessionId, cwd: request.cwd };
       }
+      if (outcome === "completed" && metadata.reply.trim() && !this.closing) {
+        this.onNotice?.(branchId, { agent, kind: "done", sessionId: result.sessionId ?? metadata.runId, turnId: metadata.runId });
+      } else this.onNotice?.(branchId, null);
       try {
         const label = prompt.trim().replace(/\s+/g, " ").slice(0, 72);
         await this.recordCheckpoint(branch, label, { agent: { metadata, logPath: files.trace } });
@@ -876,6 +880,8 @@ export class Engine {
     const approval = job.permissions.values().next().value?.request;
     if (!branch.live) return;
     this.store.putBranch({ ...branch, live: { ...branch.live, approval }, status: approval ? "approval" : "running" });
+    this.onNotice?.(branchId, approval ? { agent: branch.live.agent, kind: "request", sessionId: branch.live.id,
+      turnId: branch.live.id, requestId: approval.id } : null);
     this.changed(branch.id);
   }
 

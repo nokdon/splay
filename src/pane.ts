@@ -28,6 +28,7 @@ interface Launch extends PanePresentation {
   args: string[];
   environment: NodeJS.ProcessEnv;
   cwd: string;
+  noticeToken?: string;
 }
 
 async function processTable(): Promise<{ pid: number; group: number; session: string; tty: string }[]> {
@@ -120,7 +121,17 @@ export class Pane {
     this.history?.setScreen(() => this.historyLines(true));
 
     this.term.onData(data => this.pty.write(data));
-    this.term.onBell(() => this.activity("attention"));
+    // Both CLIs emit native OSC 9 alerts. Agy also rings for completed turns.
+    if (history && (program === "agy" || program === "codex")) {
+      this.term.parser.registerOscHandler(9, message => {
+        if (program === "codex" || message === "Antigravity CLI needs tool confirmation") {
+          history.request(message.slice(0, 512));
+        }
+        return true;
+      });
+    }
+    if (program !== "agy") this.term.onBell(() => this.activity("attention"));
+    this.noticeToken = start.noticeToken;
     this.pty.onData(data => this.output(data));
     this.exited = new Promise(resolve => {
       this.pty.onExit(({ exitCode }) => {
@@ -142,6 +153,19 @@ export class Pane {
     if (this.info.activity === state) return;
     this.info.activity = state;
     this.status();
+  }
+
+  private readonly noticeToken?: string;
+
+  relayAttention(token: string, sessionId: string): void {
+    if (token === this.noticeToken && this.info.activity !== "exited" && !this.stopRequested) {
+      this.history?.request("claude-notification", sessionId);
+    }
+  }
+
+  get atBottom(): boolean {
+    const { viewportY, baseY } = this.term.buffer.active;
+    return this.info.activity !== "exited" && viewportY === baseY;
   }
 
   private update(): void {

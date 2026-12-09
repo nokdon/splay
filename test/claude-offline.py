@@ -84,7 +84,7 @@ def main():
         env = dict(os.environ, SPLAY_STATE_DIR=state, SPLAY_SOCKET=str(Path(state, "splay.sock")),
                    XDG_CONFIG_HOME=str(Path(state, "config")), TERM="xterm-256color", CLAUDE_CONFIG_DIR=str(config),
                    ANTHROPIC_BASE_URL=f"http://127.0.0.1:{server.server_port}", ANTHROPIC_API_KEY=api_key,
-                   CLAUDE_CODE_DISABLE_AUTO_MEMORY="1", DISABLE_TELEMETRY="1", DISABLE_AUTOUPDATER="1")
+                   CLAUDE_CODE_DISABLE_AUTO_MEMORY="1", DISABLE_TELEMETRY="1", DISABLE_AUTOUPDATER="1", SPLAY_NO_SOUND="1")
         for key in ("TMUX", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"):
             env.pop(key, None)
         thread = threading.Thread(target=server.serve_forever, daemon=True)

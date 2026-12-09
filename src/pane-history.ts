@@ -5,7 +5,7 @@ import { paneStyle, sliceCells } from "./cells";
 import { cellWidth } from "./text";
 import type { NativeWatch } from "./native-turn-worker";
 import type { NativeEvent } from "./native-turns";
-import type { AgentName, CellRun, DialogueSource, DialogueStatus, NativeBoundary, NativeSession, StyledLine } from "./types";
+import type { AgentName, AgentNotice, CellRun, DialogueSource, DialogueStatus, NativeBoundary, NativeSession, StyledLine } from "./types";
 
 export interface DialogueCapture {
   agent: AgentName;
@@ -88,6 +88,7 @@ interface Draft {
   rendered?: StyledLine[];
   recovered?: boolean;
   previousKey?: string;
+  notify?: boolean;
 }
 
 const promptGlyph = /^\s*[›❯»>][ \t]*(.*)$/u;
@@ -121,6 +122,9 @@ export class PaneHistory {
   private generation = 0;
   private lastSubmit = 0;
   private previousSubmit = 0;
+  private firstSubmit = 0;
+  private awaitingPrompt = false;
+  private pendingRequest?: { id: string; sessionId?: string; at: number };
   private screen?: () => TerminalLine[];
 
   constructor(
@@ -131,8 +135,14 @@ export class PaneHistory {
     initial?: string,
     private readonly recover = false,
     private readonly onPrompt?: (prompt: string) => void,
+    private readonly onNotice?: (notice: AgentNotice) => void,
+    private readonly onRequestEnd?: () => void,
   ) {
-    if (initial) this.expectPrompt();
+    if (initial) {
+      this.firstSubmit = this.since;
+      this.awaitingPrompt = true;
+      this.expectPrompt();
+    }
   }
 
   get observing(): boolean {
@@ -147,7 +157,19 @@ export class PaneHistory {
     this.generation++;
     this.previousSubmit = this.lastSubmit;
     this.lastSubmit = Date.now();
+    this.firstSubmit ||= this.lastSubmit;
+    this.awaitingPrompt = true;
     this.expectPrompt();
+  }
+
+  request(id: string, sessionId?: string): void {
+    if (!this.firstSubmit || this.finished) return;
+    const draft = this.draft ?? this.unfinished;
+    if (draft?.notify && draft.session && (!sessionId || draft.session.id === sessionId)) {
+      this.onNotice?.({ agent: this.agent, kind: "request", sessionId: draft.session.id, turnId: draft.turnId ?? draft.key, requestId: id });
+    } else if (this.awaitingPrompt) {
+      this.pendingRequest = { id, sessionId, at: Date.now() };
+    }
   }
 
   private expectPrompt(): void {
@@ -221,6 +243,15 @@ export class PaneHistory {
         if (this.draft?.key === event.key) {
           this.draft.session = event.session;
           this.draft.turnId = event.turnId;
+          // Agy rounds prompt timestamps down to the second. Its watcher filters inherited steps.
+          const submittedAt = this.agent === "agy" ? Math.floor(this.firstSubmit / 1000) * 1000 : this.firstSubmit;
+          this.draft.notify = !!(this.firstSubmit && event.session && !recovered && event.at >= submittedAt);
+          if (this.draft.notify) {
+            this.awaitingPrompt = false;
+            const waiting = this.pendingRequest;
+            this.pendingRequest = undefined;
+            if (waiting && event.at <= waiting.at) this.request(waiting.id, waiting.sessionId);
+          }
         }
       } else {
         if (!this.draft && this.unfinished?.key === this.nativeKey) {
@@ -352,6 +383,12 @@ export class PaneHistory {
       at: draft.at, session, boundary, verifyBoundary, previousKey: draft.previousKey, codeUnverified,
       status, source,
       reply: clipped ? reply + "\n\n[Splay display archive incomplete.]" : reply });
+    if (draft.notify && (end || superseded || this.finished)) {
+      this.onRequestEnd?.();
+      if (end?.completedResponse && end.boundaryId && session && end.session?.id === session.id && nativeReply.trim()) {
+        this.onNotice?.({ agent: this.agent, kind: "done", sessionId: session.id, turnId: end.boundaryId });
+      }
+    }
     this.busy(false);
   }
 

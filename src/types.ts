@@ -18,6 +18,20 @@ export type BranchStatus = "done" | "running" | "approval" | "error" | "removed"
 export type AgentName = "claude" | "codex" | "agy";
 export type PaneProgram = AgentName | "shell";
 export type AgentTransport = "jsonl" | "acp";
+export type NotificationKind = "done" | "request";
+
+export interface AgentNotice {
+  agent: AgentName;
+  sessionId: string;
+  turnId: string;
+  kind: NotificationKind;
+  requestId?: string;
+}
+
+export interface BranchNotice {
+  branchId: string;
+  kind: NotificationKind | null;
+}
 
 export interface AgentEnvironment {
   path: string;
@@ -320,9 +334,13 @@ export interface RequestMap {
   fixture: { params: { branchId: string; lines: number; delay: number }; result: null };
   panes: { params: null; result: PaneInfo[] };
   paneOpen: { params: PaneStart & { replace?: boolean }; result: PaneInfo };
-  paneFocus: { params: ({ branchId: string } & PanePresentation) | null; result: null };
+  paneFocus: { params: ({ branchId: string; watching?: boolean } & PanePresentation) | null; result: null };
   paneInput: { params: { branchId: string; data: string; paste?: boolean }; result: null };
   paneMouse: { params: { branchId: string; event: PaneMouse }; result: null };
+  paneAttention: { params: { branchId: string; token: string; sessionId: string }; result: null };
+  notifications: { params: null; result: { enabled: boolean; branches: BranchNotice[] } };
+  toggleNotifications: { params: null; result: boolean };
+  previewNotification: { params: { kind: NotificationKind; agent?: AgentName }; result: string };
   capture: { params: { branchId: string }; result: Turn };
   compareLive: { params: { from: string; to: string }; result: PatchSource };
 }

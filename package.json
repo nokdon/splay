@@ -13,6 +13,7 @@
   },
   "files": [
     "dist/",
+    "assets/sounds/",
     "scripts/fix-darwin-pty.cjs"
   ],
   "scripts": {
