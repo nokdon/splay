@@ -41,6 +41,7 @@ jobs:
           export SPLAY_INSTALL_SOURCE="git+file://$GITHUB_WORKSPACE#$GITHUB_SHA"
           sh ./install.sh
           "$SPLAY_INSTALL_BIN_DIR/splay" --help
+          test "$("$SPLAY_INSTALL_BIN_DIR/splay" --version)" = "splay $(node -p 'require("./package.json").version')"
           printf '%s\n' "$SPLAY_INSTALL_BIN_DIR" >> "$GITHUB_PATH"
           printf 'SPLAY_TEST_CLI=%s/splay\n' "$SPLAY_INSTALL_BIN_DIR" >> "$GITHUB_ENV"
       - run: npm run test:tty

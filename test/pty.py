@@ -66,10 +66,10 @@ class Screen:
                 if i + 1 == len(text):
                     break
                 if text[i + 1] == "]":
-                    end = text.find("\x07", i + 2)
-                    if end == -1:
+                    end = re.search(r"\x07|\x1b\\", text[i + 2:])
+                    if not end:
                         break
-                    i = end + 1
+                    i += 2 + end.end()
                     continue
                 if text[i + 1] == "[":
                     match = CSI.match(text, i)
@@ -129,14 +129,16 @@ class Screen:
 
 
 class Pty:
-    def __init__(self, command, env, support_sync=True, decode_screen=True, track_colors=False):
+    def __init__(self, command, env, support_sync=True, decode_screen=True, track_colors=False,
+                 colors=None, cols=COLS, rows=ROWS):
         self.master, self.slave = os.openpty()
-        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         self.original = termios.tcgetattr(self.slave)
         self.support_sync = support_sync
         self.decode_screen = decode_screen
         self.replied = False
-        self.screen = Screen(track_colors=track_colors)
+        self.screen = Screen(cols, rows, track_colors=track_colors)
+        self.colors = colors
         self.output = bytearray()
         self.slow_navigation = None
         self.output_reads = []
@@ -173,6 +175,10 @@ class Pty:
         if self.support_sync and not self.replied and QUERY in self.output:
             self.replied = True
             os.write(self.master, b"\x1b[?2026;2$y")
+        if self.colors and b"\x1b]11;?\x07" in self.output:
+            fg, bg = self.colors
+            self.colors = None
+            os.write(self.master, f"\x1b]10;{fg}\x1b\\\x1b]11;{bg}\x07".encode())
         if self.decode_screen:
             self.screen.feed(data)
         return timestamp
@@ -427,10 +433,10 @@ def make_repo(env, folder, name):
     return repo
 
 
-def terminal(env, repo, *args, track_colors=False):
+def terminal(env, repo, *args, **presentation):
     linked = shutil.which("splay", path=env["PATH"])
     launcher = [linked] if linked and Path(linked).resolve() == SPLAY.resolve() else ["node", str(SPLAY)]
-    return Pty([*launcher, *map(str, args), str(repo)], env, track_colors=track_colors)
+    return Pty([*launcher, *map(str, args), str(repo)], env, **presentation)
 
 
 def task_tip(env, repo, name="main", branch=None):
@@ -658,7 +664,7 @@ def test_race_and_shell(env, folder):
     term = terminal(env, repo)
     try:
         term.wait(has("Native codex"))
-        term.press(click(term, "● menu"), has("Parallel Agent Race"))
+        term.press(click(term, "menu", sidebar=True), has("Parallel Agent Race"))
         term.press(click(term, "Parallel Agent Race"), has("Space or click select"))
         term.press(b" \x1b[B \r", has("Initial prompt for the race"))
         term.press(b"same instructions\r", has("Race prompt: same instructions"))
@@ -1054,7 +1060,7 @@ def test_management(env, folder):
 
     try:
         term.wait(has("Native codex"))
-        assert any("48;2;216;161;123" in style for style in term.screen.styles[0])
+        assert term.screen.style_at("main") == "0;39;49;1;4"
         term.press(click(term, "? help"), lambda text: "Keyboard shortcuts" in text and "Right-click a row" in text)
         term.press(b"\x1b", has("Native codex"))
         task = snapshot()["workspaces"][0]
@@ -1132,8 +1138,8 @@ def test_tree_and_background(env, folder):
     def checkpoint(branch, label):
         return rpc(env, "checkpoint", {"branchId": branch, "label": label})
 
-    def launch(*args):
-        return terminal(env, repo, *args, track_colors=True)
+    def launch(*args, colors=None):
+        return terminal(env, repo, *args, track_colors=True, colors=colors)
 
     try:
         root = workspace["mainBranchId"]
@@ -1149,7 +1155,7 @@ def test_tree_and_background(env, folder):
         term = launch()
         try:
             term.wait(has("Ready"))
-            assert term.screen.style_at("Ready").endswith(";49")
+            assert term.screen.style_at("Ready") == "0;39;49"
             assert not config.exists()
             term.press(click(term, "fork-3", sidebar=True), has("from " + origin["oid"][:6]))
             term.wait(has("Ready"))
@@ -1157,8 +1163,8 @@ def test_tree_and_background(env, folder):
             def branch_row(name):
                 return next(y for y, line in enumerate(term.screen.text().splitlines()) if name in line[:SIDEBAR])
 
-            amber = "0;38;2;224;177;125;"
-            stone = "0;38;2;110;94;82;"
+            accent = "0;36;"
+            muted = "0;90;"
 
             def stroke(y, x, glyph, color):
                 assert term.screen.cells[y][x] == glyph, term.screen.text()
@@ -1168,23 +1174,23 @@ def test_tree_and_background(env, folder):
             sibling = branch_row("other-child")
             ddd = branch_row("ddd")
             leaf = branch_row("fork-3")
-            stroke(p, 2, "├", amber)
-            stroke(sibling, 4, "├", amber)
-            stroke(sibling, 5, "─", stone)
+            stroke(p, 2, "├", accent)
+            stroke(sibling, 4, "├", accent)
+            stroke(sibling, 5, "─", muted)
             for y in (p + 1, p + 2, sibling + 1, sibling + 2):
-                stroke(y, 4, "│", amber)
-                stroke(y, 2, "│", stone)
-            stroke(ddd, 4, "└", amber)
-            stroke(ddd + 1, 6, "│", amber)
-            stroke(ddd + 2, 6, "│", amber)
-            stroke(leaf, 6, "└", amber)
+                stroke(y, 4, "│", accent)
+                stroke(y, 2, "│", muted)
+            stroke(ddd, 4, "└", accent)
+            stroke(ddd + 1, 6, "│", accent)
+            stroke(ddd + 2, 6, "│", accent)
+            stroke(leaf, 6, "└", accent)
             for y in (leaf, leaf + 1, leaf + 2):
-                stroke(y, 2, "│", stone)
+                stroke(y, 2, "│", muted)
                 assert "…" not in "".join(term.screen.cells[y][:8])
 
             term.press(b"\x02", has("Type a command..."))
-            term.press(b"background\r", has("Solid espresso background"))
-            assert term.screen.style_at("Ready").endswith(";48;2;22;19;17")
+            term.press(b"background\r", has("Solid background"))
+            assert term.screen.style_at("Ready").endswith(";48;2;25;27;30")
             assert term.screen.style_at("Native codex").endswith(";48;2;49;27;11")
             assert json.loads(config.read_text())["background"] == "opaque"
             term.recover()
@@ -1194,7 +1200,7 @@ def test_tree_and_background(env, folder):
         term = launch()
         try:
             term.wait(has("Ready"))
-            assert term.screen.style_at("Ready").endswith(";48;2;22;19;17")
+            assert term.screen.style_at("Ready").endswith(";48;2;25;27;30")
             term.press(b"\x02", has("Type a command..."))
             term.press(b"background\r", has("Transparent background"))
             assert term.screen.style_at("Ready").endswith(";49")
@@ -1203,10 +1209,15 @@ def test_tree_and_background(env, folder):
         finally:
             term.close()
 
-        term = launch("--opaque")
+        term = launch("--opaque", colors=("rgb:2727/2929/2b2b", "#fafafa"))
         try:
             term.wait(has("Ready"))
-            assert term.screen.style_at("Ready").endswith(";48;2;22;19;17")
+            assert term.screen.style_at("Ready") == "0;39;48;2;250;250;250"
+            term.press(b"theme\r", has("Native theme #27292b #fafafa"))
+            term.press(b"\x02", has("Command Palette"))
+            assert ";48;2;230;230;230;" in term.screen.style_at("Command Palette")
+            assert term.screen.style_at("Fork worktree").endswith(";7;1")
+            term.press(b"\x1b", lambda screen: "Command Palette" not in screen)
             assert json.loads(config.read_text())["background"] == "transparent"
             term.recover()
         finally:
@@ -1367,7 +1378,7 @@ def live(env, folder, providers):
             def native_palette():
                 return {match[1] for y, row in enumerate(term.screen.styles[1:-1], start=1)
                         for x, style in enumerate(row[SIDEBAR:], start=SIDEBAR) if term.screen.cells[y][x].strip()
-                        for match in [foreground.search(style)] if match and match[1] != "38;2;222;211;202"}
+                        for match in [foreground.search(style)] if match}
             colors = until(native_palette, timeout=6)
             term.resize(97, 30)
             term.wait(native, timeout=12)

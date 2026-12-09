@@ -1,3 +1,5 @@
+import type { TerminalColors } from "./theme";
+
 export interface Repository {
   root: string;
   gitDir: string;
@@ -43,6 +45,10 @@ export interface PaneSize {
   rows: number;
 }
 
+export interface PanePresentation extends PaneSize {
+  colors?: TerminalColors;
+}
+
 export interface PaneInfo {
   branchId: string;
   program: PaneProgram;
@@ -72,7 +78,7 @@ export interface PaneMouse {
   released: boolean;
 }
 
-export interface PaneStart extends PaneSize {
+export interface PaneStart extends PanePresentation {
   branchId: string;
   program?: PaneProgram;
   prompt?: string;
@@ -306,7 +312,7 @@ export interface RequestMap {
   fixture: { params: { branchId: string; lines: number; delay: number }; result: null };
   panes: { params: null; result: PaneInfo[] };
   paneOpen: { params: PaneStart & { replace?: boolean }; result: PaneInfo };
-  paneFocus: { params: ({ branchId: string } & PaneSize) | null; result: null };
+  paneFocus: { params: ({ branchId: string } & PanePresentation) | null; result: null };
   paneInput: { params: { branchId: string; data: string; paste?: boolean }; result: null };
   paneMouse: { params: { branchId: string; event: PaneMouse }; result: null };
   capture: { params: { branchId: string }; result: Turn };

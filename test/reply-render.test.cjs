@@ -34,6 +34,20 @@ function text(rows) {
   return rows.map(row => (row.spans ?? []).map(span => span.text).join("")).join("\n");
 }
 
+test("renders legacy replies with the terminal defaults while keeping explicit native colors", async t => {
+  const { path, render } = await fixture(t, "Plain reply\nStyled reply");
+  const source = JSON.stringify({ reply: "Plain reply\nStyled reply", rendered: [
+    { text: "Plain reply", cells: [["Plain reply", 11, "38;2;222;211;202;49;1"]] },
+    { text: "Styled reply", cells: [["Styled reply", 12, "38;2;15;130;190;48;2;2;8;12;3"]] },
+  ] });
+  await writeFile(path, source);
+  assert.deepEqual((await render()).flatMap(row => row.cells ?? []), [
+    ["Plain reply", 11, "39;49;1"],
+    ["Styled reply", 12, "38;2;15;130;190;48;2;2;8;12;3"],
+  ]);
+  assert.equal(await readFile(path, "utf8"), source);
+});
+
 test("renders tower-property display math, stacked fractions and inline formulas while preserving source", async t => {
   const reply = [String.raw`The tower property says:
 \[

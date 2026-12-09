@@ -18,7 +18,8 @@ node -e '
 
 install_dir=${SPLAY_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/splay}
 bin_dir=${SPLAY_INSTALL_BIN_DIR:-$HOME/.local/bin}
-source=${SPLAY_INSTALL_SOURCE:-git+https://github.com/nokdon/splay.git#main}
+ref=${SPLAY_VERSION:-main}
+source=${SPLAY_INSTALL_SOURCE:-git+https://github.com/nokdon/splay.git#$ref}
 
 mkdir -p "$install_dir" "$bin_dir"
 install_dir=$(cd "$install_dir" && pwd -P)

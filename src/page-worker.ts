@@ -6,7 +6,7 @@ import { readDialogue, replyLines } from "./dialogue";
 import { renderReplyMath } from "./math";
 import { renderPlotRequest, renderReplyGraphs } from "./reply-graphs";
 import { renderReplyImage } from "./reply-image";
-import { palette, rgbSgr } from "./theme";
+import { ink } from "./theme";
 import { pageSize, type CellRun, type PatchSource, type StyledLine } from "./types";
 import { safeText, wrapLine } from "./text";
 
@@ -84,10 +84,8 @@ const prism = require("prismjs") as {
 };
 const load = require("prismjs/components/") as (name: string) => void;
 const colors: Record<string, string> = {
-  keyword: rgbSgr(38, 0xd4abae), string: rgbSgr(38, 0xe7be8c), comment: rgbSgr(38, palette.dim),
-  number: rgbSgr(38, palette.terracotta), boolean: rgbSgr(38, palette.terracotta),
-  function: rgbSgr(38, palette.periwinkle), "class-name": rgbSgr(38, palette.emerald),
-  property: rgbSgr(38, palette.periwinkle), operator: rgbSgr(38, palette.muted),
+  keyword: "35", string: ink.success, comment: ink.muted, number: "35", boolean: "35",
+  function: ink.accent, "class-name": ink.accent, property: "39", operator: "39",
 };
 
 function tokens(value: Token | Token[] | string, output: Span[], sgr?: string): void {
@@ -157,9 +155,10 @@ function indexDiff(index: DiffIndex, line: string): void {
   index.rows.push(row);
 }
 
-function indexFile(source: PatchSource, fd: number): Index {
+function indexFile(source: PatchSource, fd: number): { index: Index; contents?: Buffer } {
   const { size } = fstatSync(fd);
   let index = indexes.get(source.path);
+  let contents: Buffer | undefined;
   if (!index || size < index.bytes) {
     index = { bytes: 0, offsets: [0] };
     if (source.kind === "diff") index.diff = { rows: [], old: 0, next: 0, remainingOld: 0, remainingNext: 0 };
@@ -172,6 +171,8 @@ function indexFile(source: PatchSource, fd: number): Index {
       const count = readSync(fd, chunk, 0, Math.min(chunk.length, size - base), base);
       if (!count) break;
       const buffer = chunk.subarray(0, count);
+      // Reuse a complete first read for the viewport without retaining the file in the index cache.
+      if (base === 0 && count === size) contents = buffer;
       let start = 0;
       for (let newline = buffer.indexOf(10); newline !== -1; newline = buffer.indexOf(10, start)) {
         if (index.diff) {
@@ -194,25 +195,25 @@ function indexFile(source: PatchSource, fd: number): Index {
   indexes.delete(source.path);
   indexes.set(source.path, index);
   if (indexes.size > 24) indexes.delete(indexes.keys().next().value!);
-  return index;
+  return { index, contents };
 }
 
 function diffLine(raw: string, info: DiffLine): RenderLine {
   const text = safeText(raw);
-  if (info.tone === "file") return { tone: info.tone, spans: [{ text, sgr: rgbSgr(38, palette.peach) + ";1" }] };
-  if (info.tone === "hunk") return { tone: info.tone, spans: [{ text, sgr: rgbSgr(38, palette.amber) }] };
+  if (info.tone === "file") return { tone: info.tone, spans: [{ text, sgr: "1" }] };
+  if (info.tone === "hunk") return { tone: info.tone, spans: [{ text, sgr: ink.accent }] };
   const spans = info.language ? [{ text: text[0] }, ...highlight(text.slice(1), info.language)] : [{ text }];
   return { spans, tone: info.tone, old: info.old, next: info.next };
 }
 
 function markdown(text: string): Span[] {
   const heading = /^#{1,6}\s+/.exec(text);
-  if (heading) return [{ text: text.slice(heading[0].length), sgr: rgbSgr(38, palette.peach) + ";1" }];
+  if (heading) return [{ text: text.slice(heading[0].length), sgr: "1" }];
   const spans: Span[] = [];
   let start = 0;
   for (const match of text.matchAll(/`([^`]+)`|\*\*([^*]+)\*\*/g)) {
     if (match.index > start) spans.push({ text: text.slice(start, match.index) });
-    spans.push(match[1] ? { text: match[1], sgr: rgbSgr(38, palette.amber) } : { text: match[2], sgr: "1" });
+    spans.push(match[1] ? { text: match[1], sgr: ink.accent } : { text: match[2], sgr: "1" });
     start = match.index + match[0].length;
   }
   if (start < text.length) spans.push({ text: text.slice(start) });
@@ -269,9 +270,15 @@ async function replyPage(source: PatchSource, start: number): Promise<Page> {
   const { size } = statSync(source.path);
   let cached = replies.get(key);
   if (!cached || cached.bytes !== size) {
-    const { prompt, reply, rendered } = readDialogue(source.path, readFileSync(source.path, "utf8"));
+    const { prompt, reply, rendered, styleVersion } = readDialogue(source.path, readFileSync(source.path, "utf8"));
     const styled = new Map<string, CellRun[][]>();
-    for (const line of [...(rendered ?? []), ...await ansiLines(reply)]) {
+    const archived = (rendered ?? []).filter(validStyle);
+    if (styleVersion === undefined) {
+      // Older captures encoded Splay's default foreground as RGB instead of SGR 39.
+      for (const line of archived) line.cells = line.cells.map(([text, width, sgr]): CellRun =>
+        [text, width, sgr?.replace(/^38;2;222;211;202;49(?=;|$)/u, "39;49")]);
+    }
+    for (const line of [...archived, ...await ansiLines(reply)]) {
       if (!validStyle(line)) continue;
       const key = styleKey(line.text);
       const matches = styled.get(key) ?? [];
@@ -336,15 +343,17 @@ async function page(source: PatchSource, start: number): Promise<Page> {
   // Keep the index and viewport reads on one descriptor in this dedicated worker.
   const fd = openSync(source.path, "r");
   try {
-    const index = indexFile(source, fd);
+    const { index, contents } = indexFile(source, fd);
     const { offsets, bytes } = index;
     const total = offsets.length - Number(offsets.at(-1) === bytes);
     const end = Math.min(start + pageSize, total);
     const rows: RenderLine[] = [];
     if (start >= end) return { start, total, rows, size: bytes };
-    const length = (offsets[end] ?? bytes) - offsets[start];
-    const chunk = length <= 256 * 1024 ? Buffer.allocUnsafe(length) : null;
-    const actual = chunk ? readSync(fd, chunk, 0, length, offsets[start]) : 0;
+    const from = offsets[start];
+    const to = offsets[end] ?? bytes;
+    const length = to - from;
+    const chunk = contents?.subarray(from, to) ?? (length <= 256 * 1024 ? Buffer.allocUnsafe(length) : null);
+    const actual = contents ? length : chunk ? readSync(fd, chunk, 0, length, from) : 0;
     for (let i = start; i < end; i++) {
       const lineLength = Math.min(maxLineBytes, (offsets[i + 1] ?? bytes) - offsets[i]);
       const relative = offsets[i] - offsets[start];

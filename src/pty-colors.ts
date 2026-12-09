@@ -1,6 +1,6 @@
 import type { IBufferCell, IBufferLine, Terminal } from "@xterm/headless";
-import { defaultBg, paneStyle } from "./cells";
-import { palette, rgbSgr } from "./theme";
+import { defaultBg, defaultFg, paneStyle } from "./cells";
+import { neutral, parseColor, rgbSgr, type TerminalColors } from "./theme";
 import type { CellRun } from "./types";
 
 const escape = "\x1b";
@@ -30,30 +30,26 @@ function indexedColor(value: number): number {
   return step(Math.floor(offset / 36)) * 65536 + step(Math.floor(offset / 6) % 6) * 256 + step(offset % 6);
 }
 
-function parseColor(text: string): number | undefined {
-  const match = /^rgb:([\da-f]{1,4})\/([\da-f]{1,4})\/([\da-f]{1,4})$/i.exec(text);
-  if (match) return match.slice(1).reduce((value, part) =>
-    value * 256 + Math.round(parseInt(part, 16) * 255 / (16 ** part.length - 1)), 0);
-  if (/^#[\da-f]{6}$/i.test(text)) return parseInt(text.slice(1), 16);
-  if (/^#[\da-f]{3}$/i.test(text)) return parseInt([...text.slice(1)].map(ch => ch + ch).join(""), 16);
-  return undefined;
-}
-
 function report(color: number): string {
   return [16, 8, 0].map(shift => ((color >> shift) & 255).toString(16).padStart(2, "0").repeat(2)).join("/");
 }
 
 export class PtyColors {
   private readonly colors = new Map<number, number>();
-  private foreground: number = palette.foreground;
+  private foreground?: number;
   private background?: number;
-  private cursor: number = palette.foreground;
-  private fg = rgbSgr(38, palette.foreground);
+  private cursor?: number;
+  private fg = defaultFg;
   private bg = defaultBg;
   private defaults = paneStyle;
+  private host: TerminalColors = {};
+
+  setHost(colors?: TerminalColors): void {
+    this.host = colors ?? {};
+  }
 
   private syncDefaults(): void {
-    this.fg = rgbSgr(38, this.foreground);
+    this.fg = this.foreground === undefined ? defaultFg : rgbSgr(38, this.foreground);
     this.bg = this.background === undefined ? defaultBg : rgbSgr(48, this.background);
     this.defaults = this.fg + ";" + this.bg;
   }
@@ -87,15 +83,15 @@ export class PtyColors {
           const field = keys[index + offset];
           if (!field) break;
           const value = parseColor(spec);
-          if (spec === "?") this.send(10 + index + offset, "", this[field] ?? palette.canvas, write);
+          if (spec === "?") this.send(10 + index + offset, "", this[field] ?? (field === "background"
+            ? this.host.background ?? neutral.background : this.host.foreground ?? neutral.foreground), write);
           else if (value !== undefined) this[field] = value;
         }
         this.syncDefaults();
         return true;
       });
       terminal.parser.registerOscHandler(110 + index, () => {
-        if (key === "background") this.background = undefined;
-        else this[key] = palette.foreground;
+        this[key] = undefined;
         this.syncDefaults();
         return true;
       });

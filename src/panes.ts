@@ -8,10 +8,10 @@ import type { Engine } from "./engine";
 import { Pane, type PaneScreen } from "./pane";
 import { NativeTurnWatch, PaneHistory } from "./pane-history";
 import { errorMessage, type AgentEnvironment, type Branch, type PaneFrame, type PaneInfo, type PaneMouse,
-  type PaneSize, type PaneStart, type Workspace } from "./types";
+  type PanePresentation, type PaneStart, type Workspace } from "./types";
 import { sendFrame } from "./wire";
 
-interface Subscription extends PaneSize {
+interface Subscription extends PanePresentation {
   branchId: string;
   full: boolean;
   screen?: PaneScreen;
@@ -157,7 +157,7 @@ export class Panes {
         }, () => this.transcripts.flush(branchId), initial, recoverHistory,
         prompt => { void this.engine.nameFromPrompt(branchId, prompt).catch(() => {}); });
       if (request.prompt) void this.engine.nameFromPrompt(branchId, request.prompt).catch(() => {});
-      const pane = new Pane(branchId, program, { cols: size.cols, rows: size.rows, cwd, environment, args, executable },
+      const pane = new Pane(branchId, program, { cols: size.cols, rows: size.rows, colors: size.colors, cwd, environment, args, executable },
         () => this.schedule(branchId), () => this.publishInfo(branchId), async () => {
           await this.transcripts.flush(branchId);
           this.transcripts.remove(branchId);
@@ -187,12 +187,12 @@ export class Panes {
     });
   }
 
-  private async returnToShell(pane: Pane, size: PaneSize, client: AgentEnvironment): Promise<void> {
+  private async returnToShell(pane: Pane, size: PanePresentation, client: AgentEnvironment): Promise<void> {
     const { branchId } = pane.info;
     await pane.exited;
     await this.starting.get(branchId)?.catch(() => {});
     if (this.closing || pane.stopRequested || this.panes.get(branchId) !== pane) return;
-    try { await this.open({ cols: size.cols, rows: size.rows, branchId, program: "shell" }, client); }
+    try { await this.open({ cols: size.cols, rows: size.rows, colors: size.colors, branchId, program: "shell" }, client); }
     catch (error) {
       if (this.closing || this.panes.get(branchId) !== pane) return;
       pane.info.exitError = `Could not return to a shell. ${errorMessage(error)}`;
@@ -213,7 +213,7 @@ export class Panes {
     return controlling;
   }
 
-  focus(socket: Socket, request: ({ branchId: string } & PaneSize) | null): void {
+  focus(socket: Socket, request: ({ branchId: string } & PanePresentation) | null): void {
     const old = this.subscriptions.get(socket);
     this.subscriptions.delete(socket);
     const same = old && request?.branchId === old.branchId;
@@ -323,7 +323,7 @@ export class Panes {
   }
 }
 
-export function readPaneStart(parameters: Record<string, unknown>, size: PaneSize, branchId: string): PaneStart {
+export function readPaneStart(parameters: Record<string, unknown>, size: PanePresentation, branchId: string): PaneStart {
   const { prompt, program } = parameters;
   if (program !== undefined && program !== "shell" && !agentNames.some(name => name === program)) {
     throw new Error("Unknown pane program");

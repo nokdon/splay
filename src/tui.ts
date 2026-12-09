@@ -9,38 +9,29 @@ import { Navigation } from "./navigation";
 import { diffDocument, fileDocument, Pager, type Document } from "./pager";
 import type { RenderLine } from "./page-worker";
 import { TerminalScreen } from "./terminal";
-import { palette, rgbSgr } from "./theme";
+import { ink } from "./theme";
 import { cellWidth, ellipsis, safeText, wrapLine } from "./text";
 import { contextGapReasons, errorMessage, type AgentName, type ApplyPreview, type Branch, type CellRun, type DiffStat, type PaneFrame, type PaneInfo,
-  type PaneMouse, type PaneProgram, type PaneSize, type Snapshot, type Turn, type ViewState, type Workspace } from "./types";
+  type PaneMouse, type PanePresentation, type PaneProgram, type Snapshot, type Turn, type ViewState, type Workspace } from "./types";
 import type { Client } from "./wire";
 
-const mutedFg = rgbSgr(38, palette.muted);
-const dimFg = rgbSgr(38, palette.dim);
-const warmFg = rgbSgr(38, palette.peach);
-const amberFg = rgbSgr(38, palette.amber);
-const emeraldFg = rgbSgr(38, palette.emerald);
-const roseFg = rgbSgr(38, palette.rose);
-const espressoSidebar = rgbSgr(48, palette.sidebar);
-const panelBg = rgbSgr(48, palette.raised);
-const warmBg = rgbSgr(48, palette.selection);
-const hair = rgbSgr(38, palette.hairline);
-const connectorFg = rgbSgr(38, palette.connector);
+const mutedFg = ink.muted;
+const dimFg = ink.muted;
+const accentFg = ink.accent;
+const attentionFg = ink.warning;
+const addedFg = ink.success;
+const removedFg = ink.danger;
+const hair = mutedFg;
+const connectorFg = mutedFg;
 const programNames: Record<PaneProgram, string> = { codex: "Codex", claude: "Claude Code", agy: "Antigravity", shell: "Shell" };
-const addedBg = rgbSgr(48, palette.added);
-const removedBg = rgbSgr(48, palette.removed);
-const selected = warmFg + ";" + warmBg + ";1";
-const panelStyle = defaultFg + ";" + panelBg;
-const mutedPanel = mutedFg + ";" + panelBg;
+const selected = paneStyle + ";1";
 const muted = mutedFg + ";" + defaultBg;
+const layout = { sidebarBg: defaultBg, sidebarStyle: paneStyle, barStyle: muted };
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 0 });
 const navMarker = "\x1b";
 const sidebarColumns = 27;
 const dividerColumns = 1;
 const spinnerFrames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
-const agentColors: Record<PaneProgram, string> = {
-  codex: emeraldFg, claude: rgbSgr(38, palette.terracotta), agy: rgbSgr(38, palette.periwinkle), shell: rgbSgr(38, palette.stone),
-};
 type SpaceView = NonNullable<ViewState["spaceViews"]>[string];
 
 interface Hit {
@@ -98,11 +89,6 @@ function padded(left: CellRun[], right: CellRun[], width: number, style: string)
   return [...fit(left, Math.max(0, width - right.reduce((sum, run) => sum + run[1], 0)), style), ...right];
 }
 
-function layoutStyles(opaque: boolean) {
-  const sidebarBg = opaque ? espressoSidebar : defaultBg;
-  return { sidebarBg, sidebarStyle: `${defaultFg};${sidebarBg}`, barStyle: `${mutedFg};${sidebarBg}` };
-}
-
 function spaceLabel(root: string, name: string): string {
   const repo = basename(root) || root;
   return safeText(name === "main" ? repo : `${repo} · ${name}`);
@@ -136,7 +122,6 @@ type TreeTrack = TreeStroke | undefined;
 
 interface WorktreeRow {
   branch: Branch;
-  lineage: boolean;
   title: TreeTrack[];
   continuation: TreeTrack[];
 }
@@ -167,7 +152,7 @@ function worktreeTree(branches: Branch[], activeId?: string): WorktreeRow[] {
       const nested = children.get(branch.id);
       const continuation: TreeTrack[] = nested?.length
         ? [...below, { glyph: "│", bright: onPath && branch.id !== activeId }] : below;
-      rows.push({ branch, lineage: onPath, title, continuation });
+      rows.push({ branch, title, continuation });
       append(branch.id, below);
     });
   }
@@ -187,7 +172,7 @@ function treeRuns(tracks: TreeTrack[], background: string, style: string): CellR
       : hidden.find(track => track?.bright) ?? hidden.find(Boolean);
   }
   const normal = `${connectorFg};${background}`;
-  const bright = `${amberFg};${background}`;
+  const bright = `${accentFg};${background}`;
   const runs: CellRun[] = [blanks(2, style)];
   for (const track of visible) {
     if (!track) runs.push(blanks(2, style));
@@ -205,19 +190,15 @@ function contentRow(line: RenderLine | undefined, width: number): CellRun[] {
   const cached = line && contentCache.get(line);
   if (cached?.width === width) return cached.runs;
   const tone = line?.tone;
-  const bg = tone === "addition" ? addedBg : tone === "deletion" ? removedBg
-    : tone === "file" || tone === "prompt" ? panelBg : tone === "hunk" ? espressoSidebar : defaultBg;
-  const base = defaultFg + ";" + bg;
-  const plain = tone === "addition" ? emeraldFg + ";" + bg : tone === "deletion" ? roseFg + ";" + bg : base;
-  const prefix = [blanks(1, base)];
+  const plain = tone === "addition" ? addedFg + ";" + defaultBg : tone === "deletion" ? removedFg + ";" + defaultBg : paneStyle;
+  const prefix = [blanks(1)];
   if (line?.old !== undefined || line?.next !== undefined) {
     const number = (value: number | undefined) => (value === undefined ? "" : String(value)).padStart(4);
     const gutter = `${number(line.old)} ${number(line.next)} │ `;
-    prefix.push([gutter, gutter.length, dimFg + ";" + bg]);
+    prefix.push([gutter, gutter.length, muted]);
   }
-  const text = line?.cells ?? (line?.spans ?? []).map(span => cells(span.text,
-    span.sgr?.startsWith("38;") ? span.sgr + ";" + bg : span.sgr ? plain + ";" + span.sgr : plain));
-  const runs = fit([...prefix, ...text], width, base);
+  const text = line?.cells ?? (line?.spans ?? []).map(span => cells(span.text, span.sgr ? plain + ";" + span.sgr : plain));
+  const runs = fit([...prefix, ...text], width);
   if (line) contentCache.set(line, { width, runs });
   return runs;
 }
@@ -234,9 +215,9 @@ function stats(changes: DiffStat | undefined, bg: string): CellRun[] {
   const cached = styles.get(bg);
   if (cached) return cached;
   const runs: CellRun[] = [];
-  if (changes.added) runs.push(cells("+" + compact.format(changes.added), emeraldFg + ";" + bg));
+  if (changes.added) runs.push(cells("+" + compact.format(changes.added), addedFg + ";" + bg));
   if (changes.added && changes.deleted) runs.push(blanks(1, mutedFg + ";" + bg));
-  if (changes.deleted) runs.push(cells("-" + compact.format(changes.deleted), roseFg + ";" + bg));
+  if (changes.deleted) runs.push(cells("-" + compact.format(changes.deleted), removedFg + ";" + bg));
   if (!runs.length) runs.push(cells(`${changes.files}f`, mutedFg + ";" + bg));
   styles.set(bg, runs);
   return runs;
@@ -256,14 +237,13 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   const opening = new Set<string>();
   const failed = new Map<string, string>();
   let queued: { branchId: string; keys: { data: string; paste?: boolean }[]; size: number } | undefined;
-  let focus: { branchId: string } & PaneSize | undefined;
+  let focus: { branchId: string } & PanePresentation | undefined;
   let sidebar = snapshot.view?.sidebar !== false;
   let drawer = false;
   let drawerDirection: -1 | 1 = -1;
   let checkpointWindow: { trail: Turn[]; size: number; start: number } | undefined;
   const checkpointRows = new WeakMap<Turn, { width: number; style: string; normal: CellRun[]; active: CellRun[] }>();
   let opaque = savedOpaque;
-  let layout = layoutStyles(opaque);
   let history = false;
   let historyDirection: -1 | 1 = -1;
   let historyMode: SpaceView["mode"] = "full";
@@ -291,7 +271,8 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   let pending = false;
   let finish!: () => void;
   const done = new Promise<void>(resolve => { finish = resolve; });
-  const terminal = new TerminalScreen(handleKey, handleMouse, () => { syncFocus(); schedule(); });
+  const refreshTerminal = () => { syncFocus(); schedule(); };
+  const terminal = new TerminalScreen(handleKey, handleMouse, refreshTerminal, refreshTerminal);
   terminal.setOpaque(opaque);
   const pager = new Pager(client, error => { if (error) notice(error); else schedule(); });
 
@@ -405,7 +386,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     schedule();
     try {
       const { cols, rows } = geometry();
-      const info = await client.call("paneOpen", { branchId, program, prompt, replace, fresh, cols, rows });
+      const info = await client.call("paneOpen", { branchId, program, prompt, replace, fresh, cols, rows, colors: terminal.colors });
       infos.set(branchId, info);
       paneInfoRevision++;
       if (queued?.branchId === branchId) {
@@ -432,8 +413,8 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       return;
     }
     const { cols, rows } = geometry();
-    const next = { branchId: nav.branch.id, cols: Math.max(2, cols), rows };
-    if (focus?.branchId !== next.branchId || focus.cols !== next.cols || focus.rows !== next.rows) {
+    const next = { branchId: nav.branch.id, cols: Math.max(2, cols), rows, colors: terminal.colors };
+    if (focus?.branchId !== next.branchId || focus.cols !== next.cols || focus.rows !== next.rows || focus.colors !== next.colors) {
       focus = next;
       void client.call("paneFocus", next).catch(error => notice(errorMessage(error)));
     }
@@ -590,13 +571,16 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   }
 
   function activity(branch: Branch): { icon: string; style: string; label?: PaneProgram; working: boolean; state: string } {
-    const state = infos.get(branch.id)?.activity;
-    const label = infos.get(branch.id)?.program ?? branch.program ?? branch.live?.agent;
-    const attention = state === "attention" || (!state && ["approval", "error"].includes(branch.status));
+    const pane = infos.get(branch.id);
+    const state = pane?.activity;
+    const label = pane?.program ?? branch.program ?? branch.live?.agent;
+    const attention = state === "attention" || (!state && branch.status === "approval");
     const working = state === "working" || (!state && branch.status === "running");
-    return { icon: attention ? "!" : working ? spinnerFrames[spinner] : label ? "●" : "○",
-      style: attention || working ? amberFg : label ? agentColors[label] : dimFg, label, working,
-      state: attention ? "attention" : working ? "working" : state === "exited" ? "exited" : "idle" };
+    const failed = state === "exited" ? !!pane?.exitCode : !state && branch.status === "error";
+    const exited = state === "exited" || failed;
+    return { icon: attention ? "!" : working ? spinnerFrames[spinner] : exited ? "×" : label === "shell" ? "›" : label ? "●" : "○",
+      style: attention ? attentionFg : working ? accentFg : failed ? removedFg : mutedFg, label, working,
+      state: attention ? "attention" : working ? "working" : failed ? "failed" : exited ? "exited" : "idle" };
   }
 
   function tickSpinner(): void {
@@ -635,31 +619,33 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       const count = nav.workspaceBranches(space.id).filter(branch => branch.path).length;
       const countLabel = ` · ${count} ${count === 1 ? "branch" : "branches"}`;
       const repo = ellipsis(safeText(basename(space.root) || space.root), inner - 4 - countLabel.length);
-      rows[y] = fit([cells((active ? "  ● " : "  ○ ") + ellipsis(safeText(space.name), inner - 6), style)], inner, style);
-      const detailStyle = mutedFg + ";" + (active ? warmBg : sidebarBg);
-      rows[y + 1] = fit([cells("   " + repo + countLabel, detailStyle)], inner, detailStyle);
+      const marker = active ? cells("┃ ● ", `${accentFg};${sidebarBg}`) : cells("  ○ ", metadata);
+      rows[y] = fit([marker, cells(ellipsis(safeText(space.name), inner - 6), style)], inner, style);
+      rows[y + 1] = fit([active ? cells("┃", `${accentFg};${sidebarBg}`) : blanks(1),
+        cells("  " + repo + countLabel, metadata)], inner, metadata);
       const context = (x: number, row: number) => spaceContext(space, { x, y: row });
       addHit(0, y, inner, () => switchSpace(space.id), context);
       addHit(0, y + 1, inner, () => switchSpace(space.id), context);
     }
-    const splitStyle = warmFg + ";" + panelBg;
-    const menu = cells("● menu  ", splitStyle);
-    rows[divide] = padded([cells("  new", splitStyle)], [menu], inner, splitStyle);
+    const splitStyle = `${defaultFg};${defaultBg};1`;
+    const menu = cells("menu  ", splitStyle);
+    rows[divide] = padded([cells("  + new", splitStyle)], [menu], inner, splitStyle);
     addHit(0, divide, inner - menu[1], addMenu);
     addHit(inner - menu[1], divide, menu[1], actionMenu);
     const title = divide + (stride === 3 ? 2 : 1);
     section(title, "worktrees");
     const available = Math.max(0, Math.floor((footer - title - 1 + stride - 2) / stride));
     const from = visibleWindow(branches.length, branches.findIndex(({ branch }) => branch.id === activeBranch), available);
-    for (const [i, { branch, lineage, title: strokes, continuation }] of branches.slice(from, from + available).entries()) {
+    for (const [i, { branch, title: strokes, continuation }] of branches.slice(from, from + available).entries()) {
       const y = title + 1 + i * stride;
       const active = branch.id === activeBranch;
-      const bg = active ? warmBg : sidebarBg;
-      const style = active ? selected : lineage ? `${warmFg};${bg}` : sidebarStyle;
+      const bg = sidebarBg;
+      const style = active ? selected : sidebarStyle;
       const state = activity(branch);
       const badges = stats(branch.changes, bg);
       const end = badges.reduce((total, run) => total + run[1], 0);
       const rail = treeRuns(strokes, bg, style);
+      if (active) rail[0] = cells("┃ ", `${accentFg};${bg}`);
       const left = 4 + 2 * Math.min(strokes.length, visibleTreeTracks);
       const nameWidth = Math.max(2, inner - left - (end ? end + 1 : 0) - 2);
       const name = safeText(branch.name).replace(/^fork ([a-f0-9]{6})$/, "$1");
@@ -671,8 +657,9 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       rows[y] = padded([...rail, cells(state.icon + " ", state.style + ";" + bg),
         cells(short, style)], [...badges, blanks(2, style)], inner, style);
       const detailStyle = mutedFg + ";" + bg;
-      const agent = state.label ? [cells(state.label, agentColors[state.label] + ";" + bg), cells(" · ", detailStyle)] : [];
+      const agent = state.label ? [cells(state.label, paneStyle), cells(" · ", detailStyle)] : [];
       const below = treeRuns(continuation, bg, detailStyle);
+      if (active) below[0] = cells("┃ ", `${accentFg};${bg}`);
       rows[y + 1] = fit([...fit(below, left, detailStyle), ...agent, cells(state.state, detailStyle)], inner, detailStyle);
       if (stride === 3 && y + 2 < footer) {
         rows[y + 2] = fit(treeRuns(continuation, sidebarBg, sidebarStyle), inner, sidebarStyle);
@@ -695,12 +682,10 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     const list = nav.hasSpace ? activeTab() : [];
     const index = Math.max(0, list.findIndex(branch => branch.id === branchId));
     const trail = drawer ? nav.trail() : history ? historyTrail() : [];
-    const selectedTurn = trail.findIndex(turn => turn.id === nav.turn.id);
-    const position = Math.max(1, selectedTurn + 1);
     const coordinates = !drawer && !history ? " ● LIVE "
-      : ` Z ${position}/${trail.length}${width >= 46 ? ` · X ${index + 1}/${Math.max(1, list.length)}` : ""} `;
+      : ` Z ${nav.turn.depth}/${trail.at(-1)?.depth ?? nav.turn.depth}${width >= 46 ? ` · X ${index + 1}/${Math.max(1, list.length)}` : ""} `;
     const diffs = branchId ? cells(" [Diffs] ", barStyle, width) : undefined;
-    const badge = diffs ? [cells(coordinates, warmFg + ";" + panelBg + ";1", width - diffs[1]), diffs] : [];
+    const badge = diffs ? [cells(coordinates, `${accentFg};${defaultBg};1`, width - diffs[1]), diffs] : [];
     if (branchId && width >= 48) {
       const counts = stats(activeBranch?.changes, sidebarBg);
       if (counts.length) badge.unshift(blanks(1, barStyle), ...counts, blanks(2, barStyle));
@@ -723,17 +708,16 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       const size = Math.min(available - x, tabWidth(branch));
       if (size < 6) break;
       const active = branch.id === branchId;
-      const bg = rgbSgr(48, active ? palette.activeTab : palette.tab);
-      const ink = active ? rgbSgr(38, palette.tabInk) : mutedFg;
       const state = activity(branch);
-      const style = `${ink};${bg}${active ? ";1" : ""}`;
       const label = ellipsis(safeText(branch.name), size - 6);
-      out.push(...fit([cells("  " + state.icon, `${active ? ink : state.style};${bg}`), cells(" " + label, style)], size, style));
+      const marker = active && !state.working && state.state === "idle" ? accentFg : state.style;
+      out.push(...fit([cells("  " + state.icon + " ", `${marker};${defaultBg}`),
+        cells(label, active ? `${paneStyle};1;4` : paneStyle)], size, paneStyle));
       addHit(left + expandWidth + x, 0, size, () => switchBranch(branch.id));
       x += size;
       if (x < available) { out.push(blanks(1, barStyle)); x++; }
     }
-    const add = cells(addWidth === 3 ? " + " : "+", warmFg + ";" + panelBg, addWidth);
+    const add = cells(addWidth === 3 ? " + " : "+", selected, addWidth);
     addHit(left + expandWidth + x, 0, add[1], addMenu);
     out.push(add);
     x += add[1];
@@ -765,12 +749,12 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       const style = (index === precedents.length - 1 ? mutedFg : dimFg) + ";" + sidebarBg;
       return fit([cells(indent + ellipsis(title(item), width - indent.length), style)], width, style);
     });
-    const accent = cells("┃", amberFg + ";" + panelBg);
-    const counts = stats(turn.changes, panelBg);
+    const accent = cells("┃", `${accentFg};${defaultBg}`);
+    const counts = stats(turn.changes, defaultBg);
     const reserved = counts.reduce((sum, run) => sum + run[1], 0);
     const heading = cells(" [" + ellipsis(title(turn), Math.max(0, width - reserved - 6)) + "]",
-      warmFg + ";" + panelBg + ";1");
-    headers.push(fit([accent, heading, ...(reserved ? [blanks(2, panelStyle), ...counts] : [])], width, panelStyle));
+      selected);
+    headers.push(fit([accent, heading, ...(reserved ? [blanks(2), ...counts] : [])], width));
     const room = Math.max(0, count - headers.length - 1);
     const inner = Math.max(0, width - 2);
     const diff = diffDocument(turn);
@@ -821,7 +805,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
         if (!line && y === 0) message = "Loading turn…";
       } else {
         const next = at - (replyCount ?? 0);
-        if (divider && next === 1) line = { tone: "file", spans: [{ text: "Changes in this turn", sgr: warmFg + ";1" }] };
+        if (divider && next === 1) line = { tone: "file", spans: [{ text: "Changes in this turn", sgr: accentFg + ";1" }] };
         else if (canShowDiff && next >= divider) line = pager.line(diff, next - divider);
         if (y === 0 && !replyCount && diffCount === 0) message = historyMode === "code"
           ? "No code or file changes in this turn" : "No file changes in this turn";
@@ -833,7 +817,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     const liveHint = " ↓ Live ";
     const hints = brief || `d ${historyMode === "diff" ? "full" : "diff"}  ·  c ${historyMode === "code" ? "full" : "code"}  ·  y copy  ·  b fork`;
     const footer = fit([cells(" " + ellipsis(hints, width - liveHint.length - 1), barStyle)], Math.max(0, width - liveHint.length), barStyle);
-    return [...headers, ...body, fit([...footer, cells(liveHint, warmFg + ";" + panelBg)], width, barStyle)].slice(0, count);
+    return [...headers, ...body, fit([...footer, cells(liveHint, `${accentFg};${defaultBg}`)], width, barStyle)].slice(0, count);
   }
 
   function drawerRows(count: number, width: number, left: number, waitForPage: boolean): CellRun[][] | undefined {
@@ -881,14 +865,14 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     const railBlank = treeSize ? [blanks(railWidth, sidebarStyle)] : [];
     return Array.from({ length: count }, (_, y) => {
       let main: CellRun[];
-      if (y === 0) main = [cells(" " + ellipsis(title, room - 1), warmFg + ";" + sidebarBg)];
+      if (y === 0) main = [cells(" " + ellipsis(title, room - 1), accentFg + ";" + sidebarBg)];
       else if (y === count - 1) main = [cells(" " + ellipsis(brief || controls, room - 1), barStyle)];
       else if (review && y === 1) {
         main = [cells(" " + ellipsis(conflict ? `${conflict.length} conflicting paths`
           : `${review.preview.paths.length} paths · ${review.preview.source}`, room - 1), muted)];
       } else {
         const at = offset + y - headers;
-        if (conflict) main = at < conflict.length ? [cells(" " + safeText(conflict[at]), warmFg + ";" + defaultBg)] : [];
+        if (conflict) main = at < conflict.length ? [cells(" " + safeText(conflict[at]), accentFg + ";" + defaultBg)] : [];
         else {
           const line = pager.line(doc, at);
           main = line ? contentRow(line, room) : [];
@@ -929,6 +913,9 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     const interior = panelWidth - (border ? 2 : 0);
     const pad = Math.min(2, Math.floor((interior - 1) / 2));
     const inner = interior - 2 * pad;
+    const panelBg = terminal.panel;
+    const panelStyle = `${defaultFg};${panelBg}`;
+    const mutedPanel = `${mutedFg};${panelBg}`;
     const edge = hair + ";" + panelBg;
     const rows: { cells: CellRun[]; action?: () => void }[] = [];
     const line = (content: CellRun[], style = panelStyle, action?: () => void) => {
@@ -936,7 +923,7 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       rows.push({ cells: border ? [cells("│", edge), ...body, cells("│", edge)] : body, action });
     };
     if (border) rows.push({ cells: [cells("╭" + "─".repeat(interior) + "╮", edge)] });
-    line([cells(ellipsis(popup.title, inner), warmFg + ";" + panelBg + ";1")]);
+    line([cells(ellipsis(popup.title, inner), accentFg + ";" + panelBg + ";1")]);
     let room = Math.max(0, height - (border ? 4 : 2));
     if (popup.kind === "menu") {
       const details = popup.details?.flatMap(text => wrapLine(safeText(text), inner)) ?? [];
@@ -947,10 +934,9 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       const choices = popup.choices();
       const filter = popup.filter;
       if (filter && room > 0) {
-        const searchStyle = `${mutedFg};${warmBg}`;
         const query = filter.text ? filter.visible(Math.max(2, inner - 2), 1)[0] : popup.placeholder ?? "Type to filter";
-        line([cells("› ", `${amberFg};${warmBg}`), cells(ellipsis(query, Math.max(0, inner - 2)),
-          filter.text ? `${defaultFg};${warmBg}` : searchStyle)], searchStyle);
+        line([cells("› ", `${accentFg};${panelBg};1`), cells(ellipsis(query, Math.max(0, inner - 2)),
+          filter.text ? panelStyle : mutedPanel)]);
       }
       const entries: ({ heading: string } | { choice: Choice; index: number })[] = [];
       choices.forEach((choice, index) => {
@@ -965,12 +951,11 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
         if ("heading" in entry) { line([cells(ellipsis(entry.heading, inner), `${dimFg};${panelBg};1`)]); continue; }
         const { choice, index } = entry;
         const active = index === popup.selected;
-        const style = active ? selected : panelStyle;
-        const bg = active ? warmBg : panelBg;
-        const detail = choice.detail ? cells(ellipsis(safeText(choice.detail), Math.floor(inner / 2)), `${mutedFg};${bg}`) : undefined;
+        const style = active ? `${panelStyle};7;1` : panelStyle;
+        const detail = choice.detail ? cells(ellipsis(safeText(choice.detail), Math.floor(inner / 2)), active ? style : mutedPanel) : undefined;
         const gap = detail ? 2 : 0;
         const label = cells(ellipsis(safeText(choice.label), Math.max(0, inner - (detail?.[1] ?? 0) - gap)),
-          choice.danger ? `${roseFg};${bg}` : style);
+          choice.danger && !active ? `${removedFg};${panelBg}` : style);
         line(padded([label], detail ? [detail] : [], inner, style), style, () => {
           popup.selected = index;
           if (popup.toggle) popup.toggle(index);
@@ -1143,11 +1128,9 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       const next = !opaque;
       await saveOpaqueBackground(next);
       opaque = next;
-      layout = layoutStyles(next);
-      sidebars.clear();
       terminal.setOpaque(next);
       setOverlay();
-      notice(next ? "Solid espresso background" : "Transparent background");
+      notice(next ? "Solid background" : "Transparent background");
     });
   }
 

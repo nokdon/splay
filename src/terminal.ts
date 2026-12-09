@@ -4,20 +4,20 @@ import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { Readable } from "node:stream";
 import { paneStyle } from "./cells";
-import { palette, rgbSgr } from "./theme";
+import { neutral, panelBackground, parseColor, rgbSgr, solidBackground, type TerminalColors } from "./theme";
 import type { CellRun, PaneCursor, PaneMouse } from "./types";
 
 const esc = "\x1b";
 export const syncQuery = esc + "[?2026$p";
 const syncBegin = esc + "[?2026h";
 const syncEnd = esc + "[?2026l";
+export const colorQuery = esc + "]10;?\x07" + esc + "]11;?\x07";
 const reset = syncEnd + esc + "[?1000l" + esc + "[?1002l" + esc + "[?1003l" + esc + "[?1004l" +
   esc + "[?1006l" + esc + "[?2004l" + esc + "[?7h" + esc + "[0 q" + esc + "[0m" + esc + "[?25h" + esc + "[?1049l";
 const mousePattern = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/;
 const controls = /[\x00-\x1f\x7f-\x9f]/;
 const pureAscii = /^[\x20-\x7e]*$/;
 const defaultBackground = /^((?:3[0-7]|9[0-7]|39|38;5;\d+|38;2;\d+;\d+;\d+);)49(?=;|$)/;
-const solidBackground = rgbSgr(48, palette.canvas);
 const pasteEnd = esc + "[201~";
 
 async function guardTTY(): Promise<ChildProcess> {
@@ -51,11 +51,15 @@ export class TerminalScreen {
   private cursor?: PaneCursor | null;
   private motion = false;
   private opaque = false;
+  private hostColors: TerminalColors = {};
+  private solid = solidBackground();
+  private solidInk = rgbSgr(38, neutral.foreground) + ";";
 
   constructor(
     private readonly onKey: (data: string, paste?: boolean) => void,
     private readonly onMouse: (event: PaneMouse) => void,
     private readonly onResize: () => void,
+    private readonly onColors: () => void = () => {},
   ) {}
 
   private readonly receive = (chunk: Buffer) => this.input(this.decoder.write(chunk));
@@ -79,6 +83,21 @@ export class TerminalScreen {
 
       let token: string | undefined;
       if (this.buffered.startsWith(esc)) {
+        const osc = this.buffered[1] === "]";
+        const color = osc ? /^\x1b\](10|11);([^\x1b\x07]{1,48})(?:\x07|\x1b\\)/u.exec(this.buffered) : null;
+        if (color) {
+          this.buffered = this.buffered.slice(color[0].length);
+          const value = parseColor(color[2]);
+          const field = color[1] === "10" ? "foreground" : "background";
+          if (value !== undefined && this.hostColors[field] !== value) {
+            this.hostColors = { ...this.hostColors, [field]: value };
+            this.solid = solidBackground(this.hostColors.background);
+            this.solidInk = this.hostColors.background === undefined ? rgbSgr(38, neutral.foreground) + ";" : "39;";
+            if (this.opaque) this.previous = [];
+            this.onColors();
+          }
+          continue;
+        }
         const doubleEscapeArrow = /^\x1b\x1b(?:\[|O)([ABCD])/.exec(this.buffered);
         if (doubleEscapeArrow) {
           this.buffered = this.buffered.slice(doubleEscapeArrow[0].length);
@@ -88,11 +107,13 @@ export class TerminalScreen {
         if (this.buffered.startsWith(esc + "[")) token = /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(this.buffered)?.[0];
         else if (this.buffered.startsWith(esc + "O")) token = /^\x1bO[ -~]/.exec(this.buffered)?.[0];
         else if (this.buffered.startsWith(esc + esc) && !/^\x1b\x1b(?:\[|O)?$/.test(this.buffered)) token = esc;
+        else if (osc && /^\x1b\](?:1[01]?(?:;[^\x07]{0,48})?)?$/u.test(this.buffered)) token = undefined;
         else token = /^\x1b[^\x1b]/u.exec(this.buffered)?.[0];
         if (!token) {
           this.escapeTimer = setTimeout(() => {
             const remaining = this.buffered;
             this.buffered = "";
+            if (/^\x1b\]1[01];/u.test(remaining)) return;
             if (remaining === esc + esc) {
               this.onKey(esc);
               this.onKey(esc);
@@ -126,12 +147,15 @@ export class TerminalScreen {
     process.stdin.on("data", this.receive);
     process.stdout.on("resize", this.onResize);
     process.stdout.write(esc + "[?1049h" + esc + "[?7l" + esc + "[?25l" + esc + "[?1002h" + esc + "[?1004h" +
-      esc + "[?1006h" + esc + "[?2004h" + syncQuery);
+      esc + "[?1006h" + esc + "[?2004h" + syncQuery + colorQuery);
   }
 
   dimensions(): { width: number; height: number } {
     return { width: process.stdout.columns || 80, height: process.stdout.rows || 24 };
   }
+
+  get colors(): TerminalColors { return this.hostColors; }
+  get panel(): string { return panelBackground(this.hostColors); }
 
   copy(text: string): void {
     const bytes = Buffer.from(text);
@@ -185,7 +209,8 @@ export class TerminalScreen {
           const adjacent = x + start;
           if (paintX !== adjacent || paintY !== y) output += move(adjacent, y);
           if (style !== sgr) {
-            const resolved = this.opaque ? sgr.replace(defaultBackground, (_, foreground: string) => foreground + solidBackground) : sgr;
+            const resolved = this.opaque ? sgr.replace(defaultBackground, (_, foreground: string) =>
+              (foreground === "39;" ? this.solidInk : foreground) + this.solid) : sgr;
             output += `\x1b[0;${resolved}m`;
             style = sgr;
           }

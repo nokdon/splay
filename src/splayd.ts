@@ -6,7 +6,8 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { currentAgentEnvironment, readAgentEnvironment } from "./agents/config";
 import { buildId, upgradeMessage, wireVersion } from "./protocol";
-import { errorMessage, type ViewState, type AgentName, type AgentEnvironment, type PaneSize } from "./types";
+import { errorMessage, type ViewState, type AgentName, type AgentEnvironment, type PanePresentation } from "./types";
+import { readTerminalColors } from "./theme";
 import { prepareRuntime, type Runtime } from "./runtime";
 import { Client, daemonSocketUnavailable, listenFrames, sendFrame, type Call } from "./wire";
 import type { Engine } from "./engine";
@@ -33,8 +34,8 @@ function integer(value: unknown, min: number, max: number): number {
   return value;
 }
 
-function dimensions(parameters: Record<string, unknown>): PaneSize {
-  return { cols: integer(parameters.cols, 2, 512), rows: integer(parameters.rows, 1, 200) };
+function dimensions(parameters: Record<string, unknown>): PanePresentation {
+  return { cols: integer(parameters.cols, 2, 512), rows: integer(parameters.rows, 1, 200), colors: readTerminalColors(parameters.colors) };
 }
 
 async function acquireStateLock(lock: DatabaseSync, socket: string, wait: boolean): Promise<boolean> {

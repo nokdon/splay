@@ -5,7 +5,7 @@ import { Terminal, type ITerminalAddon } from "@xterm/headless";
 import { spawn, type IPty } from "node-pty";
 import type { PaneHistory, TerminalLine } from "./pane-history";
 import { PtyColors } from "./pty-colors";
-import type { CellRun, PaneCursor, PaneInfo, PaneMouse, PaneProgram, PaneSize } from "./types";
+import type { CellRun, PaneCursor, PaneInfo, PaneMouse, PanePresentation, PaneProgram, PaneSize } from "./types";
 
 const { Unicode11Addon } = require("@xterm/addon-unicode11") as { Unicode11Addon: new () => ITerminalAddon };
 const esc = "\x1b";
@@ -23,7 +23,7 @@ export interface PaneScreen extends PaneSize {
   mouseMotion: boolean;
 }
 
-interface Launch extends PaneSize {
+interface Launch extends PanePresentation {
   executable: string;
   args: string[];
   environment: NodeJS.ProcessEnv;
@@ -111,6 +111,7 @@ export class Pane {
       this.syncSince = 0;
       return false;
     });
+    this.colors.setHost(start.colors);
     this.colors.install(this.term, data => this.pty.write(data));
     this.history?.setScreen(() => this.historyLines(true));
 
@@ -189,7 +190,8 @@ export class Pane {
     if (this.term.modes.sendFocusMode) this.pty.write(esc + (focused ? "[I" : "[O"));
   }
 
-  resize({ cols, rows }: PaneSize): void {
+  resize({ cols, rows, colors }: PanePresentation): void {
+    this.colors.setHost(colors);
     if (this.info.activity === "exited" || (cols === this.term.cols && rows === this.term.rows)) return;
     this.term.resize(cols, rows);
     this.pty.resize(cols, rows);

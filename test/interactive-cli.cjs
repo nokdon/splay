@@ -110,6 +110,7 @@ const claudeResume = agent === "claude" ? after("--resume") : undefined;
 const resumedId = claudeResume ?? after(agent === "agy" ? "--conversation" : "resume");
 if (resumedId && prompt) throw new Error("Resuming should not supply an initial prompt");
 const sessionId = resumedId ?? after("--session-id") ?? randomUUID();
+const demo = process.env.SPLAY_DEMO_SCENARIO && JSON.parse(readFileSync(process.env.SPLAY_DEMO_SCENARIO, "utf8"));
 let screen = resumedId ? "Native conversation loaded" : "Ready";
 let edge = false;
 let nativePath = resumedId && agent === "codex" ? codexPath(sessionId) : undefined;
@@ -117,6 +118,10 @@ let claudeParent;
 let ordinal = 0;
 const warning = "▲ 1 warning · f2 to view";
 const paint = () => {
+  if (demo) {
+    process.stdout.write("\x1b[2J\x1b[H\r\n  \x1b[1mCodex demo fixture\x1b[0m\r\n\r\n" + screen + "\r\n\r\n  \x1b[36m›\x1b[0m ");
+    return;
+  }
   process.stdout.write("\x1b[2J\x1b[H\x1b[38;2;13;42;75;48;2;49;27;11m" +
     `Native ${agent} ${process.stdout.columns}x${process.stdout.rows} pid=${process.pid} 界\x1b[0m\r\n` +
     (prompt ? `Race prompt: ${prompt}\r\n` : "") + screen + (edge
@@ -149,9 +154,17 @@ function submit() {
   }
   if (submitted.startsWith("edit ")) writeFileSync("agent-output.txt", submitted.slice(5) + "\n");
   if (submitted === "edge") { edge = true; paint(); return; }
+  if (submitted === "theme") {
+    process.stdout.write("\x1b]10;?\x07\x1b]11;?\x07");
+    return;
+  }
   if (submitted === "seed-old-log") {
     question("ask earlier question", true, 60000);
     report("Seeded native history");
+    return;
+  }
+  if (demo && Object.hasOwn(demo, submitted)) {
+    question(`ask ${submitted}`, true);
     return;
   }
   if (submitted.startsWith("ask ") || submitted.startsWith("screen-only ")) {
@@ -214,22 +227,25 @@ function openNativeLog() {
 
 function question(value, native, age = 0) {
   const body = value.slice(value.indexOf(" ") + 1);
+  const scene = demo?.[body];
   const styled = body === "color reply";
   const emphasis = "\x1b[38:2::17:83:149;48:2::23:31:47;1;2;3;4:3;58:2::113:91:77;7;9m";
   const indexed = "\x1b[38;5;112;48;5;234m";
   if (!age) {
     const reply = styled ? emphasis + "Exact RGB and modifiers\x1b[0m\r\n" + indexed + "Indexed colors\x1b[0m"
       : (native ? "Live reply " : "Screen reply ") + body;
-    screen = "Ready\r\n› " + body + "\r\n• " + reply + "\r\n› ";
+    screen = scene ? `  \x1b[36m›\x1b[0m ${body}\r\n\r\n  ${scene.live.replaceAll("\n", "\r\n  ")}`
+      : "Ready\r\n› " + body + "\r\n• " + reply + "\r\n› ";
     paint();
   }
   if (!native) return;
   if (!nativePath) openNativeLog();
   const timestamp = new Date(Date.now() - age).toISOString();
-  const content = styled ? "Exact RGB and modifiers\nIndexed colors"
+  const content = scene?.reply ?? (styled ? "Exact RGB and modifiers\nIndexed colors"
     : `Archived ${agent} answer to **${body}** with \`code\`\n\n` +
     (body === "long proof" ? Array.from({ length: 60 }, (_, i) => `Proof row ${i + 1}`).join("\n")
-      : body === "sample code" ? "\`\`\`js\nconst evidence = 42;\n\`\`\`\nDone." : "Finished.");
+      : body === "sample code" ? "\`\`\`js\nconst evidence = 42;\n\`\`\`\nDone." : "Finished."));
+  if (scene?.file) writeFileSync(scene.file, scene.contents);
   if (body === "add fib") writeFileSync("fib.js", "export const fib = (n) => n < 2 ? n : fib(n - 1) + fib(n - 2);\n");
   if (body === "replace fib") writeFileSync("fib.js", "future file state\nsecond line\n");
   const id = String(ordinal++);
@@ -258,6 +274,7 @@ function question(value, native, age = 0) {
 }
 
 let buffered = "";
+const colors = {};
 process.stdin.on("data", chunk => {
   buffered += chunk;
   while (buffered.length) {
@@ -280,6 +297,14 @@ process.stdin.on("data", chunk => {
     if (buffered.startsWith(pasteStart)) {
       pasted = true;
       buffered = buffered.slice(pasteStart.length);
+      continue;
+    }
+    if (buffered.startsWith("\x1b]")) {
+      const color = /^\x1b\](10|11);rgb:([a-f0-9]{4})\/([a-f0-9]{4})\/([a-f0-9]{4})\x1b\\/.exec(buffered);
+      if (!color) break;
+      colors[color[1]] = "#" + color.slice(2).map(component => component.slice(0, 2)).join("");
+      buffered = buffered.slice(color[0].length);
+      if (colors[10] && colors[11]) report(`Native theme ${colors[10]} ${colors[11]}`);
       continue;
     }
     if (buffered.startsWith("\x1b[A")) {

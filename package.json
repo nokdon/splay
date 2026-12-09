@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
-  "description": "A terminal multiplexer for coding agents and Git worktrees",
+  "description": "A multidimensional terminal interface for AI coding conversations",
   "engines": {
     "node": ">=22.13"
   },

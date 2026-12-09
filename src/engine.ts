@@ -587,7 +587,7 @@ export class Engine {
       if (existing && (!capture.previousKey || capture.status !== "complete")) return existing;
       const branch = required(this.store.branch(branchId), "Branch");
       const archive = () => JSON.stringify({ prompt: capture.prompt, reply: capture.reply, rendered: capture.rendered,
-        status: capture.status, incomplete: capture.status !== "complete" });
+        styleVersion: capture.rendered ? 2 : undefined, status: capture.status, incomplete: capture.status !== "complete" });
       const previous = capture.previousKey ? this.store.turn(turnId(capture.previousKey)) : undefined;
       if (previous) {
         // A terminal reply can be visible before the provider flushes its log.

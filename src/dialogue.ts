@@ -4,12 +4,13 @@ export interface DialogueFile {
   prompt: string;
   reply: string;
   rendered?: StyledLine[];
+  styleVersion?: number;
 }
 
 export function readDialogue(path: string, raw: string): DialogueFile {
   if (!path.endsWith(".turn.json")) return { prompt: "", reply: raw };
   const entry = JSON.parse(raw) as DialogueFile;
-  return { prompt: entry.prompt ?? "", reply: entry.reply ?? "", rendered: entry.rendered };
+  return { prompt: entry.prompt ?? "", reply: entry.reply ?? "", rendered: entry.rendered, styleVersion: entry.styleVersion };
 }
 
 export function replyLines(reply: string): { text: string; language?: string }[] {

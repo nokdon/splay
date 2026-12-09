@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { palette, rgbSgr } from "./theme";
+import { rgbSgr } from "./theme";
 import type { CellRun, PatchSource } from "./types";
 
 interface Pixels {
@@ -62,7 +62,6 @@ export async function renderReplyImage(target: string, width: number, snapshot?:
     const scale = Math.min(1, width / size.width, 72 / size.width, 40 / size.height);
     const columns = Math.max(1, Math.floor(size.width * scale));
     const height = Math.max(1, Math.floor(size.height * scale));
-    const background = [palette.canvas >> 16, (palette.canvas >> 8) & 255, palette.canvas & 255];
     const color = (x: number, y: number): number | undefined => {
       if (y >= height) return;
       const fromX = Math.floor(x * size.width / columns);
@@ -71,17 +70,15 @@ export async function renderReplyImage(target: string, width: number, snapshot?:
       const toY = Math.floor((y + 1) * size.height / height);
       const colors = [0, 0, 0];
       let opacity = 0;
-      let count = 0;
       for (let py = fromY; py < toY; py++) {
         for (let px = fromX; px < toX; px++) {
           const alpha = pixels.get(px, py, 3) / 255;
           if (alpha) opacity += alpha;
-          for (let channel = 0; channel < 3; channel++) colors[channel] += pixels.get(px, py, channel) * alpha + background[channel] * (1 - alpha);
-          count++;
+          for (let channel = 0; channel < 3; channel++) colors[channel] += pixels.get(px, py, channel) * alpha;
         }
       }
       if (!opacity) return;
-      return colors.reduce((rgb, channel) => rgb * 256 + Math.round(channel / count), 0);
+      return colors.reduce((rgb, channel) => rgb * 256 + Math.round(channel / opacity), 0);
     };
     return Array.from({ length: Math.ceil(height / 2) }, (_, row) => Array.from({ length: columns }, (_, x): CellRun => {
       const upper = color(x, row * 2);

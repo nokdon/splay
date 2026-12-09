@@ -10,6 +10,7 @@ async function main(): Promise<void> {
     allowPositionals: true,
     options: {
       help: { type: "boolean", short: "h" },
+      version: { type: "boolean", short: "v" },
       task: { type: "string" },
       agent: { type: "string" },
       opaque: { type: "boolean" },
@@ -17,14 +18,18 @@ async function main(): Promise<void> {
       shutdown: { type: "boolean" },
     },
   });
+  if (values.version) {
+    process.stdout.write(`splay ${require("../package.json").version}\n`);
+    return;
+  }
   if (values.help) {
     process.stdout.write(`Usage: splay [--task NAME] [--agent codex|agy|claude|shell] [--opaque] [REPOSITORY]
        splay --worktree [--task NAME] [REPOSITORY]
-       splay --shutdown
+       splay --shutdown | --version
 
 Open or reattach to interactive worktree terminals. The current directory
 is used when no repository is given.
---opaque uses a solid espresso background for this launch.
+--opaque uses a solid neutral background for this launch.
 Ctrl+B opens the command palette, including Detach and keyboard shortcuts.
 Ctrl+G opens Diffs.
 Ctrl+Up/Down, Alt+Up/Down, or Alt+wheel visits turns. Esc returns to Live.
