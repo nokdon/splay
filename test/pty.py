@@ -232,7 +232,8 @@ class Pty:
         elapsed = (end - start) / 1e6
         if elapsed >= 16 and self.slow_navigation is not None:
             reads = [(round((at - start) / 1e6, 2), length) for at, length in self.output_reads]
-            self.slow_navigation.append((elapsed, keys, reads, self.screen.completed_frames - baseline))
+            self.slow_navigation.append((elapsed, keys, reads, self.screen.completed_frames - baseline,
+                                         self.screen.completed_frames, start, end))
         return elapsed
 
     def resize(self, cols, rows):
@@ -1441,7 +1442,10 @@ def test_activation(env, folder, shell_job):
 
 def benchmark(env, info, gate, input_hz):
     assert info["turns"] == 600 and info["lines"] == 50000
-    term = terminal(env, info["repos"][0]["directory"])
+    trace = Path(env["SPLAY_STATE_DIR"], "benchmark-frames.json")
+    preload = "--require=" + json.dumps(str(ROOT / "test/benchmark-clock.cjs"))
+    options = f"{env.get('NODE_OPTIONS', '')} {preload}".strip()
+    term = terminal(dict(env, NODE_OPTIONS=options, SPLAY_BENCHMARK_TRACE=str(trace)), info["repos"][0]["directory"])
     term.slow_navigation = []
     term.input_interval_ns = 1_000_000_000 // input_hz if input_hz else 0
     try:
@@ -1515,8 +1519,15 @@ def benchmark(env, info, gate, input_hz):
             if p99 >= 16 or (gate == "max" and ordered[-1] >= 16):
                 slowed.append(title)
         if slowed:
-            for elapsed, keys, reads, frames in sorted(term.slow_navigation, reverse=True)[:8]:
+            timings = json.loads(trace.read_text()) if trace.exists() else []
+            for elapsed, keys, reads, frames, number, start, end in sorted(term.slow_navigation, reverse=True)[:12]:
                 print(f"Slow navigation {keys!r} in {elapsed:.2f} ms, {frames} frames, PTY reads (ms, bytes): {reads}", flush=True)
+                if 0 < number <= len(timings):
+                    received, written, cpu_us = timings[number - 1]
+                    if received is not None and start <= received <= written <= end:
+                        print(f"  Input to client {(received - start) / 1e6:.2f} ms, "
+                              f"client to frame {(written - received) / 1e6:.2f} ms ({cpu_us / 1000:.2f} ms CPU), "
+                              f"frame to PTY read {(end - written) / 1e6:.2f} ms", flush=True)
         assert not slowed, ", ".join(slowed) + f" exceeded the {gate} gate of 16 ms"
         print(f"Warm daemon to first native terminal: {(started - term.started) / 1e6:.2f} ms")
     finally:
