@@ -4,11 +4,12 @@ import type { Page, RenderLine } from "./page-worker";
 import { pageSize, type PatchSource, type Turn } from "./types";
 import type { Client } from "./wire";
 
-const pageCacheSize = 160;
+const rowCacheSize = 10_240;
 
 interface CachedPage {
   page: Page;
   at: number;
+  cost: number;
 }
 
 interface PageRequest {
@@ -35,6 +36,7 @@ export class Pager {
   private readonly worker = new Worker(join(__dirname, "page-worker.js"));
   private readonly descriptors = new Map<string, Promise<PatchSource>>();
   private readonly pages = new Map<string, CachedPage>();
+  private cachedRows = 0;
   private readonly totals = new Map<string, number>();
   private readonly requiredPages = new Set<string>();
   private readonly wantedPages = new Set<string>();
@@ -147,12 +149,19 @@ export class Pager {
             }
             return;
           }
-          const previous = this.pages.get(pageKey)?.page;
+          const previous = this.pages.get(pageKey);
           this.totals.set(key, page.total);
           this.pages.delete(pageKey);
-          this.pages.set(pageKey, { page, at: Date.now() });
-          if (this.pages.size > pageCacheSize) this.pages.delete(this.pages.keys().next().value!);
-          if (required && (!previous || previous.size !== page.size)) this.ready();
+          // Short Q&A pages should not crowd out diffs. The minimum bounds per-page overhead.
+          const cost = Math.max(16, page.rows.length);
+          this.pages.set(pageKey, { page, at: Date.now(), cost });
+          this.cachedRows += cost - (previous?.cost ?? 0);
+          while (this.cachedRows > rowCacheSize) {
+            const oldest = this.pages.keys().next().value!;
+            this.cachedRows -= this.pages.get(oldest)!.cost;
+            this.pages.delete(oldest);
+          }
+          if (required && (!previous || previous.page.size !== page.size)) this.ready();
         };
         this.waiting.push({ key: pageKey, source: descriptor, start, finish });
         this.dispatch();

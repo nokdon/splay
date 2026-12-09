@@ -1080,7 +1080,7 @@ def benchmark(env, info, gate):
                        lambda text, expected=4 if i % 2 == 0 else 1: any(
                            line.rsplit("│", 1)[-1].strip().startswith(f"fixture tool output line {expected:05}")
                            for line in text.splitlines()[2:4]))
-            for i in range(40)
+            for i in range(400)
         ]
         term.press(b"\x07", has("Native codex"))
         term.press(b"\x07", ready("Z119  R1B0T119"))

@@ -784,8 +784,8 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       pager.request(diff, Math.max(0, from - (replyCount ?? 0) - divider), room + 5);
     }
     // Queue the active page first, then warm a few turns while its frame is being prepared.
-    for (const step of [historyDirection, 2 * historyDirection, 3 * historyDirection, -historyDirection]) {
-      const neighbor = trail[index + step];
+    for (const step of [1, 2, 3, 4, 5, 6, -1]) {
+      const neighbor = trail[index + step * historyDirection];
       if (!neighbor) continue;
       if (historyMode !== "diff" && neighbor.dialogue) {
         pager.request(fileDocument(neighbor.dialogue.path, format, inner - 1, { root: nav.workspace.root, oid: neighbor.oid }),
