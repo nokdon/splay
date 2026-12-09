@@ -551,3 +551,39 @@ test("prunes empty forks and orphaned checkpoint refs without removing shared hi
   assert.equal(existsSync(surviving.path), true);
   engine.endPane(live.id);
 });
+
+test("incremental snapshots preserve a reader across background checkpoints and structural changes", async t => {
+  const { Navigation } = require("../dist/navigation");
+  const { repo, engine } = await fresh(t);
+  const space = await engine.attach(repo);
+  const main = space.mainBranchId;
+  const root = space.rootTurnId;
+  const peer = await engine.fork(root, main, "peer");
+  const before = engine.snapshot(true);
+  const nav = new Navigation(before, space.id);
+  const trail = nav.trail();
+  nav.scroll(23);
+
+  const first = await engine.checkpoint(peer.id, "First");
+  const second = await engine.checkpoint(peer.id, "Second");
+  await engine.rename(peer.id, "renamed");
+  const changes = engine.snapshotUpdates(before.revision);
+  assert.deepEqual(changes.turns.map(turn => turn.id), [first.id, second.id]);
+  assert.deepEqual(changes.branches.map(branch => branch.name), ["renamed"]);
+  nav.update(changes);
+  assert.equal(nav.trail(), trail);
+  assert.equal(nav.turn.id, root);
+  assert.equal(nav.offset, 23);
+  nav.x(1);
+  assert.equal(nav.branch.name, "renamed");
+  nav.z(1);
+  assert.equal(nav.turn.id, first.id);
+  assert.deepEqual(nav.trail().map(turn => turn.id), [root, first.id, second.id]);
+  assert.equal(engine.snapshotUpdates(changes.revision), null);
+
+  await engine.fork(second.id, peer.id, "nested");
+  assert.deepEqual(engine.snapshotUpdates(changes.revision), engine.snapshot(true));
+  const revision = engine.snapshot(true).revision;
+  for (let i = 0; i < 65; i++) await engine.rename(peer.id, "peer-" + i);
+  assert.deepEqual(engine.snapshotUpdates(revision), engine.snapshot(true));
+});

@@ -38,6 +38,7 @@ export interface Page {
 }
 
 export interface PageJob {
+  rows?: number;
   source: PatchSource;
   start: number;
 }
@@ -52,7 +53,7 @@ interface DiffLine {
 }
 
 interface DiffIndex {
-  rows: DiffLine[];
+  runs: (DiffLine & { start: number })[];
   old: number;
   next: number;
   remainingOld: number;
@@ -129,37 +130,63 @@ function highlight(text: string, language?: string): Span[] {
   return [{ text }];
 }
 
-function indexDiff(index: DiffIndex, line: string): void {
-  let row: DiffLine = {};
-  if (line.startsWith("diff --git ")) {
+// Consecutive additions, deletions and context lines have consecutive gutter
+// numbers. Store their initial coordinates once, including across page breaks.
+function indexDiff(index: DiffIndex, row: number, bytes: Buffer, start: number, end: number): void {
+  const marker = start < end ? bytes[start] : undefined;
+  let tone: Tone | undefined;
+  let old: number | undefined;
+  let next: number | undefined;
+  const header = () => bytes.toString("utf8", start, Math.min(end, start + 1024));
+  if (marker === 100 && header().startsWith("diff --git ")) {
     index.language = undefined;
     index.remainingOld = index.remainingNext = 0;
-    row = { tone: "file" };
-  } else if (line.startsWith("@@ ")) {
-    const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    tone = "file";
+  } else if (marker === 64 && header().startsWith("@@ ")) {
+    const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(header());
     if (match) {
       index.old = Number(match[1]);
       index.next = Number(match[3]);
       index.remainingOld = Number(match[2] ?? 1);
       index.remainingNext = Number(match[4] ?? 1);
     }
-    row = { tone: "hunk" };
+    tone = "hunk";
   } else if (index.remainingOld || index.remainingNext) {
-    if (line[0] === "+") {
-      row = { tone: "addition", next: index.next++, language: index.language };
+    if (marker === 43) {
+      tone = "addition";
+      next = index.next++;
       index.remainingNext--;
-    } else if (line[0] === "-") {
-      row = { tone: "deletion", old: index.old++, language: index.language };
+    } else if (marker === 45) {
+      tone = "deletion";
+      old = index.old++;
       index.remainingOld--;
-    } else if (line[0] === " ") {
-      row = { tone: "gutter", old: index.old++, next: index.next++, language: index.language };
+    } else if (marker === 32) {
+      tone = "gutter";
+      old = index.old++;
+      next = index.next++;
       index.remainingOld--;
       index.remainingNext--;
     }
-  } else if (line.startsWith("+++ ")) {
-    index.language = languages[extname(line.slice(4).replace(/"$/, "")).toLowerCase()];
+  } else if (marker === 43) {
+    const line = header();
+    if (line.startsWith("+++ ")) index.language = languages[extname(line.slice(4).replace(/"$/, "")).toLowerCase()];
   }
-  index.rows.push(row);
+  const last = index.runs.at(-1);
+  if (!last || last.tone !== tone) {
+    const language = old !== undefined || next !== undefined ? index.language : undefined;
+    index.runs.push({ start: row, tone, old, next, language });
+  }
+}
+
+function diffRunAt(index: DiffIndex, row: number): number {
+  let lo = 0;
+  let hi = index.runs.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (index.runs[mid].start <= row) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
 }
 
 function indexFile(source: PatchSource, fd: number): { index: Index; contents?: Buffer } {
@@ -168,11 +195,11 @@ function indexFile(source: PatchSource, fd: number): { index: Index; contents?: 
   let contents: Buffer | undefined;
   if (!index || size < index.bytes) {
     index = { bytes: 0, offsets: [0] };
-    if (source.kind === "diff") index.diff = { rows: [], old: 0, next: 0, remainingOld: 0, remainingNext: 0 };
+    if (source.kind === "diff") index.diff = { runs: [], old: 0, next: 0, remainingOld: 0, remainingNext: 0 };
   }
   if (size > index.bytes) {
     let base = index.bytes;
-    let ending = Buffer.alloc(0);
+    const prefix = index.diff ? Buffer.allocUnsafe(1024) : undefined;
     const chunk = Buffer.allocUnsafe(Math.min(size - base, 64 * 1024));
     while (base < size) {
       const count = readSync(fd, chunk, 0, Math.min(chunk.length, size - base), base);
@@ -183,17 +210,16 @@ function indexFile(source: PatchSource, fd: number): { index: Index; contents?: 
       let start = 0;
       for (let newline = buffer.indexOf(10); newline !== -1; newline = buffer.indexOf(10, start)) {
         if (index.diff) {
-          const firstBytes = ending.length
-            ? Buffer.concat([ending, buffer.subarray(start, Math.min(newline, start + 1024))]).toString()
-            : buffer.toString("utf8", start, Math.min(newline, start + 1024));
-          indexDiff(index.diff, firstBytes);
-          ending = Buffer.alloc(0);
+          const lineStart = index.offsets.at(-1)!;
+          if (lineStart >= base) indexDiff(index.diff, index.offsets.length - 1, buffer, start, newline);
+          else {
+            // A header can straddle read blocks or a later append.
+            const length = readSync(fd, prefix!, 0, Math.min(1024, base + newline - lineStart), lineStart);
+            indexDiff(index.diff, index.offsets.length - 1, prefix!, 0, length);
+          }
         }
         index.offsets.push(base + newline + 1);
         start = newline + 1;
-      }
-      if (index.diff && start < buffer.length && ending.length < 1024) {
-        ending = Buffer.concat([ending, buffer.subarray(start, start + 1024 - ending.length)]);
       }
       base += buffer.length;
     }
@@ -205,12 +231,13 @@ function indexFile(source: PatchSource, fd: number): { index: Index; contents?: 
   return { index, contents };
 }
 
-function diffLine(raw: string, info: DiffLine): RenderLine {
+function diffLine(raw: string, info: DiffLine, offset: number): RenderLine {
   const text = safeText(raw);
   if (info.tone === "file") return { tone: info.tone, spans: [{ text, sgr: "1" }] };
   if (info.tone === "hunk") return { tone: info.tone, spans: [{ text, sgr: ink.accent }] };
   const spans = info.language ? [{ text: text[0] }, ...highlight(text.slice(1), info.language)] : [{ text }];
-  return { spans, tone: info.tone, old: info.old, next: info.next };
+  return { spans, tone: info.tone, old: info.old === undefined ? undefined : info.old + offset,
+    next: info.next === undefined ? undefined : info.next + offset };
 }
 
 function markdown(text: string): Span[] {
@@ -345,7 +372,7 @@ async function replyPage(source: PatchSource, start: number): Promise<Page> {
   return { start, total: cached.rows.length, rows: visible, size };
 }
 
-async function page(source: PatchSource, start: number): Promise<Page> {
+async function page(source: PatchSource, start: number, rowsPerPage: number): Promise<Page> {
   if (source.kind === "reply" || source.kind === "code") return replyPage(source, start);
   // Keep the index and viewport reads on one descriptor in this dedicated worker.
   const fd = openSync(source.path, "r");
@@ -353,7 +380,7 @@ async function page(source: PatchSource, start: number): Promise<Page> {
     const { index, contents } = indexFile(source, fd);
     const { offsets, bytes } = index;
     const total = offsets.length - Number(offsets.at(-1) === bytes);
-    const end = Math.min(start + pageSize, total);
+    const end = Math.min(start + rowsPerPage, total);
     const rows: RenderLine[] = [];
     if (start >= end) return { start, total, rows, size: bytes };
     const from = offsets[start];
@@ -361,6 +388,7 @@ async function page(source: PatchSource, start: number): Promise<Page> {
     const length = to - from;
     const chunk = contents?.subarray(from, to) ?? (length <= 256 * 1024 ? Buffer.allocUnsafe(length) : null);
     const actual = contents ? length : chunk ? readSync(fd, chunk, 0, length, from) : 0;
+    let runIndex = index.diff ? diffRunAt(index.diff, start) : -1;
     for (let i = start; i < end; i++) {
       const lineLength = Math.min(maxLineBytes, (offsets[i + 1] ?? bytes) - offsets[i]);
       const relative = offsets[i] - offsets[start];
@@ -372,7 +400,12 @@ async function page(source: PatchSource, start: number): Promise<Page> {
         const bytesRead = readSync(fd, lineBuffer, 0, lineLength, offsets[i]);
         line = lineBuffer.toString("utf8", 0, bytesRead);
       }
-      rows.push(index.diff ? diffLine(line, index.diff.rows[i] ?? {}) : { spans: [{ text: safeText(line) }] });
+      if (index.diff) {
+        if (index.diff.runs[runIndex + 1]?.start === i) runIndex++;
+        const run = index.diff.runs[runIndex];
+        const indexed = run && i < offsets.length - 1;
+        rows.push(indexed ? diffLine(line, run, i - run.start) : diffLine(line, {}, 0));
+      } else rows.push({ spans: [{ text: safeText(line) }] });
     }
     return { start, total, rows, size: bytes };
   } finally {
@@ -382,8 +415,8 @@ async function page(source: PatchSource, start: number): Promise<Page> {
 
 parentPort!.on("message", async (jobs: PageJob[]) => {
   const results: PageResult[] = [];
-  for (const { source, start } of jobs) {
-    try { results.push({ page: await page(source, start) }); }
+  for (const { source, start, rows = pageSize } of jobs) {
+    try { results.push({ page: await page(source, start, rows) }); }
     catch (error) { results.push({ error: error instanceof Error ? error.message : String(error) }); }
   }
   parentPort!.postMessage(results);

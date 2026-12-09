@@ -178,6 +178,9 @@ async function serve(paths: Runtime): Promise<void> {
           result = snapshot;
           break;
         }
+        case "snapshotUpdates":
+          result = engine.snapshotUpdates(integer(parameters.revision, 0, Number.MAX_SAFE_INTEGER));
+          break;
         case "snapshotIfChanged":
           result = engine.snapshotIfChanged(integer(parameters.revision, 0, Number.MAX_SAFE_INTEGER));
           break;

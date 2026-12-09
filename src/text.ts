@@ -21,9 +21,28 @@ export function ellipsis(text: string, width: number): string {
 
 export function wrapLine(text: string, width: number): string[] {
   const rows: string[] = [];
+  if (width <= 1) return [text];
+  const ascii = /^[\x20-\x7e]*$/.test(text);
+  const ansi = !ascii && /[\x1b\x9b]/.test(text);
   let rest = text;
-  while (cellWidth(rest) > width && width > 1) {
-    let prefix = clip(rest, width);
+  while (rest.length) {
+    let end = width;
+    if (ascii) {
+      if (rest.length <= width) break;
+    } else if (ansi) {
+      if (cellWidth(rest) <= width) break;
+      end = clip(rest, width).length;
+    } else {
+      let columns = 0;
+      end = 0;
+      for (const char of rest) {
+        columns += cellWidth(char);
+        if (columns > width) break;
+        end += char.length;
+      }
+      if (end === rest.length) break;
+    }
+    let prefix = rest.slice(0, end);
     const space = prefix.lastIndexOf(" ");
     if (space > Math.floor(prefix.length / 2)) prefix = prefix.slice(0, space);
     if (!prefix) break;
