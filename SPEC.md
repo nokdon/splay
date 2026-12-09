@@ -1,4 +1,4 @@
-# Splay — Terminal Multiplexer for Git Worktrees
+# Splay — Multidimensional Terminal Interface
 
 ## 1. Architecture
 
@@ -10,9 +10,11 @@ Keep the SQLite WAL DAG, scratch indexes, private `refs/splay/*` checkpoint refs
 
 ## 2. Layout
 
-The outer UI uses the host terminal's default background for the canvas and espresso tints for panels, selections, and diffs. The command palette can save a solid espresso background preference, and `--opaque` selects solid backgrounds for a launch. Two-line space rows show the task name, repository, and worktree count. Worktree rows show agent activity and right-aligned nonzero diff stats. The warm taupe tree connectors span subtitles and spacer rows, with amber marking the active branch's lineage. The sidebar offers **new**, **menu**, collapse, and help controls. Right-clicking a row opens its anchored context menu. A new task has an independent root worktree and conversation.
+The canvas, sidebar, tab bar, reply history, and checkpoint drawer inherit the terminal defaults through SGR 39 and 49. Accents, secondary labels, and syntax highlighting use the terminal's ANSI palette. The client queries the outer terminal's foreground and background with OSC 10 and 11. When available, those values inform floating panel contrast and color queries from the native CLI. The terminal controls window opacity. The saved transparent or solid preference applies across upgrades, and `--opaque` uses a neutral solid background for one launch. Explicit colors and attributes from the native CLI still render through headless xterm.
 
-A single top bar above the pane shows padded sibling branch tabs and **+** on the left. The active tab uses toasted-peach with dark text. Historical forks show the originating checkpoint's short hash when the tabs leave room. The live or Z/X coordinate and **Diffs** badge are pinned to the right. The PTY receives the terminal width minus the sidebar and divider, and the terminal height minus the top bar. Layout changes propagate new sizes to the running application.
+Two-line space rows show the task name, repository, and worktree count. Worktree rows show the provider, activity, and nonzero diff stats. Tree connectors carry the active lineage through subtitles and spacer rows. The sidebar offers **new**, **menu**, collapse, and help controls. Right-clicking a row opens its anchored context menu. Each task has an independent root worktree and conversation.
+
+A single top bar shows sibling tabs and **+** on the left. The active tab is bold and underlined. Historical forks show their originating checkpoint's short hash when the tabs leave room. The live or Z/X coordinate and **Diffs** badge stay pinned to the right. The PTY receives the terminal width minus the sidebar and divider, and the terminal height minus the top bar. Layout changes propagate new sizes to the native application.
 
 PTY activity is inferred from output, idle time, and bells. The active branch can show its provider's own approval UI. Background attention never takes keyboard focus.
 

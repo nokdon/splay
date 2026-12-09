@@ -1,117 +1,104 @@
 # Splay
 
-**Move through prompts, branches, and spaces. Keep your place.**
+**AI conversations are a space, not a stream.**
 
-Splay is a terminal workspace for coding agents. Jump to an earlier prompt, fork an alternative in its own worktree, and switch tasks without losing where you were reading.
+Move through your coding conversations in four directions. Revisit an earlier prompt, fork another approach, switch tasks, and return exactly where you left off.
 
-Run **Codex, Claude Code, or Antigravity** through their native CLIs, with your existing logins.
+[Install](#install) · [Watch the MP4](docs/demo.mp4) · [Keys](#keys)
 
-[Install](#install) · [Try the navigation](#try-the-navigation) · [Conversation forks](#conversation-forks) · [Keys](#keys)
+![Splay in action. Revisit a cache implementation, fork it, and switch tasks without losing your place.](docs/demo.gif)
 
-![Splay showing the retry-backoff worktree, two earlier turns, and a syntax-highlighted Git diff](docs/splay.png)
+Use the native **Codex**, **Claude Code**, and **Antigravity** CLIs with your existing logins. Splay runs on Linux and macOS (Apple Silicon and Intel). The demo uses scripted agent replies in the real application, including real checkpoints and isolated worktrees.
 
-## Four ways to move
+## Four directions
 
-| Direction | What you explore | Controls |
+| Axis | Where you go | Key |
 | --- | --- | --- |
-| **Content · Y** | Read within the selected reply | ↑ / ↓, Page Up / Down, or the mouse wheel in history |
-| **History · Z** | Jump between prompts, replies, and their code changes | Alt+↑ / ↓ |
-| **Branches · X** | Move between related approaches | Alt+← / → |
-| **Spaces · W** | Switch between tasks or repositories | Alt+1…9, or Ctrl+B → **Switch space** |
+| **Y · Content** | Scroll within one reply | ↑ / ↓, Page Up / Down, or mouse wheel in history |
+| **Z · History** | Step through prompts, replies, and their code checkpoints | Alt+↑ / ↓ |
+| **X · Alternatives** | Move between different approaches to the same task | Alt+← / → |
+| **W · Spaces** | Switch tasks or repositories | Alt+1…9, or Ctrl+B → **Switch space** |
 
-A turn in conversation history contains a prompt, its reply, and a code checkpoint. A space groups a task's branches. You can have several spaces in the same repository.
-
-Splay remembers your reading position in each turn. A shorter branch opens at its latest available turn, and returning restores the deeper position. Switching spaces restores the branch, turn, and view you left behind.
+Each turn remembers its own reading position, including questions that changed no files. If a branch has fewer turns, Splay brings back your requested depth when you return to a branch that has it. Switching spaces restores the branch, turn, and reading position you left behind.
 
 ## Install
 
-Linux and macOS (Apple Silicon and Intel). Requires Node.js 22.13+, npm, and Git. Install and sign in to the agent CLI you want to use.
+You need Node.js 22.13 or later, npm, Git, and a signed-in agent CLI.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/nokdon/splay/main/install.sh | sh
-```
-
-```sh
 cd path/to/your/repo
 splay
 ```
 
-Splay opens Codex when available and your shell otherwise. Use `splay --agent claude` for Claude Code or `splay --agent agy` for Antigravity.
+Splay opens Codex when available and your shell otherwise. Use `splay --agent claude` or `splay --agent agy` to choose another agent. Try two prompts, press **Alt+↑** to revisit a reply, then **b** to fork. **Esc** returns you to the live agent.
 
 <details>
-<summary>PATH, updates, and build tools</summary>
+<summary>PATH, pinned installs, and updates</summary>
 
-The installer puts `splay` in `~/.local/bin`. If your shell can't find it, add the directory to your PATH.
+The installer links `splay` into `~/.local/bin`. Add that directory to your shell's PATH if needed. In Fish, use `fish_add_path ~/.local/bin`. The installer needs no `sudo`.
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-For Fish, use `fish_add_path ~/.local/bin`. Rerun the install command to update. The package lives in `$XDG_DATA_HOME/splay` or `~/.local/share/splay` by default.
+To pin an install, set `SPLAY_VERSION` to a Git tag or full commit SHA. You can also fetch the installer from that same revision.
 
-The installer keeps the running daemon's files available during an update. A new client checks the daemon's build before attaching. When you're ready to stop the old terminals, run `splay --shutdown`, then reopen Splay. Detaching normally leaves your terminals running.
+```sh
+ref=YOUR_COMMIT_SHA
+curl -fsSL "https://raw.githubusercontent.com/nokdon/splay/$ref/install.sh" | SPLAY_VERSION="$ref" sh
+splay --version
+```
+
+Rerun the installer to update. The new client keeps running sessions in the old daemon until you explicitly stop it. When you are ready to close those terminals, run `splay --shutdown`, then `splay`. Saved worktrees, checkpoints, and provider session IDs stay available. To uninstall the command, stop the daemon when ready and unlink the installer-created `~/.local/bin/splay` symlink. Installed builds are kept under `$XDG_DATA_HOME/splay` (default `~/.local/share/splay`) and session data under `$XDG_STATE_HOME/splay` (default `~/.local/state/splay`). Git worktrees and native provider records have their own storage.
 
 If `node-pty` needs to build from source, install Apple's Command Line Tools on macOS (`xcode-select --install`) or Python 3, make, and a C++ compiler on Linux.
 
 </details>
 
-## Try the navigation
+## Three ways to fork
 
-Start with two completed prompts in a coding session. For example, ask the agent to make a small code change, then ask for a refinement.
+Press **b** in history to restore that turn's code in a new Git worktree. The menu lets you choose how the agent starts.
 
-1. **Go back.** Press **Alt+↑** to open the latest completed turn. Press it again to visit an earlier prompt.
-2. **Fork here.** Press **b**. Choose **Continue with** for a native fork, **Fork with context** to carry recorded text to any supported agent, or **New session** to start with the code alone.
-3. **Move across.** Press **Alt+↑** to enter history on the new branch, then **Alt+← / →** to move between related branches. Stop partway through a reply.
-4. **Change spaces.** Open **Ctrl+B → New chat / task in repo**. Use the sidebar or **Alt+1…9** to return to the previous space.
-5. **Pick up where you left off.** Your selected branch, turn, and reading position are restored. Press **Esc** to return to the live agent.
+| Mode | What the agent gets |
+| --- | --- |
+| **Continue with** | An independent native session through the selected verified turn, using the original provider. |
+| **Fork with context** | A fresh session with the recorded prompts and replies through that turn. Choose any supported receiving agent. |
+| **New session** | A fresh agent or shell at the selected code checkpoint. |
 
-## Conversation forks
+Native forks support historical boundaries in Codex and Claude Code when Splay can verify them. Antigravity 1.5.27 exposes native forking at the latest verified turn. Claude Code 2.1.120 crashes on interactive resume. Version 2.1.121 passed local-endpoint integration tests. [Provider requirements and verification](SPEC.md#3-worktrees-and-checkpoints)
 
-Every fork restores the selected code checkpoint in its own worktree. The menu controls what the agent receives.
+Context forks submit no setup request. The recorded text uses the receiving model's context window on the next request. Splay can recover incomplete older replies from provider transcripts and event logs. If a gap remains, the fork menu shows the affected turns and asks you to approve the available partial context.
 
-- **Continue with** creates an independent native conversation with the original provider through the selected supported turn.
-- **Fork with context** starts a new conversation with the recorded prompts and replies through that turn, including Q&A. Choose any supported installed agent. The transferred text uses context tokens on your next request and is subject to the receiving model's limits.
-- **New session** starts a fresh agent or shell with the selected code.
+## Stay in the session
 
-| Provider | Continue natively | Transfer recorded text |
-| --- | --- | --- |
-| Codex | Historical turns with a verified native boundary | App Server with `thread/inject_items` |
-| Claude Code | Historical turns with a verified message UUID. Interactive resume requires a version without the 2.1.120 crash | Quoted history through `--append-system-prompt-file` |
-| Antigravity | Latest verified completed turn only on the tested 1.5.27 CLI | Quoted history through ACP with context append support |
-
-Splay looks for full replies in the original event streams and provider transcripts when an older archive is incomplete. If gaps remain, the fork menu shows the affected turns and the text it can carry. Choose **Transfer partial context** to proceed. Fork errors stay open until dismissed. Splay resumes identified native sessions through the same provider profile when their files are available. Claude's file-undo history starts at the fork.
-
-## Keep the result you want
-
-Use **Ctrl+G** to review diffs. **Apply** checks for conflicts before updating your source checkout. **Export** puts the changes on a regular Git branch.
-
-Choose **Detach** in the palette to leave sessions running. Run `splay` again to reattach. `splay --task "Cache headers"` opens a separate chat in the same repo.
-
-When a managed agent exits, Splay opens your shell in the same worktree. Run commands there or choose **Ctrl+B → Resume** to reopen the saved conversation. Agents you launch from that shell run as ordinary shell commands.
+- **Review:** Read formatted replies, fenced code, supported math, and rendered plots. Press **c** for code only or **d** for the selected turn's syntax-highlighted diff.
+- **Keep an approach:** Open **Ctrl+G** to compare branches, conflict-check and apply changes to the source checkout, or export a regular Git branch.
+- **Leave and return:** Detach to keep native agents running. When an agent exits, its worktree drops to your shell. Choose **Ctrl+B → Resume** to reopen its saved conversation.
+- **Start a new task:** Use **Ctrl+B → New chat / task in repo** for an independent space, or **Attach another repo**.
 
 ## Keys
 
 | Key | Action |
 | --- | --- |
+| Ctrl+B | Search commands and spaces |
 | Ctrl+G | Open the checkpoint drawer |
-| Ctrl+B | Search commands and switch spaces |
-| b in history | Fork from the selected turn |
-| d / c in history | Toggle diff-only / code-only view |
+| Alt+wheel | Step through turns |
 | Ctrl+Shift+↑ / ↓ | Cycle through spaces |
-| Esc | Return to the live agent from history |
+| b in history | Fork at the selected turn |
+| d / c in history | Toggle diff-only / code-only view |
+| y in history or the drawer | Copy with OSC 52 |
+| Esc | Return to the live agent |
 
-Click sidebar rows or tabs to switch. Right-click a space or worktree for its actions. The sidebar's **? help** button lists the rest of the keys.
-
-<details>
-<summary>macOS keys and appearance</summary>
+Click sidebar rows or tabs to switch. Right-click for space and branch actions. The sidebar's **? help** lists the rest of the keys.
 
 On macOS, use Option+arrows. In Ghostty set `macos-option-as-alt = left`. In iTerm2 set the Left Option Key to **+Esc** under **Profiles → Keys**. Ctrl+arrows also work when the desktop delivers them. [Ghostty settings](https://ghostty.org/docs/config/reference#macos-option-as-alt) · [iTerm2 keys](https://iterm2.com/documentation-preferences-profiles-keys.html)
 
-Splay inherits your terminal's window translucency. Use **Toggle Transparent / Solid Background** in the palette to save a preference, or `splay --opaque` for one launch with a solid espresso background.
-
-</details>
+Splay follows your terminal's colors and window transparency. Use **Toggle Transparent / Solid Background** in the palette to save a preference, or `splay --opaque` for a single launch with a solid neutral background.
 
 ## Development
+
+[![CI](https://github.com/nokdon/splay/actions/workflows/test.yml/badge.svg)](https://github.com/nokdon/splay/actions/workflows/test.yml) [![MIT license](https://img.shields.io/badge/license-MIT-666666)](LICENSE)
 
 ```sh
 git clone https://github.com/nokdon/splay.git
@@ -119,7 +106,7 @@ cd splay
 npm ci
 npm test
 npm run test:tty
-npm run bench
+npm run bench -- --input-hz 120
 ```
 
-`npm ci` builds the CLI. Run `npm run build` after editing and `node dist/splay.js /path/to/repo` to launch it. Terminal tests use Python 3 and tmux. `npm run test:live:fork -- codex` exercises a signed-in Codex CLI in disposable worktrees. `npm run test:claude:offline` exercises the installed Claude CLI with a local test endpoint. [Architecture and verification](SPEC.md) · [MIT license](LICENSE)
+`npm ci` builds the CLI. After editing, run `npm run build`, then `node dist/splay.js /path/to/repo`. Terminal tests use Python 3 and tmux. [Architecture and verification](SPEC.md) · [Rebuild the demo](docs/recording.md) · [MIT license](LICENSE)
