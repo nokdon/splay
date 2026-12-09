@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import base64
+from bisect import bisect_left
 import codecs
 import fcntl
 import json
@@ -22,6 +23,7 @@ import tempfile
 import termios
 import threading
 import time
+from typing import NamedTuple
 import unicodedata
 from uuid import uuid4
 
@@ -45,6 +47,21 @@ QUERY = b"\x1b[?2026$p"
 SYNC_ON = b"\x1b[?2026h"
 SYNC_OFF = b"\x1b[?2026l"
 CSI = re.compile(r"\x1b\[([0-?]*)[ -/]*([@-~])")
+FRAME_LIMIT_MS, HOSTED_P95_LIMIT_MS = 16, 10
+
+
+class FrameSample(NamedTuple):
+    keys: bytes
+    number: int
+    sent_at: int
+    read_at: int
+
+
+class Latency(NamedTuple):
+    p50: float
+    p95: float
+    p99: float
+    maximum: float
 
 
 class Screen:
@@ -143,10 +160,9 @@ class Pty:
         self.colors = colors
         self.output = bytearray()
         self.unread = None
-        self.slow_navigation = None
-        self.output_reads = []
         self.input_interval_ns = 0
         self.last_input_ns = 0
+        self.last_frame_ns = 0
         self.started = time.perf_counter_ns()
         self.process = subprocess.Popen(
             command, cwd=ROOT, env=env, stdin=self.slave, stdout=self.slave,
@@ -189,8 +205,6 @@ class Pty:
                 break
             timestamp = time.perf_counter_ns()
             data.extend(chunk)
-        if self.slow_navigation is not None:
-            self.output_reads.append((timestamp, len(data)))
         self.output.extend(data)
         if self.support_sync and not self.replied and QUERY in self.output:
             self.replied = True
@@ -222,19 +236,14 @@ class Pty:
             if remaining > 0:
                 time.sleep(remaining / 1e9)
         baseline = self.screen.completed_frames
-        self.output_reads.clear()
         start = time.perf_counter_ns()
         self.last_input_ns = start
         os.write(self.master, keys)
         end = self.wait(lambda text: predicate(text) and (
             not synchronized or self.screen.completed_frames > baseline
         ) and not self.screen.inside_frame, after=start)
-        elapsed = (end - start) / 1e6
-        if elapsed >= 16 and self.slow_navigation is not None:
-            reads = [(round((at - start) / 1e6, 2), length) for at, length in self.output_reads]
-            self.slow_navigation.append((elapsed, keys, reads, self.screen.completed_frames - baseline,
-                                         self.screen.completed_frames, start, end))
-        return elapsed
+        self.last_frame_ns = end
+        return (end - start) / 1e6
 
     def resize(self, cols, rows):
         complete = self.screen.completed_frames
@@ -1440,23 +1449,78 @@ def test_activation(env, folder, shell_job):
     print("Shutdown reaped a detached job group, and restart recovered both a legacy Q&A and an identified native session")
 
 
+def frame_latency(sample, inputs, frames):
+    assert 0 < sample.number <= len(frames), f"Missing trace for frame {sample.number} after {sample.keys!r}"
+    inputs_seen, started, flushed, cpu_us = frames[sample.number - 1]
+    assert 0 < inputs_seen <= len(inputs), f"Invalid input count for frame {sample.number}"
+    # One escape sequence can span multiple stdin chunks. Start at its first byte.
+    index = bisect_left(inputs, sample.sent_at, hi=inputs_seen)
+    assert index < inputs_seen, f"Frame {sample.number} has no input after {sample.keys!r} was sent"
+    received = inputs[index]
+    assert sample.sent_at <= received <= started <= min(flushed, sample.read_at), (
+        f"Inconsistent timestamps for frame {sample.number} after {sample.keys!r}"
+    )
+    # The PTY reader can wake before the writer samples the return of write().
+    return ((received - sample.sent_at) / 1e6, (flushed - received) / 1e6,
+            (sample.read_at - sample.sent_at) / 1e6, (sample.read_at - started) / 1e6, cpu_us / 1000)
+
+
+def summarize_latency(values):
+    ordered = sorted(values)
+    return Latency(*(ordered[math.ceil(len(ordered) * percentile) - 1] for percentile in (0.50, 0.95, 0.99, 1)))
+
+
+def latency_failures(internal, wall, gate):
+    failures = []
+    if internal.maximum >= FRAME_LIMIT_MS:
+        failures.append(f"Splay max {internal.maximum:.2f} ms (requires < {FRAME_LIMIT_MS} ms)")
+    if gate == "max" and wall.maximum >= FRAME_LIMIT_MS:
+        failures.append(f"PTY max {wall.maximum:.2f} ms (requires < {FRAME_LIMIT_MS} ms)")
+    if gate in ("p99", "hosted") and wall.p99 >= FRAME_LIMIT_MS:
+        failures.append(f"PTY p99 {wall.p99:.2f} ms (requires < {FRAME_LIMIT_MS} ms)")
+    if gate == "hosted" and wall.p95 >= HOSTED_P95_LIMIT_MS:
+        failures.append(f"PTY p95 {wall.p95:.2f} ms (requires < {HOSTED_P95_LIMIT_MS} ms)")
+    return failures
+
+
+def test_benchmark_gates():
+    fast = summarize_latency([1] * 100)
+    one_slow = summarize_latency([1] * 99 + [16])
+    assert not latency_failures(fast, one_slow, "hosted")
+    assert latency_failures(one_slow, fast, "hosted") == ["Splay max 16.00 ms (requires < 16 ms)"]
+    assert latency_failures(fast, one_slow, "max") == ["PTY max 16.00 ms (requires < 16 ms)"]
+    assert latency_failures(fast, summarize_latency([1] * 94 + [10] * 6), "hosted") == [
+        "PTY p95 10.00 ms (requires < 10 ms)"
+    ]
+    assert latency_failures(fast, summarize_latency([1] * 98 + [16] * 2), "hosted") == [
+        "PTY p99 16.00 ms (requires < 16 ms)"
+    ]
+    event = FrameSample(b"\x1b[A", 1, 0, 7_000_000)
+    # An earlier unrelated input and a later chunk of the same key cannot move its start.
+    assert frame_latency(event, [-1, 1_000_000, 2_000_000], [[3, 5_000_000, 8_000_000, 1000]]) == (1, 7, 7, 2, 1)
+
+
 def benchmark(env, info, gate, input_hz):
     assert info["turns"] == 600 and info["lines"] == 50000
     trace = Path(env["SPLAY_STATE_DIR"], "benchmark-frames.json")
     preload = "--require=" + json.dumps(str(ROOT / "test/benchmark-clock.cjs"))
     options = f"{env.get('NODE_OPTIONS', '')} {preload}".strip()
     term = terminal(dict(env, NODE_OPTIONS=options, SPLAY_BENCHMARK_TRACE=str(trace)), info["repos"][0]["directory"])
-    term.slow_navigation = []
     term.input_interval_ns = 1_000_000_000 // input_hz if input_hz else 0
+
+    def sample(keys, predicate):
+        term.press(keys, predicate)
+        return FrameSample(keys, term.screen.completed_frames, term.last_input_ns, term.last_frame_ns)
+
     try:
         started = term.wait(has("Native codex"))
         term.press(b"\x07", ready("Z119  R1B0T119"))
         term.press(b"l", has("fixture tool output line 00001"))
         log_samples = [
-            term.press(WHEEL_DOWN if i % 2 == 0 else WHEEL_UP,
-                       lambda text, expected=4 if i % 2 == 0 else 1: any(
-                           line.rsplit("│", 1)[-1].strip().startswith(f"fixture tool output line {expected:05}")
-                           for line in text.splitlines()[2:4]))
+            sample(WHEEL_DOWN if i % 2 == 0 else WHEEL_UP,
+                   lambda text, expected=4 if i % 2 == 0 else 1: any(
+                       line.rsplit("│", 1)[-1].strip().startswith(f"fixture tool output line {expected:05}")
+                       for line in text.splitlines()[2:4]))
             for i in range(400)
         ]
         term.press(b"\x07", has("Native codex"))
@@ -1468,21 +1532,21 @@ def benchmark(env, info, gate, input_hz):
                 term.press(b"\x07", ready("Z119  R2B0T119"))
             for branch, depth_count in enumerate(info["repos"][repo - 1]["depths"]):
                 if branch:
-                    samples.append(term.press(ALT_RIGHT, ready(f"Z{depth_count}  R{repo}B{branch}T{depth_count:03}")))
+                    samples.append(sample(ALT_RIGHT, ready(f"Z{depth_count}  R{repo}B{branch}T{depth_count:03}")))
                 for depth in range(depth_count - 1, 0, -1):
-                    samples.append(term.press(b"k", ready(f"Z{depth}  R{repo}B{branch}T{depth:03}")))
+                    samples.append(sample(b"k", ready(f"Z{depth}  R{repo}B{branch}T{depth:03}")))
                 for depth in range(2, depth_count + 1):
-                    samples.append(term.press(b"j", ready(f"Z{depth}  R{repo}B{branch}T{depth:03}")))
+                    samples.append(sample(b"j", ready(f"Z{depth}  R{repo}B{branch}T{depth:03}")))
             term.press(ALT_LEFT * 2, ready(f"Z80  R{repo}B0T080"))
             for depth in range(81, 120):
-                samples.append(term.press(b"j", ready(f"Z{depth}  R{repo}B0T{depth:03}")))
+                samples.append(sample(b"j", ready(f"Z{depth}  R{repo}B0T{depth:03}")))
         term.press(b"\x07", has("Native codex"))
         states = [term.screen.text().split("pid=", 1)[1].split()[0]]
         for _ in range(2):
             term.press(ALT_RIGHT, lambda text: "Native codex" in text and not any("pid=" + pid in text for pid in states))
             states.append(term.screen.text().split("pid=", 1)[1].split()[0])
         inputs = [(ALT_LEFT, 1), (ALT_LEFT, 0), (ALT_RIGHT, 1), (ALT_RIGHT, 2)] * 30
-        panes = [term.press(key, has(f"pid={states[index]}")) for key, index in inputs]
+        panes = [sample(key, has(f"pid={states[index]}")) for key, index in inputs]
         main_z = []
         for repo, fixture in enumerate(info["repos"], start=1):
             if repo == 1:
@@ -1495,40 +1559,45 @@ def benchmark(env, info, gate, input_hz):
                 def active(depth):
                     label = f"R{repo}B{branch}T{depth:03}"
                     return lambda text: all(marker in text for marker in (f"[Z{depth}: {label}", f"Response for {label}", "diff --git"))
-                main_z.append(term.press(CTRL_RIGHT if branch else CTRL_UP, active(count)))
+                main_z.append(sample(CTRL_RIGHT if branch else CTRL_UP, active(count)))
                 for depth in range(count - 1, 0, -1):
-                    main_z.append(term.press(CTRL_UP, active(depth)))
+                    main_z.append(sample(CTRL_UP, active(depth)))
                 for depth in range(2, count + 1):
-                    main_z.append(term.press(CTRL_DOWN, active(depth)))
+                    main_z.append(sample(CTRL_DOWN, active(depth)))
         for repo in (1, 2):
             term.press(f"\x1b{repo}".encode(), has(f"Response for R{repo}B2T080"))
-        spaces = [term.press(f"\x1b{repo}".encode(), has(f"Response for R{repo}B2T080")) for repo in (1, 2) * 30]
+        spaces = [sample(f"\x1b{repo}".encode(), has(f"Response for R{repo}B2T080")) for repo in (1, 2) * 30]
         term.press(b"\x1b", has("Native codex"))
         term.recover()
-        slowed = []
+        assert trace.is_file(), "The benchmark client did not write its frame timing trace"
+        timings = json.loads(trace.read_text())
+        failures = []
+        slow_frames = []
         cadence = f"{input_hz} Hz input" if input_hz else "unrestricted input"
-        print(f"Navigation gate requires {gate} < 16 ms at {cadence}", flush=True)
+        wall_gate = f"{gate} < {FRAME_LIMIT_MS} ms" if gate != "hosted" else (
+            f"p95 < {HOSTED_P95_LIMIT_MS} ms and p99 < {FRAME_LIMIT_MS} ms"
+        )
+        print(f"Navigation gates at {cadence}. Splay key-to-flush max < {FRAME_LIMIT_MS} ms. PTY wall clock {wall_gate}.", flush=True)
         for title, values in (("Z drawer navigation", samples), ("Main-pane Z navigation", main_z),
                               ("Live PTY branch switch", panes), ("W space switch", spaces), ("50k log scroll", log_samples)):
-            ordered = sorted(values)
-            count = len(ordered)
-            p99 = ordered[math.ceil(count * .99) - 1]
-            print(f"{title} ({count} samples) p50={ordered[count//2]:.2f} ms "
-                  f"p95={ordered[math.ceil(count * .95) - 1]:.2f} ms p99={p99:.2f} ms "
-                  f"max={ordered[-1]:.2f} ms under16={sum(value < 16 for value in values)}/{count}", flush=True)
-            if p99 >= 16 or (gate == "max" and ordered[-1] >= 16):
-                slowed.append(title)
-        if slowed:
-            timings = json.loads(trace.read_text()) if trace.exists() else []
-            for elapsed, keys, reads, frames, number, start, end in sorted(term.slow_navigation, reverse=True)[:12]:
-                print(f"Slow navigation {keys!r} in {elapsed:.2f} ms, {frames} frames, PTY reads (ms, bytes): {reads}", flush=True)
-                if 0 < number <= len(timings):
-                    received, written, cpu_us = timings[number - 1]
-                    if received is not None and start <= received <= written <= end:
-                        print(f"  Input to client {(received - start) / 1e6:.2f} ms, "
-                              f"client to frame {(written - received) / 1e6:.2f} ms ({cpu_us / 1000:.2f} ms CPU), "
-                              f"frame to PTY read {(end - written) / 1e6:.2f} ms", flush=True)
-        assert not slowed, ", ".join(slowed) + f" exceeded the {gate} gate of 16 ms"
+            internal_ms, wall_ms = [], []
+            for value in values:
+                delivery, internal, wall, output, cpu = frame_latency(value, timings["inputs"], timings["frames"])
+                internal_ms.append(internal)
+                wall_ms.append(wall)
+                if max(internal, wall) >= FRAME_LIMIT_MS:
+                    slow_frames.append((max(internal, wall), title, value.keys, delivery, internal, wall, output, cpu))
+            summaries = [summarize_latency(durations) for durations in (internal_ms, wall_ms)]
+            for kind, durations, summary in zip(("Splay key to flush", "PTY wall clock"), (internal_ms, wall_ms), summaries):
+                print(f"{title} · {kind} ({len(durations)} samples) p50={summary.p50:.2f} ms "
+                      f"p95={summary.p95:.2f} ms p99={summary.p99:.2f} ms max={summary.maximum:.2f} ms "
+                      f"under16={sum(value < FRAME_LIMIT_MS for value in durations)}/{len(durations)}", flush=True)
+            failures.extend(f"{title}: {failure}" for failure in latency_failures(*summaries, gate))
+        for _, title, keys, delivery, internal, wall, output, cpu in sorted(slow_frames, reverse=True)[:12]:
+            print(f"Slow {title} {keys!r} · PTY {wall:.2f} ms, input delivery {delivery:.2f} ms, "
+                  f"Splay key to flush {internal:.2f} ms ({cpu:.2f} ms CPU), "
+                  f"write start to PTY read {output:.2f} ms", flush=True)
+        assert not failures, "\n".join(failures)
         print(f"Warm daemon to first native terminal: {(started - term.started) / 1e6:.2f} ms")
     finally:
         term.close()
@@ -1763,7 +1832,8 @@ def live_fork(env, folder, provider, inference_count=None, context_target=None, 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--benchmark", action="store_true")
-    parser.add_argument("--latency-gate", choices=("max", "p99"), default="max")
+    parser.add_argument("--latency-gate", choices=("max", "p99", "hosted"), default="max",
+                        help="PTY wall-clock gate. Hosted uses p95 < 10 ms and p99 < 16 ms. Splay always gates max < 16 ms.")
     parser.add_argument("--input-hz", type=int, help="Pace benchmark input at this rate while measuring complete frame latency")
     parser.add_argument("--live", choices=("codex", "agy", "claude"), nargs="+")
     parser.add_argument("--live-fork", choices=("codex", "agy", "claude"))
@@ -1808,6 +1878,7 @@ def main():
                 if args.benchmark:
                     benchmark(env, info, args.latency_gate, args.input_hz)
                 else:
+                    test_benchmark_gates()
                     test_daemon_lock(env)
                     test_daemon_startup(env, folder)
                     test_stale_daemon(env, folder)
