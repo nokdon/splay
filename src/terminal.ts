@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { Readable } from "node:stream";
 import { paneStyle } from "./cells";
-import { neutral, panelBackground, parseColor, rgbSgr, solidBackground, type TerminalColors } from "./theme";
+import { neutral, parseColor, rgbSgr, solidBackground, terminalPalette, type TerminalColors } from "./theme";
 import type { CellRun, PaneCursor, PaneMouse } from "./types";
 
 const esc = "\x1b";
@@ -52,6 +52,7 @@ export class TerminalScreen {
   private motion = false;
   private opaque = false;
   private hostColors: TerminalColors = {};
+  private hostPalette = terminalPalette(this.hostColors);
   private solid = solidBackground();
   private solidInk = rgbSgr(38, neutral.foreground) + ";";
 
@@ -91,6 +92,7 @@ export class TerminalScreen {
           const field = color[1] === "10" ? "foreground" : "background";
           if (value !== undefined && this.hostColors[field] !== value) {
             this.hostColors = { ...this.hostColors, [field]: value };
+            this.hostPalette = terminalPalette(this.hostColors);
             this.solid = solidBackground(this.hostColors.background);
             this.solidInk = this.hostColors.background === undefined ? rgbSgr(38, neutral.foreground) + ";" : "39;";
             if (this.opaque) this.previous = [];
@@ -155,7 +157,7 @@ export class TerminalScreen {
   }
 
   get colors(): TerminalColors { return this.hostColors; }
-  get panel(): string { return panelBackground(this.hostColors); }
+  get palette(): ReturnType<typeof terminalPalette> { return this.hostPalette; }
 
   copy(text: string): void {
     const bytes = Buffer.from(text);

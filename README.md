@@ -97,7 +97,7 @@ Scroll over the worktree list to browse it while the active branch stays open. C
 
 On macOS, use Option+arrows. In Ghostty set `macos-option-as-alt = left`. In iTerm2 set the Left Option Key to **+Esc** under **Profiles → Keys**. Ctrl+arrows also work when the desktop delivers them. [Ghostty settings](https://ghostty.org/docs/config/reference#macos-option-as-alt) · [iTerm2 keys](https://iterm2.com/documentation-preferences-profiles-keys.html)
 
-Splay follows your terminal's colors and window transparency. Use **Toggle Transparent / Solid Background** in the palette to save a preference, or `splay --opaque` for a single launch with a solid neutral background.
+Splay inherits your terminal background by default. The sidebar traces the active worktree's ancestry in amber. When the terminal reports its colors, active tabs and menus get a light tint and diff lines get green and red shading. Open `Ctrl+B` and choose **Toggle transparent background** to save a preference. `splay --opaque` uses a solid neutral background for one launch.
 
 ## Development
 

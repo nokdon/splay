@@ -1215,6 +1215,12 @@ def test_tree_and_background(env, folder):
     def launch(*args, colors=None):
         return terminal(env, repo, *args, track_colors=True, colors=colors)
 
+    def background(term, text):
+        style = term.screen.style_at(text)
+        color = re.search(r";48;2;(\d+);(\d+);(\d+)(?:;|$)", style)
+        assert color, style
+        return tuple(map(int, color.groups()))
+
     try:
         root = workspace["mainBranchId"]
         parent = fork(root, workspace["rootTurnId"], "parent")
@@ -1223,7 +1229,14 @@ def test_tree_and_background(env, folder):
         fork(parent, parent_tip, "other-child")
         middle = fork(parent, parent_tip, "ddd")
         origin = checkpoint(middle, "Fork origin")
-        fork(middle, origin["id"], "fork-3")
+        leaf = fork(middle, origin["id"], "fork-3")
+        leaf_tip = checkpoint(leaf, "Leaf checkpoint")["id"]
+        deep = fork(leaf, leaf_tip, "deep-branch")
+        deep_tip = checkpoint(deep, "Deep checkpoint")["id"]
+        fork(deep, deep_tip, "deep-final")
+        worktree = next(branch["path"] for branch in rpc(env, "snapshot", {"metadata": True})["branches"]
+                        if branch["id"] == middle)
+        Path(worktree, "base.txt").write_text("bounded cache\n")
         checkpoint(middle, "Parent moved on")
 
         term = launch()
@@ -1231,39 +1244,56 @@ def test_tree_and_background(env, folder):
             term.wait(has("Ready"))
             assert term.screen.style_at("Ready") == "0;39;49"
             assert not config.exists()
-            term.press(click(term, "fork-3", sidebar=True), has("from " + origin["oid"][:6]))
-            term.wait(has("Ready"))
 
             def branch_row(name):
                 return next(y for y, line in enumerate(term.screen.text().splitlines()) if name in line[:SIDEBAR])
 
-            accent = "0;36;"
-            muted = "0;39;49;2"
+            term.press(click(term, "deep-final", sidebar=True), has("deep-final"))
+            y = branch_row("deep-branch")
+            assert [term.screen.cells[r][8] for r in range(y, y + 4)] == ["├", "│", "│", "└"], term.screen.text()
+            assert all(term.screen.styles[r][8] == "0;33;49" for r in range(y, y + 4))
+            term.wait(has("Ready"))
+
+            term.resize(COLS, 18)
+            term.wait(has("worktrees"))
+            term.press(b"\x1b[<65;10;12M" * 3, lambda text: any("deep-final" in row[:SIDEBAR]
+                       for row in text.splitlines()[1:]))
+            y = branch_row("deep-branch")
+            assert [term.screen.cells[r][8] for r in range(y, y + 3)] == ["├", "│", "└"], term.screen.text()
+            term.resize(COLS, ROWS)
+            term.wait(lambda text: any("fork-3" in row[:SIDEBAR] for row in text.splitlines()[1:]))
+
+            term.press(click(term, "fork-3", sidebar=True), has("from " + origin["oid"][:6]))
+            term.wait(has("Ready"))
+            amber = "0;33;49"
+            normal = "0;39;49"
 
             def stroke(y, x, glyph, color):
                 assert term.screen.cells[y][x] == glyph, term.screen.text()
-                assert term.screen.styles[y][x].startswith(color), term.screen.styles[y][x]
+                assert term.screen.styles[y][x] == color, term.screen.styles[y][x]
 
             p = branch_row("parent")
             sibling = branch_row("other-child")
             ddd = branch_row("ddd")
             leaf = branch_row("fork-3")
-            stroke(p, 2, "├", accent)
-            stroke(sibling, 4, "├", accent)
-            stroke(sibling, 5, "─", muted)
+            stroke(p - 1, 2, "│", amber)
+            stroke(p, 2, "├", amber)
+            stroke(sibling, 4, "├", amber)
+            stroke(sibling, 5, "─", normal)
             for y in (p + 1, p + 2, sibling + 1, sibling + 2):
-                stroke(y, 4, "│", accent)
-                stroke(y, 2, "│", muted)
-            stroke(ddd, 4, "└", accent)
-            stroke(ddd + 1, 6, "│", accent)
-            stroke(ddd + 2, 6, "│", accent)
-            stroke(leaf, 6, "└", accent)
+                stroke(y, 4, "│", amber)
+                stroke(y, 2, "│", normal)
+            stroke(ddd, 4, "└", amber)
+            stroke(ddd + 1, 6, "│", amber)
+            stroke(ddd + 2, 6, "│", amber)
+            stroke(leaf, 6, "└", amber)
             for y in (leaf, leaf + 1, leaf + 2):
-                stroke(y, 2, "│", muted)
-                assert "…" not in "".join(term.screen.cells[y][:8])
+                stroke(y, 2, "│", normal)
+                assert not any(char in ".…" for char in term.screen.cells[y][:8])
 
             term.press(b"\x02", has("Type a command..."))
-            term.press(b"background\r", has("Solid background"))
+            term.press(b"background", has("Toggle transparent background"))
+            term.press(b"\r", has("Solid background"))
             assert term.screen.style_at("Ready").endswith(";48;2;25;27;30")
             assert term.screen.style_at("Native codex").endswith(";48;2;49;27;11")
             assert json.loads(config.read_text())["background"] == "opaque"
@@ -1283,14 +1313,37 @@ def test_tree_and_background(env, folder):
         finally:
             term.close()
 
+        term = launch(colors=("#dedbd6", "#151719"))
+        try:
+            term.wait(lambda text: "Ready" in text and term.screen.style_at("spaces").startswith("0;38;2;"))
+            assert term.screen.style_at("Ready") == "0;39;49"
+            assert term.screen.style_at("spaces").endswith(";49;1")
+            assert term.screen.style_at("Native codex").endswith(";48;2;49;27;11")
+            red, green, blue = background(term, "[Diffs]")
+            assert red > green > blue
+            term.press(click(term, "ddd", sidebar=True), has("Ready"))
+            term.press(b"\x07", lambda text: "+bounded cache" in text and "-baseline" in text)
+            assert term.screen.style_at("checkpoints") == "0;39;49"
+            red, green, blue = background(term, "+bounded cache")
+            assert green > max(red, blue)
+            red, green, blue = background(term, "-baseline")
+            assert red > max(green, blue)
+            term.press(b"\x07", has("Ready"))
+            term.recover()
+        finally:
+            term.close()
+
         term = launch("--opaque", colors=("rgb:2727/2929/2b2b", "#fafafa"))
         try:
             term.wait(has("Ready"))
             assert term.screen.style_at("Ready") == "0;39;48;2;250;250;250"
             term.press(b"theme\r", has("Native theme #27292b #fafafa"))
             term.press(b"\x02", has("Command Palette"))
-            assert ";48;2;230;230;230;" in term.screen.style_at("Command Palette")
-            assert term.screen.style_at("Fork worktree").endswith(";7;1")
+            panel = background(term, "Command Palette")
+            composer = background(term, "Type a command...")
+            assert 250 > panel[0] > panel[1] > panel[2]
+            assert all(fill < backdrop for fill, backdrop in zip(composer, panel))
+            assert background(term, "Fork worktree") == composer
             term.press(b"\x1b", lambda screen: "Command Palette" not in screen)
             assert json.loads(config.read_text())["background"] == "transparent"
             term.recover()

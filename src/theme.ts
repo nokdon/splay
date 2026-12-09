@@ -27,12 +27,25 @@ export function solidBackground(background?: number): string {
   return rgbSgr(48, background === undefined ? neutral.background : brightness(background) * 0x010101);
 }
 
-export function panelBackground(colors: TerminalColors): string {
-  const bg = colors.background;
-  if (bg === undefined) return "49";
-  const shade = brightness(bg) >= 128 ? 0 : 255;
-  const lift = (shift: number) => Math.round(((bg >>> shift) & 255) * 0.92 + shade * 0.08);
-  return rgbSgr(48, (lift(16) << 16) | (lift(8) << 8) | lift(0));
+function mix(from: number, to: number, amount: number): number {
+  const channel = (shift: number) => Math.round(((from >>> shift) & 255) * (1 - amount) + ((to >>> shift) & 255) * amount);
+  return (channel(16) << 16) | (channel(8) << 8) | channel(0);
+}
+
+export function terminalPalette({ foreground, background }: TerminalColors) {
+  const light = background !== undefined && brightness(background) >= 128;
+  const warmth = light ? 0x775331 : 0xf3bd81;
+  const tint = (color: number, amount: number) => background === undefined ? "49" : rgbSgr(48, mix(background, color, amount));
+  const secondary = foreground !== undefined && background !== undefined
+    ? rgbSgr(38, mix(foreground, background, 0.2)) : undefined;
+  return {
+    lineage: background === undefined ? ink.warning : rgbSgr(38, light ? 0x945312 : 0xefb46e),
+    pill: tint(warmth, 0.18),
+    panel: tint(warmth, 0.09),
+    addition: tint(0x529060, 0.16),
+    deletion: tint(0xb06465, 0.16),
+    secondary: (surface: string) => secondary ? `${secondary};${surface}` : `39;${surface};2`,
+  };
 }
 
 export function readTerminalColors(value: unknown): TerminalColors | undefined {
