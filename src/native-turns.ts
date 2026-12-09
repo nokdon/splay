@@ -5,7 +5,7 @@ export type NativeEvent =
   | { kind: "reply"; text: string; turnId?: string }
   | { kind: "gap" }
   | { kind: "end"; text?: string; at?: number; timePrecision?: number; turnId?: string; boundaryId?: string;
-      session?: NativeSession; transcriptDigest?: string; status?: DialogueStatus };
+      session?: NativeSession; transcriptDigest?: string; status?: DialogueStatus; completedResponse?: boolean };
 
 type Fields = Record<string, unknown>;
 
@@ -72,7 +72,8 @@ export function nativeEvents(agent: AgentName, value: unknown, cursor: number, c
       const status = payload.type === "task_complete" || payload.type === "turn_completed" ? "complete"
         : payload.type === "turn_failed" ? "failed" : "interrupted";
       return [{ kind: "end", text: text(payload.last_agent_message), at: timestamp(row.timestamp), turnId: turnId || undefined,
-        boundaryId: status === "complete" ? turnId || undefined : undefined, status }];
+        boundaryId: status === "complete" ? turnId || undefined : undefined, status,
+        completedResponse: status === "complete" && !payload.error && (!payload.status || payload.status === "completed") }];
     }
     return [];
   }
@@ -87,9 +88,13 @@ export function nativeEvents(agent: AgentName, value: unknown, cursor: number, c
     if (row.type === "assistant" && message.role === "assistant") {
       const stop = ["end_turn", "stop_sequence", "max_tokens", "refusal"].includes(text(message.stop_reason));
       const events = reply(value);
-      if (stop) events.push({ kind: "end", at: timestamp(row.timestamp),
-        boundaryId: message.stop_reason === "end_turn" || message.stop_reason === "stop_sequence" ? text(row.uuid) || undefined : undefined,
-        status: message.stop_reason === "max_tokens" ? "truncated" : "complete" });
+      if (stop) {
+        const successful = !row.isApiErrorMessage && !row.error;
+        const final = message.stop_reason === "end_turn" || message.stop_reason === "stop_sequence";
+        events.push({ kind: "end", at: timestamp(row.timestamp), boundaryId: successful && final ? text(row.uuid) || undefined : undefined,
+          status: !successful ? "failed" : message.stop_reason === "max_tokens" ? "truncated" : "complete",
+          completedResponse: successful && final && !!value.trim() });
+      }
       return events;
     }
     if (row.type === "result" || (row.type === "system" && row.subtype === "turn_duration")) {
@@ -111,7 +116,7 @@ export function nativeEvents(agent: AgentName, value: unknown, cursor: number, c
       const step = agyStep(row.step_index);
       const timePrecision = typeof row.created_at === "string" && /:\d\dZ$/.test(row.created_at) ? 1000 : 1;
       events.push({ kind: "end", at: timestamp(row.created_at), timePrecision, boundaryId: step === undefined ? undefined : String(step),
-        status: agyTruncation.test(value) ? "truncated" : "complete" });
+        status: agyTruncation.test(value) ? "truncated" : "complete", completedResponse: row.status === "DONE" });
     }
     return events;
   }

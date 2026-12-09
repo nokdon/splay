@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { buildId, upgradeMessage, wireVersion } from "./protocol";
 import { prepareRuntime, type Runtime } from "./runtime";
-import type { PaneFrame, PaneInfo, RequestMap } from "./types";
+import type { BranchNotice, PaneFrame, PaneInfo, RequestMap } from "./types";
 
 type Method = keyof RequestMap;
 export interface Call {
@@ -53,6 +53,8 @@ interface Response {
   error?: string;
   paneFrame?: PaneFrame;
   paneInfo?: PaneInfo;
+  notification?: BranchNotice;
+  notificationSounds?: boolean;
 }
 
 export function daemonSocketUnavailable(error: unknown): boolean {
@@ -66,14 +68,18 @@ export class Client {
   onChange?: (revision: number) => void;
   onPaneFrame?: (frame: PaneFrame) => void;
   onPaneInfo?: (info: PaneInfo) => void;
+  onNotification?: (notification: BranchNotice) => void;
+  onNotificationSounds?: (enabled: boolean) => void;
   onClose?: () => void;
 
   private constructor(private readonly socket: Socket) {
     listenFrames(socket, message => {
-      const { id, revision, result, error, paneFrame, paneInfo } = message as Response;
+      const { id, revision, result, error, paneFrame, paneInfo, notification, notificationSounds } = message as Response;
       if (revision !== undefined) this.onChange?.(revision);
       if (paneFrame) this.onPaneFrame?.(paneFrame);
       if (paneInfo) this.onPaneInfo?.(paneInfo);
+      if (notification) this.onNotification?.(notification);
+      if (notificationSounds !== undefined) this.onNotificationSounds?.(notificationSounds);
       if (id === undefined) return;
       const request = this.pending.get(id);
       if (!request) return;

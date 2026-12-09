@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 const { basename, dirname, join } = require("node:path");
 const { execFileSync } = require("node:child_process");
-const { appendFileSync, mkdirSync, readFileSync, writeFileSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } = require("node:fs");
 const { randomUUID } = require("node:crypto");
 const { createInterface } = require("node:readline");
 
@@ -180,6 +180,18 @@ function submit() {
     report("Do you want to proceed?\r\n1. Yes, proceed\r\n2. No");
     return;
   }
+  if (process.env.SPLAY_MOCK_NOTICE_RELEASE && submitted.startsWith("notify-later ")) {
+    const release = process.env.SPLAY_MOCK_NOTICE_RELEASE;
+    const body = submitted.slice("notify-later ".length);
+    report("Waiting to answer " + body);
+    const waiting = setInterval(() => {
+      if (!existsSync(release)) return;
+      unlinkSync(release);
+      clearInterval(waiting);
+      question("ask " + body, true);
+    }, 20).unref();
+    return;
+  }
   if (submitted === "cwd") return report("CWD " + process.cwd());
   report("Input " + submitted);
 }
@@ -255,6 +267,12 @@ function question(value, native, age = 0) {
   if (agent === "codex") {
     const turnId = randomUUID();
     const event = payload => ({ type: "event_msg", timestamp, payload: { ...payload, turn_id: turnId } });
+    if (body === "notification approval") {
+      writeEvents([event({ type: "user_message", message: body })]);
+      report("Approve the fixture command?");
+      process.stdout.write("\x1b]9;Approval requested: fixture command\x07".repeat(2));
+      return;
+    }
     writeEvents([
       event({ type: "item_completed", item: { type: "UserMessage", id: turnId, content: [{ type: "text", text: body }] } }),
       event({ type: "item_completed", item: { type: "AgentMessage", id, content: [{ type: "Text", text: content }] } }),

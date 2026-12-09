@@ -11,8 +11,9 @@ import type { RenderLine } from "./page-worker";
 import { TerminalScreen } from "./terminal";
 import { ink } from "./theme";
 import { cellWidth, ellipsis, safeText, wrapLine } from "./text";
-import { contextGapReasons, errorMessage, type AgentName, type ApplyPreview, type Branch, type CellRun, type DiffStat, type PaneFrame, type PaneInfo,
-  type PaneMouse, type PanePresentation, type PaneProgram, type Snapshot, type Turn, type ViewState, type Workspace } from "./types";
+import { contextGapReasons, errorMessage, type AgentName, type ApplyPreview, type Branch, type BranchNotice, type CellRun, type DiffStat,
+  type NotificationKind, type PaneFrame, type PaneInfo, type PaneMouse, type PanePresentation, type PaneProgram,
+  type Snapshot, type Turn, type ViewState, type Workspace } from "./types";
 import type { Client } from "./wire";
 
 const accentFg = ink.accent;
@@ -232,19 +233,29 @@ function stats(changes: DiffStat | undefined, muted: string): CellRun[] {
 
 export async function runTui(client: Client, snapshot: Snapshot, workspaceId: string, prefer?: PaneProgram,
   forceOpaque = false): Promise<void> {
-  const [initial, savedOpaque] = await Promise.all([client.call("panes", null).catch(error => {
+  const updates: BranchNotice[] = [];
+  client.onNotification = update => updates.push(update);
+  const [initial, savedOpaque, notifications] = await Promise.all([client.call("panes", null).catch(error => {
     if (errorMessage(error) === "Unknown daemon command") {
       throw new Error("The running daemon predates PTY support. Detach from any active work first, then run splay --shutdown and relaunch.");
     }
     throw error;
-  }), forceOpaque ? Promise.resolve(true) : loadOpaqueBackground()]);
+  }), forceOpaque ? Promise.resolve(true) : loadOpaqueBackground(), client.call("notifications", null)]);
+  const notificationsByBranch = new Map<string, NotificationKind>();
+  let soundsEnabled = notifications.enabled;
+  function updateNotification({ branchId, kind }: BranchNotice): void {
+    if (kind) notificationsByBranch.set(branchId, kind);
+    else notificationsByBranch.delete(branchId);
+  }
+  for (const update of [...notifications.branches, ...updates]) updateNotification(update);
   const nav = new Navigation(snapshot, workspaceId);
   const infos = new Map(initial.map(info => [info.branchId, info]));
   const frames = new Map<string, Frame>();
   const opening = new Set<string>();
   const failed = new Map<string, string>();
   let queued: { branchId: string; keys: { data: string; paste?: boolean }[]; size: number } | undefined;
-  let focus: { branchId: string } & PanePresentation | undefined;
+  let terminalFocused = true;
+  let focus: { branchId: string; watching: boolean } & PanePresentation | undefined;
   let sidebar = snapshot.view?.sidebar !== false;
   let drawer = false;
   let drawerDirection: -1 | 1 = -1;
@@ -427,8 +438,9 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       return;
     }
     const { cols, rows } = geometry();
-    const next = { branchId: nav.branch.id, cols: Math.max(2, cols), rows, colors: terminal.colors };
-    if (focus?.branchId !== next.branchId || focus.cols !== next.cols || focus.rows !== next.rows || focus.colors !== next.colors) {
+    const next = { branchId: nav.branch.id, cols: Math.max(2, cols), rows, colors: terminal.colors, watching: terminalFocused };
+    if (focus?.branchId !== next.branchId || focus.cols !== next.cols || focus.rows !== next.rows ||
+        focus.colors !== next.colors || focus.watching !== next.watching) {
       focus = next;
       void client.call("paneFocus", next).catch(error => notice(errorMessage(error)));
     }
@@ -588,13 +600,15 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     const pane = infos.get(branch.id);
     const state = pane?.activity;
     const label = pane?.program ?? branch.program ?? branch.live?.agent;
-    const attention = state === "attention" || (!state && branch.status === "approval");
-    const working = state === "working" || (!state && branch.status === "running");
+    const notification = notificationsByBranch.get(branch.id);
+    const attention = notification === "request" || state === "attention" || (!state && branch.status === "approval");
+    const completed = !attention && notification === "done";
+    const working = !attention && !completed && (state === "working" || (!state && branch.status === "running"));
     const failed = state === "exited" ? !!pane?.exitCode : !state && branch.status === "error";
     const exited = state === "exited" || failed;
-    return { icon: attention ? "!" : working ? spinnerFrames[spinner] : exited ? "×" : label === "shell" ? "›" : label ? "●" : "○",
-      color: attention ? attentionFg : working ? accentFg : failed ? removedFg : undefined, label, working,
-      state: attention ? "attention" : working ? "working" : failed ? "failed" : exited ? "exited" : "idle" };
+    return { icon: attention ? "!" : completed ? "✓" : working ? spinnerFrames[spinner] : exited ? "×" : label === "shell" ? "›" : label ? "●" : "○",
+      color: attention ? attentionFg : completed ? addedFg : working ? accentFg : failed ? removedFg : undefined, label, working,
+      state: attention ? "attention" : completed ? "done" : working ? "working" : failed ? "failed" : exited ? "exited" : "idle" };
   }
 
   function tickSpinner(): void {
@@ -631,10 +645,15 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       const y = 1 + i * stride;
       const active = space.id === activeSpace;
       const style = active ? selected : sidebarStyle;
-      const count = nav.workspaceBranches(space.id).filter(branch => branch.path).length;
+      const branches = nav.workspaceBranches(space.id).filter(branch => branch.path);
+      const count = branches.length;
       const countLabel = ` · ${count} ${count === 1 ? "branch" : "branches"}`;
       const repo = ellipsis(safeText(basename(space.root) || space.root), inner - 4 - countLabel.length);
-      const marker = active ? cells("┃ ● ", `${accentFg};${defaultBg}`) : cells("  ○ ", metadata);
+      const attention = branches.some(branch => notificationsByBranch.get(branch.id) === "request");
+      const completed = !attention && branches.some(branch => notificationsByBranch.get(branch.id) === "done");
+      const mark = attention ? "!" : completed ? "✓" : active ? "●" : "○";
+      const markStyle = attention ? `${attentionFg};${defaultBg}` : completed ? `${addedFg};${defaultBg}` : active ? `${accentFg};${defaultBg}` : metadata;
+      const marker = cells((active ? "┃ " : "  ") + mark + " ", markStyle);
       rows[y] = fit([marker, cells(ellipsis(safeText(space.name), inner - 6), style)], inner, style);
       rows[y + 1] = fit([active ? cells("┃", `${accentFg};${defaultBg}`) : blanks(1),
         cells("  " + repo + countLabel, metadata)], inner, metadata);
@@ -1117,6 +1136,9 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       ["▤  Session & View", [
         { label: "Toggle sidebar", detail: sidebar ? "«" : "»", run: toggleSidebar },
         { label: "Toggle transparent background", detail: opaque ? "Solid" : "Transparent", run: toggleBackground },
+        { label: "Toggle notification sounds", detail: soundsEnabled ? "On" : "Off", run: toggleNotificationSounds },
+        { label: "Preview completion sound", run: () => previewNotification("done") },
+        { label: "Preview attention sound", run: () => previewNotification("request") },
         { label: "Keyboard shortcuts", detail: "?", run: showHelp },
         { label: "Detach", detail: "Keep agents running", run: () => quit() },
         { label: "Shutdown daemon", run: confirmShutdown },
@@ -1167,6 +1189,20 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
       setOverlay();
       notice(next ? "Solid background" : "Transparent background");
     });
+  }
+
+  function toggleNotificationSounds(): void {
+    command(async () => {
+      soundsEnabled = await client.call("toggleNotifications", null);
+      setOverlay();
+      notice(soundsEnabled ? "Notification sounds on" : "Notification sounds off");
+    });
+  }
+
+  function previewNotification(kind: NotificationKind): void {
+    const program = nav.hasSpace ? activity(nav.branch).label : undefined;
+    setOverlay();
+    command(async () => notice(await client.call("previewNotification", { kind, agent: program === "shell" ? undefined : program })));
   }
 
   function addMenu(): void {
@@ -1620,6 +1656,11 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
   function handleKey(data: string, paste?: boolean): void {
     if (stopped) return;
     if (!paste) {
+      if (data === "\x1b[I" || data === "\x1b[O") {
+        terminalFocused = data === "\x1b[I";
+        syncFocus();
+        return;
+      }
       if (/^(?:\x02|\x1b\[(?:98;5u|27;5;98~))$/.test(data)) { actionMenu(); return; }
       if (nav.hasSpace && /^(?:\x07|\x1b\[(?:103;5u|27;5;103~))$/.test(data)) { toggleDrawer(); return; }
       if (/^\x1b\[(?:1;)?6[AB]$/.test(data)) { stepSpace(data.endsWith("A") ? -1 : 1); return; }
@@ -1756,6 +1797,12 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     paneInfoRevision++;
     schedule();
   };
+  client.onNotification = update => {
+    updateNotification(update);
+    paneInfoRevision++;
+    schedule();
+  };
+  client.onNotificationSounds = enabled => { soundsEnabled = enabled; };
   client.onPaneFrame = frame => {
     const previous = frames.get(frame.branchId);
     const screen = frame.full ? Array<CellRun[]>(frame.rows).fill([]) : previous?.screen;
@@ -1785,6 +1832,8 @@ export async function runTui(client: Client, snapshot: Snapshot, workspaceId: st
     process.stdout.off("drain", schedule);
     client.onPaneFrame = undefined;
     client.onPaneInfo = undefined;
+    client.onNotification = undefined;
+    client.onNotificationSounds = undefined;
     client.onChange = undefined;
     pager.close();
     await terminal.leave();

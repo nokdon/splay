@@ -602,6 +602,91 @@ def test_synchronized_editing(env, folder):
     print("Repeated typing and Backspace follow completed native synchronized redraws promptly")
 
 
+def test_notification_states(env, folder):
+    repo = make_repo(env, folder, "notification-repo")
+    other = make_repo(env, folder, "other-notification-space")
+    state = Path(folder, "notification-state")
+    state.mkdir(mode=0o700)
+    audio = state / "audio"
+    audio.mkdir()
+    for player in ("afplay", "pw-play", "paplay", "ffplay", "mpg123", "mpv"):
+        script = audio / player
+        script.write_text('#!/bin/sh\nprintf "%s\\n" "${1##*/}" >> "$SPLAY_SOUND_LOG"\n')
+        script.chmod(0o755)
+    log = state / "sounds-played"
+    release = state / "release-response"
+    cli = ("node", str(SPLAY))
+
+    def sounds():
+        return log.read_text().splitlines() if log.exists() else []
+
+    with tempfile.TemporaryDirectory(prefix="splay-notify-", dir="/tmp") as socket_directory:
+        local = dict(env, SPLAY_STATE_DIR=str(state), SPLAY_SOCKET=str(Path(socket_directory, "splay.sock")),
+                     XDG_CONFIG_HOME=str(state / "config"), CODEX_HOME=str(state / "codex"),
+                     SPLAY_NO_SOUND="0", SPLAY_SOUND_LOG=str(log), SPLAY_MOCK_NOTICE_RELEASE=str(release), PATH=f"{audio}:{env['PATH']}")
+        term = terminal(local, repo, "--agent", "codex")
+        try:
+            term.wait(has("Native codex"))
+            term.press(b"ask focused response\r", has("Live reply focused response"))
+            until(lambda: task_tip(local, repo)["label"] == "focused response")
+            assert sounds() == []
+
+            term.press(b"\x1b[Oscreen-only response without native events\r", has("Screen reply response without native events"))
+            until(lambda: task_tip(local, repo)["label"] == "response without native events")
+            assert sounds() == []
+            term.press(b"ask unfocused response\r", has("Live reply unfocused response"))
+            until(lambda: sounds() == ["done.mp3"])
+            term.wait(has("✓ main"))
+            term.press(b"\x1b[I", lambda screen: "✓ main" not in screen)
+            assert rpc(local, "notifications")["branches"] == []
+
+            tip = task_tip(local, repo)
+            branch = rpc(local, "fork", {"turnId": tip["id"], "branchId": tip["branchId"], "name": "notification-fork"})
+            term.wait(has(branch["name"]))
+            term.press(b"notify-later background branch\r", has("Waiting to answer background branch"))
+            term.press(CTRL_RIGHT, has("Native codex"))
+            release.touch()
+            until(lambda: sounds() == ["done.mp3"] * 2)
+            term.wait(has("✓ main"))
+            term.press(CTRL_LEFT, has("Live reply background branch"))
+
+            command(local, *cli, "--worktree", str(other))
+            term.press(b"notify-later background space\r", has("Waiting to answer background space"))
+            term.press(b"\x1b2", has("Native codex"))
+            release.touch()
+            until(lambda: sounds() == ["done.mp3"] * 3)
+            term.wait(has("✓ main"))
+            term.press(b"\x1b1", has("Live reply background space"))
+
+            term.press(b"notify-later while reading history\r", has("Waiting to answer while reading history"))
+            term.press(CTRL_UP, has("[Z"))
+            release.touch()
+            until(lambda: sounds() == ["done.mp3"] * 4)
+            term.press(b"\x1b", has("Live reply while reading history"))
+
+            term.press(b"ask notification approval\r", has("Approve the fixture command?"))
+            until(lambda: sounds() == ["done.mp3"] * 4 + ["request.mp3"])
+            term.wait(has("! main"))
+            term.recover()
+            term.close()
+            term = terminal(local, repo)
+            term.wait(has("Approve the fixture command?"))
+            assert sounds() == ["done.mp3"] * 4 + ["request.mp3"]
+
+            term.press(b"\x02", has("Type a command..."))
+            term.press(b"preview completion sound\r", has("Played completion sound"))
+            assert sounds() == ["done.mp3"] * 4 + ["request.mp3", "done.mp3"]
+            term.press(b"\x02", has("Type a command..."))
+            term.press(b"toggle notification sounds\r", has("Notification sounds off"))
+            assert rpc(local, "notifications")["enabled"] is False
+            term.recover()
+        finally:
+            term.close()
+            if Path(local["SPLAY_SOCKET"]).exists():
+                rpc(local, "shutdown")
+    print("Sound notifications follow terminal focus across branches and spaces, survive detach, and respect the palette")
+
+
 def test_live_paging(env, folder):
     repo = make_repo(env, folder, "live-scroll")
     term = terminal(env, repo, "--agent", "shell")
@@ -1862,7 +1947,7 @@ def main():
           tempfile.TemporaryDirectory(prefix="splay-") as state,
           tempfile.TemporaryDirectory(prefix="splay-test-", dir="/tmp") as sockets):
         env = dict(os.environ, SPLAY_STATE_DIR=state, SPLAY_SOCKET=str(Path(sockets, "splay.sock")),
-                   XDG_CONFIG_HOME=str(Path(state, "config")), TERM="xterm-256color")
+                   XDG_CONFIG_HOME=str(Path(state, "config")), SPLAY_NO_SOUND="1", TERM="xterm-256color")
         env.pop("TMUX", None)
         if not args.live and not args.live_fork and not args.live_context:
             bins = Path(state, "bin")
@@ -1902,6 +1987,7 @@ def main():
                     test_input_and_resize(env, info)
                     test_synchronized_frame_boundary(env)
                     test_synchronized_editing(env, folder)
+                    test_notification_states(env, folder)
                     test_live_paging(env, folder)
                     test_worktree_wheel(env, folder)
                     test_recovery(env, info)

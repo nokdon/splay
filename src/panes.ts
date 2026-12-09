@@ -4,7 +4,9 @@ import { constants } from "node:fs";
 import type { Socket } from "node:net";
 import { agentHome, agentNames, codexTrustArgs, resolveAgents } from "./agents/config";
 import { checkClaudeResume, sessionFile, uuid } from "./agents/native-fork";
+import { claudeNotificationSettings } from "./agents/notification-hook";
 import type { Engine } from "./engine";
+import type { Notifications } from "./notifications";
 import { Pane, type PaneScreen } from "./pane";
 import { NativeTurnWatch, PaneHistory } from "./pane-history";
 import { errorMessage, type AgentEnvironment, type Branch, type PaneFrame, type PaneInfo, type PaneMouse,
@@ -13,6 +15,7 @@ import { sendFrame } from "./wire";
 
 interface Subscription extends PanePresentation {
   branchId: string;
+  watching?: boolean;
   full: boolean;
   screen?: PaneScreen;
   waitingForDrain?: boolean;
@@ -27,7 +30,8 @@ export class Panes {
   private readonly transcripts = new NativeTurnWatch();
   private closing = false;
 
-  constructor(private readonly engine: Engine, private readonly status: (info: PaneInfo) => void) {}
+  constructor(private readonly engine: Engine, private readonly status: (info: PaneInfo) => void,
+    private readonly notifications: Notifications, private readonly socketPath: string) {}
 
   list(): PaneInfo[] {
     return [...this.panes.values()].map(pane => pane.info);
@@ -90,7 +94,12 @@ export class Panes {
     const args: string[] = [];
     if (program === "codex") {
       args.push("-s", "workspace-write", ...await codexTrustArgs(workspace.root, workspace.pool, cwd, environment.CODEX_HOME));
+      args.push("-c", 'tui.notifications=["approval-requested","plan-mode-prompt","async-question"]',
+        "-c", 'tui.notification_method="osc9"', "-c", 'tui.notification_condition="always"');
     }
+    if (program === "agy") args.push("--settings", '{"notifications":true}');
+    const noticeToken = program === "claude" ? randomUUID() : undefined;
+    if (noticeToken) args.push("--settings", claudeNotificationSettings(this.socketPath, request.branchId, noticeToken));
     if (branch.fromBranchId) {
       // These stores can contain facts learned on the source after the fork point.
       if (program === "codex") args.push("-c", "features.memories=false");
@@ -128,7 +137,7 @@ export class Panes {
       if (program === "agy") args.push(`--prompt-interactive=${initial}`);
       else args.push("--", initial);
     }
-    return { program, args, environment, cwd, executable, session, resumeOffset, expectedId, initial, contextFile };
+    return { program, args, environment, cwd, executable, session, resumeOffset, expectedId, initial, contextFile, noticeToken };
   }
 
   private async start(request: PaneStart, client: AgentEnvironment, existing?: Pane): Promise<PaneInfo> {
@@ -144,7 +153,7 @@ export class Panes {
     await existing?.stop();
     if (this.closing) throw new Error("Splay is shutting down");
     return this.engine.startPane(branchId, async (branch, workspace) => {
-      const { program, args, environment, cwd, executable, session, resumeOffset, expectedId, initial, contextFile } =
+      const { program, args, environment, cwd, executable, session, resumeOffset, expectedId, initial, contextFile, noticeToken } =
         prepared ?? await this.prepare(request, client, branch, workspace);
       const size = this.controller(branchId) ?? request;
       const recoverHistory = !session && !request.fresh && !initial && branch.program === program && branch.tipId === branch.forkTurnId;
@@ -155,13 +164,19 @@ export class Panes {
             process.stderr.write(`splayd: save turn: ${error.message}\n`);
           });
         }, () => this.transcripts.flush(branchId), initial, recoverHistory,
-        prompt => { void this.engine.nameFromPrompt(branchId, prompt).catch(() => {}); });
+        prompt => { void this.engine.nameFromPrompt(branchId, prompt).catch(() => {}); }, notice => {
+          const current = this.panes.get(branchId);
+          if (!this.closing && current === pane && current.info.activity !== "exited" && !current.stopRequested) {
+            this.notifications.report(branchId, notice, current.atBottom && this.isWatched(branchId));
+          }
+        }, () => this.notifications.acknowledge(branchId, "request"));
       if (request.prompt) void this.engine.nameFromPrompt(branchId, request.prompt).catch(() => {});
-      const pane = new Pane(branchId, program, { cols: size.cols, rows: size.rows, colors: size.colors, cwd, environment, args, executable },
+      const pane = new Pane(branchId, program, { cols: size.cols, rows: size.rows, colors: size.colors, cwd, environment, args, executable, noticeToken },
         () => this.schedule(branchId), () => this.publishInfo(branchId), async () => {
           await this.transcripts.flush(branchId);
           this.transcripts.remove(branchId);
           history?.close();
+          this.notifications.acknowledge(branchId, "request");
           this.engine.endPane(branchId);
           if (!this.closing) void this.engine.capture(branchId, false).catch(() => {});
         }, history);
@@ -179,7 +194,7 @@ export class Panes {
       for (const subscription of this.subscriptions.values()) {
         if (subscription.branchId === branchId) subscription.full = true;
       }
-      pane.setFocus(!!this.controller(branchId));
+      pane.setFocus(this.isWatched(branchId));
       this.publishInfo(branchId);
       this.schedule(branchId);
       if (program !== "shell") void this.returnToShell(pane, request, client);
@@ -213,14 +228,21 @@ export class Panes {
     return controlling;
   }
 
-  focus(socket: Socket, request: ({ branchId: string } & PanePresentation) | null): void {
+  private isWatched(id: string): boolean {
+    for (const subscription of this.subscriptions.values()) {
+      if (subscription.branchId === id && subscription.watching !== false) return true;
+    }
+    return false;
+  }
+
+  focus(socket: Socket, request: ({ branchId: string; watching?: boolean } & PanePresentation) | null): void {
     const old = this.subscriptions.get(socket);
     this.subscriptions.delete(socket);
     const same = old && request?.branchId === old.branchId;
     if (old && !same) {
       const pane = this.panes.get(old.branchId);
       const next = this.controller(old.branchId);
-      pane?.setFocus(!!next);
+      pane?.setFocus(this.isWatched(old.branchId));
       if (next) pane?.resize(next);
     }
     if (!request) return;
@@ -228,7 +250,8 @@ export class Panes {
     const pane = this.panes.get(request.branchId);
     if (pane) {
       pane.resize(request);
-      pane.setFocus(true);
+      pane.setFocus(this.isWatched(request.branchId));
+      if (request.watching && pane.atBottom && (!same || !old.watching)) this.notifications.acknowledge(request.branchId, "done");
       this.schedule(request.branchId, !same || old.cols !== request.cols || old.rows !== request.rows);
     }
   }
@@ -296,7 +319,13 @@ export class Panes {
   }
 
   input(socket: Socket, id: string, data: string, paste: boolean): void {
-    if (this.subscriptions.get(socket)?.branchId === id) this.panes.get(id)?.input(data, paste);
+    if (this.subscriptions.get(socket)?.branchId !== id) return;
+    if (!paste && (data === "\r" || data === "\x1b" || data === "\x03")) this.notifications.acknowledge(id);
+    this.panes.get(id)?.input(data, paste);
+  }
+
+  attention(id: string, token: string, sessionId: string): void {
+    if (uuid(sessionId)) this.panes.get(id)?.relayAttention(token, sessionId);
   }
 
   mouse(socket: Socket, id: string, event: PaneMouse): void {
@@ -307,6 +336,7 @@ export class Panes {
     await this.starting.get(id)?.catch(() => {});
     const pane = this.panes.get(id);
     if (pane) await this.discard(id, pane);
+    this.notifications.acknowledge(id);
   }
 
   private async discard(id: string, pane: Pane): Promise<void> {
