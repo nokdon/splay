@@ -1,0 +1,71 @@
+name: Performance CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review]
+    paths:
+      - '.github/workflows/performance.yml'
+      - 'package*.json'
+      - 'tsconfig.json'
+      - 'scripts/fix-darwin-pty.cjs'
+      - 'scripts/write-build-id.cjs'
+      - 'src/appearance.ts'
+      - 'src/cells.ts'
+      - 'src/composer.ts'
+      - 'src/dialogue.ts'
+      - 'src/engine.ts'
+      - 'src/git.ts'
+      - 'src/math.ts'
+      - 'src/navigation.ts'
+      - 'src/native-turn*.ts'
+      - 'src/page-worker.ts'
+      - 'src/pager.ts'
+      - 'src/pane*.ts'
+      - 'src/protocol.ts'
+      - 'src/pty-colors.ts'
+      - 'src/reply-*.ts'
+      - 'src/runtime.ts'
+      - 'src/splay*.ts'
+      - 'src/store.ts'
+      - 'src/terminal.ts'
+      - 'src/text.ts'
+      - 'src/theme.ts'
+      - 'src/tui.ts'
+      - 'src/types.ts'
+      - 'src/wire.ts'
+      - 'src/worktree-watch.ts'
+      - 'test/benchmark-clock.cjs'
+      - 'test/fixture.cjs'
+      - 'test/interactive-cli.cjs'
+      - 'test/pty.py'
+  workflow_dispatch:
+  schedule:
+    - cron: '37 5 * * 2'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: performance-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benchmark:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install dependencies and build
+        run: npm ci
+      - name: Benchmark navigation
+        run: npm run bench -- --latency-gate hosted --input-hz 120

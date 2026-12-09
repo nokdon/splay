@@ -21,6 +21,7 @@
     "build": "tsc -p tsconfig.json && node scripts/write-build-id.cjs",
     "splay": "node dist/splay.js",
     "test": "node --test --test-concurrency=1 test/*.test.cjs",
+    "test:smoke": "python3 test/pty.py --smoke",
     "test:tty": "python3 test/pty.py",
     "test:live": "node test/live-agents.cjs",
     "test:live:pty": "python3 test/pty.py --live",

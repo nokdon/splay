@@ -1472,7 +1472,10 @@ def summarize_latency(values):
 
 def latency_failures(internal, wall, gate):
     failures = []
-    if internal.maximum >= FRAME_LIMIT_MS:
+    if gate == "hosted":
+        if internal.p99 >= FRAME_LIMIT_MS:
+            failures.append(f"Splay p99 {internal.p99:.2f} ms (requires < {FRAME_LIMIT_MS} ms)")
+    elif internal.maximum >= FRAME_LIMIT_MS:
         failures.append(f"Splay max {internal.maximum:.2f} ms (requires < {FRAME_LIMIT_MS} ms)")
     if gate == "max" and wall.maximum >= FRAME_LIMIT_MS:
         failures.append(f"PTY max {wall.maximum:.2f} ms (requires < {FRAME_LIMIT_MS} ms)")
@@ -1486,15 +1489,15 @@ def latency_failures(internal, wall, gate):
 def test_benchmark_gates():
     fast = summarize_latency([1] * 100)
     one_slow = summarize_latency([1] * 99 + [16])
-    assert not latency_failures(fast, one_slow, "hosted")
-    assert latency_failures(one_slow, fast, "hosted") == ["Splay max 16.00 ms (requires < 16 ms)"]
+    several_slow = summarize_latency([1] * 98 + [16] * 2)
+    assert not latency_failures(one_slow, one_slow, "hosted")
+    assert latency_failures(one_slow, fast, "max") == ["Splay max 16.00 ms (requires < 16 ms)"]
+    assert latency_failures(several_slow, fast, "hosted") == ["Splay p99 16.00 ms (requires < 16 ms)"]
     assert latency_failures(fast, one_slow, "max") == ["PTY max 16.00 ms (requires < 16 ms)"]
     assert latency_failures(fast, summarize_latency([1] * 94 + [10] * 6), "hosted") == [
         "PTY p95 10.00 ms (requires < 10 ms)"
     ]
-    assert latency_failures(fast, summarize_latency([1] * 98 + [16] * 2), "hosted") == [
-        "PTY p99 16.00 ms (requires < 16 ms)"
-    ]
+    assert latency_failures(fast, several_slow, "hosted") == ["PTY p99 16.00 ms (requires < 16 ms)"]
     event = FrameSample(b"\x1b[A", 1, 0, 7_000_000)
     # An earlier unrelated input and a later chunk of the same key cannot move its start.
     assert frame_latency(event, [-1, 1_000_000, 2_000_000], [[3, 5_000_000, 8_000_000, 1000]]) == (1, 7, 7, 2, 1)
@@ -1566,7 +1569,8 @@ def benchmark(env, info, gate, input_hz):
                     main_z.append(sample(CTRL_DOWN, active(depth)))
         for repo in (1, 2):
             term.press(f"\x1b{repo}".encode(), has(f"Response for R{repo}B2T080"))
-        spaces = [sample(f"\x1b{repo}".encode(), has(f"Response for R{repo}B2T080")) for repo in (1, 2) * 30]
+        # Use 100 samples so p99 can distinguish one tail frame from a repeated miss.
+        spaces = [sample(f"\x1b{repo}".encode(), has(f"Response for R{repo}B2T080")) for repo in (1, 2) * 50]
         term.press(b"\x1b", has("Native codex"))
         term.recover()
         assert trace.is_file(), "The benchmark client did not write its frame timing trace"
@@ -1577,7 +1581,9 @@ def benchmark(env, info, gate, input_hz):
         wall_gate = f"{gate} < {FRAME_LIMIT_MS} ms" if gate != "hosted" else (
             f"p95 < {HOSTED_P95_LIMIT_MS} ms and p99 < {FRAME_LIMIT_MS} ms"
         )
-        print(f"Navigation gates at {cadence}. Splay key-to-flush max < {FRAME_LIMIT_MS} ms. PTY wall clock {wall_gate}.", flush=True)
+        internal_gate = "p99" if gate == "hosted" else "max"
+        print(f"Navigation gates at {cadence}. Splay key-to-flush {internal_gate} < {FRAME_LIMIT_MS} ms. "
+              f"PTY wall clock {wall_gate}.", flush=True)
         for title, values in (("Z drawer navigation", samples), ("Main-pane Z navigation", main_z),
                               ("Live PTY branch switch", panes), ("W space switch", spaces), ("50k log scroll", log_samples)):
             internal_ms, wall_ms = [], []
@@ -1592,6 +1598,10 @@ def benchmark(env, info, gate, input_hz):
                 print(f"{title} · {kind} ({len(durations)} samples) p50={summary.p50:.2f} ms "
                       f"p95={summary.p95:.2f} ms p99={summary.p99:.2f} ms max={summary.maximum:.2f} ms "
                       f"under16={sum(value < FRAME_LIMIT_MS for value in durations)}/{len(durations)}", flush=True)
+                if gate == "hosted" and summary.maximum >= FRAME_LIMIT_MS:
+                    warning = "::warning::" if env.get("GITHUB_ACTIONS") == "true" else "Warning: "
+                    print(f"{warning}{title} · {kind} max {summary.maximum:.2f} ms misses the "
+                          f"< {FRAME_LIMIT_MS} ms navigation target", flush=True)
             failures.extend(f"{title}: {failure}" for failure in latency_failures(*summaries, gate))
         for _, title, keys, delivery, internal, wall, output, cpu in sorted(slow_frames, reverse=True)[:12]:
             print(f"Slow {title} {keys!r} · PTY {wall:.2f} ms, input delivery {delivery:.2f} ms, "
@@ -1831,15 +1841,18 @@ def live_fork(env, folder, provider, inference_count=None, context_target=None, 
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--smoke", action="store_true", help="Run the targeted PTY regressions with a disposable daemon")
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--latency-gate", choices=("max", "p99", "hosted"), default="max",
-                        help="PTY wall-clock gate. Hosted uses p95 < 10 ms and p99 < 16 ms. Splay always gates max < 16 ms.")
+                        help="Hosted gates Splay p99 and PTY p99 < 16 ms, plus PTY p95 < 10 ms. Local gates use Splay max < 16 ms.")
     parser.add_argument("--input-hz", type=int, help="Pace benchmark input at this rate while measuring complete frame latency")
     parser.add_argument("--live", choices=("codex", "agy", "claude"), nargs="+")
     parser.add_argument("--live-fork", choices=("codex", "agy", "claude"))
     parser.add_argument("--live-context", choices=("codex", "agy", "claude"), nargs=2)
     parser.add_argument("--legacy", action="store_true", help="Exercise context recovery from legacy archives in the disposable workspace")
     args = parser.parse_args()
+    if args.smoke and (args.benchmark or args.live or args.live_fork or args.live_context):
+        parser.error("--smoke is a separate test mode")
     if args.input_hz is not None and (not args.benchmark or args.input_hz < 1):
         parser.error("--input-hz requires --benchmark and a positive rate")
     if args.legacy and not args.live_context:
@@ -1863,7 +1876,11 @@ def main():
                        CODEX_HOME=str(Path(state, "codex")), CLAUDE_CONFIG_DIR=str(Path(state, "claude")),
                        ANTIGRAVITY_CLI_HOME=str(Path(state, "agy")))
         try:
-            if args.live:
+            if args.smoke:
+                test_benchmark_gates()
+                test_synchronized_frame_boundary(env)
+                test_synchronized_editing(env, folder)
+            elif args.live:
                 live(env, folder, args.live)
             elif args.live_fork:
                 live_fork(env, folder, args.live_fork)
