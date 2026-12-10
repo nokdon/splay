@@ -248,37 +248,39 @@ def font_file(style, family="JetBrains Mono"):
     raise SystemExit("Install JetBrains Mono and fontconfig, or use a system with Menlo.")
 
 
-def capture(screen, theme, heading=None, keys=None):
+def capture(screen, theme, heading=None, keys=None, *, cell_width=CELL_WIDTH, cell_height=CELL_HEIGHT,
+            pad=PAD, font_size=16):
+    baseline = round(font_size * 15 / 16)
     fg, bg, _, accent, line = THEMES[theme]
     header = 60 if heading else 0
-    size = (COLS * CELL_WIDTH + 2 * PAD, ROWS * CELL_HEIGHT + 2 * PAD + header)
+    size = (screen.cols * cell_width + 2 * pad, screen.rows * cell_height + 2 * pad + header)
     result = Image.new("RGB", size, bg)
     draw = ImageDraw.Draw(result)
-    fonts = {(bold, italic): ImageFont.truetype(font_file(style), 16) for bold, italic, style in (
+    fonts = {(bold, italic): ImageFont.truetype(font_file(style), font_size) for bold, italic, style in (
         (False, False, "Regular"), (True, False, "Bold"), (False, True, "Italic"), (True, True, "Bold Italic"),
     )}
-    braille = ImageFont.truetype(font_file("Regular", "DejaVu Sans Mono:charset=280b"), 16)
+    braille = ImageFont.truetype(font_file("Regular", "DejaVu Sans Mono:charset=280b"), font_size)
     if heading:
-        draw.text((PAD, 25), heading, font=fonts[True, False].font_variant(size=23), fill=fg)
-        draw.text((size[0] - PAD, 30), keys, font=fonts[False, False], fill=accent, anchor="ra")
-        draw.line((PAD, 66, size[0] - PAD, 66), fill=line)
+        draw.text((pad, 25), heading, font=fonts[True, False].font_variant(size=23), fill=fg)
+        draw.text((size[0] - pad, 30), keys, font=fonts[False, False], fill=accent, anchor="ra")
+        draw.line((pad, 66, size[0] - pad, 66), fill=line)
     styles = {}
     for y, row in enumerate(screen.cells):
-        top = PAD + header + y * CELL_HEIGHT
+        top = pad + header + y * cell_height
         for x, glyph in enumerate(row):
             sgr = screen.styles[y][x]
             if sgr not in styles:
                 styles[sgr] = cell_style(sgr, theme)
             ink, paper, bold, italic, underline, strike = styles[sgr]
-            left = PAD + x * CELL_WIDTH
+            left = pad + x * cell_width
             if paper != bg:
-                draw.rectangle((left, top, left + CELL_WIDTH - 1, top + CELL_HEIGHT - 1), fill=paper)
+                draw.rectangle((left, top, left + cell_width - 1, top + cell_height - 1), fill=paper)
             if glyph != " ":
                 font = braille if "\u2800" <= glyph <= "\u28ff" else fonts[bold, italic]
-                draw.text((left, top + 15), glyph, font=font, fill=ink, anchor="ls")
+                draw.text((left, top + baseline), glyph, font=font, fill=ink, anchor="ls")
                 if underline or strike:
-                    height = top + (18 if underline else 10)
-                    draw.line((left, height, left + CELL_WIDTH - 1, height), fill=ink)
+                    height = top + round(font_size * (18 if underline else 10) / 16)
+                    draw.line((left, height, left + cell_width - 1, height), fill=ink)
     return result
 
 

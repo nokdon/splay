@@ -10,9 +10,11 @@ Each branch has its own conversation and isolated Git worktree.
 
 Works with **Codex, Claude Code, and Antigravity** directly in your terminal. Use your existing installations and logins.
 
-[Install](#install) · [Watch the demo](docs/demo.mp4) · [Keybindings](#keybindings)
+[Install](#install) · [Watch the demo](docs/splay-workflow.mp4) · [Keybindings](#keybindings)
 
-![Splay in action. Revisit a cache implementation, fork it, and switch tasks without losing your place.](docs/demo.gif)
+![Splay compares the same route benchmark on Dijkstra and A* branches. The route stays the same and fewer cells are visited. The user jumps to the implementation turn, scrolls into its diff, checks a running test suite in another repository and returns to the same line of code.](docs/splay-workflow.gif)
+
+Recorded in the real Splay terminal with scripted Codex and Claude Code replies. The solvers and regression suite ran locally. [Longer navigation demo](docs/demo.mp4)
 
 ## Degrees of freedom
 
@@ -184,5 +186,3 @@ npm run test:smoke
 ```
 
 [Architecture](SPEC.md) · [Development guidelines](AGENTS.md) · [Performance audit](docs/performance-optimization.md) · [Demo recording](docs/recording.md) · [MIT License](LICENSE)
-
-The demo uses scripted agent responses in the real Splay application.

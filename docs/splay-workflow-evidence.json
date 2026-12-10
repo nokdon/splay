@@ -1,0 +1,682 @@
+{
+  "fps": 20,
+  "frames": 404,
+  "route": [
+    {
+      "frame": 0,
+      "place": "dijkstra"
+    },
+    {
+      "frame": 31,
+      "place": "astar"
+    },
+    {
+      "frame": 103,
+      "place": "policy"
+    },
+    {
+      "frame": 153,
+      "place": "patch-1"
+    },
+    {
+      "frame": 155,
+      "place": "patch-2"
+    },
+    {
+      "frame": 157,
+      "place": "patch-3"
+    },
+    {
+      "frame": 159,
+      "place": "patch-4"
+    },
+    {
+      "frame": 161,
+      "place": "patch-5"
+    },
+    {
+      "frame": 163,
+      "place": "patch-6"
+    },
+    {
+      "frame": 165,
+      "place": "patch-7"
+    },
+    {
+      "frame": 167,
+      "place": "patch-8"
+    },
+    {
+      "frame": 169,
+      "place": "patch-9"
+    },
+    {
+      "frame": 171,
+      "place": "patch-10"
+    },
+    {
+      "frame": 173,
+      "place": "patch-11"
+    },
+    {
+      "frame": 175,
+      "place": "patch-12"
+    },
+    {
+      "frame": 177,
+      "place": "patch-13"
+    },
+    {
+      "frame": 224,
+      "place": "maps"
+    },
+    {
+      "frame": 286,
+      "place": "patch-13"
+    },
+    {
+      "frame": 347,
+      "place": "astar"
+    },
+    {
+      "frame": 374,
+      "place": "dijkstra"
+    }
+  ],
+  "inputs": [
+    {
+      "frame": 31,
+      "input": "\u001b[1;3C",
+      "destination": "astar"
+    },
+    {
+      "frame": 103,
+      "input": "\u001b[1;3A",
+      "destination": "policy"
+    },
+    {
+      "frame": 153,
+      "input": "\u001b[B",
+      "destination": "patch-1"
+    },
+    {
+      "frame": 155,
+      "input": "\u001b[B",
+      "destination": "patch-2"
+    },
+    {
+      "frame": 157,
+      "input": "\u001b[B",
+      "destination": "patch-3"
+    },
+    {
+      "frame": 159,
+      "input": "\u001b[B",
+      "destination": "patch-4"
+    },
+    {
+      "frame": 161,
+      "input": "\u001b[B",
+      "destination": "patch-5"
+    },
+    {
+      "frame": 163,
+      "input": "\u001b[B",
+      "destination": "patch-6"
+    },
+    {
+      "frame": 165,
+      "input": "\u001b[B",
+      "destination": "patch-7"
+    },
+    {
+      "frame": 167,
+      "input": "\u001b[B",
+      "destination": "patch-8"
+    },
+    {
+      "frame": 169,
+      "input": "\u001b[B",
+      "destination": "patch-9"
+    },
+    {
+      "frame": 171,
+      "input": "\u001b[B",
+      "destination": "patch-10"
+    },
+    {
+      "frame": 173,
+      "input": "\u001b[B",
+      "destination": "patch-11"
+    },
+    {
+      "frame": 175,
+      "input": "\u001b[B",
+      "destination": "patch-12"
+    },
+    {
+      "frame": 177,
+      "input": "\u001b[B",
+      "destination": "patch-13"
+    },
+    {
+      "frame": 224,
+      "input": "\u001b2",
+      "destination": "maps"
+    },
+    {
+      "frame": 286,
+      "input": "\u001b1",
+      "destination": "patch-13"
+    },
+    {
+      "frame": 347,
+      "input": "\u001b[1;3B",
+      "destination": "astar"
+    },
+    {
+      "frame": 374,
+      "input": "\u001b[1;3D",
+      "destination": "dijkstra"
+    }
+  ],
+  "maxSampleLatenessMs": 0.387,
+  "liveRegressions": {
+    "workspaceId": "8f48ee78-b0ae-43cf-acf5-16caa56ea21c",
+    "branch": "Regression",
+    "first": 8172,
+    "last": 9931,
+    "updates": 13
+  },
+  "buildId": "b1da40bcb40dd6d556a1ad877b83cf22d7b2434c7d7da0e9fd14d72af8a6775e",
+  "profiles": {
+    "Dijkstra": {
+      "steps": 51,
+      "visited": 652,
+      "mapSha256": "40609e21ca65753fd38dfbfc17533d9a02e477939dc0c849148aa7c35e15c553"
+    },
+    "A*": {
+      "steps": 51,
+      "visited": 96,
+      "mapSha256": "03abe7a37e323dc3b31e26373e6a2fd896f2157e4baa2b1558470d6e3484bc33"
+    }
+  },
+  "sameRouteSha256": "823d5b68a99c6303dfe650bff97ebbfaf63e16d72b4d31d0e699846863b19e2b",
+  "policyTestsPerBranch": 6,
+  "sharedCheckpoint": "9d1440f529887ff2c68a34d302cafc9942b248e7",
+  "contextSha256": "dff304c428d95c7d04e35ef8afe786d66d321face18aa0ffbeb5afce991e9727",
+  "sessionIds": [
+    "0ba13334-a7b4-4a36-a1fb-93a77bfc12e3",
+    "161c0bdd-6f8a-450e-89c7-a0191e017a0f"
+  ],
+  "setupInputs": [
+    {
+      "input": "Lock down the unit-cost grid.\r",
+      "synchronizedFrame": 7
+    },
+    {
+      "input": "Add the route regressions.\r",
+      "synchronizedFrame": 13
+    },
+    {
+      "input": "Measure cells visited by the search.\r",
+      "synchronizedFrame": 16
+    },
+    {
+      "input": "Freeze the queue priority interface.\r",
+      "synchronizedFrame": 20
+    },
+    {
+      "input": "Use Dijkstra as the baseline.\r",
+      "synchronizedFrame": 23
+    },
+    {
+      "input": "Profile the warehouse route.\r",
+      "synchronizedFrame": 26
+    },
+    {
+      "input": "Box in the goal and test it.\r",
+      "synchronizedFrame": 28
+    },
+    {
+      "input": "\u001b[1;3A",
+      "synchronizedFrame": 31
+    },
+    {
+      "input": "\u001b[1;3A",
+      "synchronizedFrame": 32
+    },
+    {
+      "input": "\u001b[1;3A",
+      "synchronizedFrame": 33
+    },
+    {
+      "input": "\u001b[1;3A",
+      "synchronizedFrame": 34
+    },
+    {
+      "input": "b",
+      "synchronizedFrame": 38
+    },
+    {
+      "input": "\u001b[<0;13;16M",
+      "synchronizedFrame": 39
+    },
+    {
+      "input": "A*\r",
+      "synchronizedFrame": 43
+    },
+    {
+      "input": "\u001b[<0;13;12M",
+      "synchronizedFrame": 50
+    },
+    {
+      "input": "Use A* for a single destination.\r",
+      "synchronizedFrame": 51
+    },
+    {
+      "input": "Profile the warehouse route.\r",
+      "synchronizedFrame": 61
+    },
+    {
+      "input": "Box in the goal and test it.\r",
+      "synchronizedFrame": 65
+    },
+    {
+      "input": "\u001b2",
+      "synchronizedFrame": 76
+    },
+    {
+      "input": "\u001b1",
+      "synchronizedFrame": 81
+    },
+    {
+      "input": "\u001b[1;3A",
+      "synchronizedFrame": 82
+    },
+    {
+      "input": "\u001b[1;3A",
+      "synchronizedFrame": 84
+    },
+    {
+      "input": "\u001b[1;3D",
+      "synchronizedFrame": 87
+    },
+    {
+      "input": "\u001b[1;3C",
+      "synchronizedFrame": 89
+    },
+    {
+      "input": "\u001b[1;3A",
+      "synchronizedFrame": 90
+    },
+    {
+      "input": "\u001b[B",
+      "synchronizedFrame": 93
+    },
+    {
+      "input": "\u001b[B",
+      "synchronizedFrame": 94
+    },
+    {
+      "input": "\u001b[B",
+      "synchronizedFrame": 95
+    },
+    {
+      "input": "\u001b[B",
+      "synchronizedFrame": 96
+    },
+    {
+      "input": "\u001b[B",
+      "synchronizedFrame": 97
+    },
+    {
+      "input": "\u001b[B",
+      "synchronizedFrame": 98
+    },
+    {
+      "input": "\u001b[B",
+      "synchronizedFrame": 99
+    },
+    {
+      "input": "\u001b[B",
+      "synchronizedFrame": 100
+    },
+    {
+      "input": "\u001b[B",
+      "synchronizedFrame": 101
+    },
+    {
+      "input": "\u001b[B",
+      "synchronizedFrame": 102
+    },
+    {
+      "input": "\u001b[B",
+      "synchronizedFrame": 103
+    },
+    {
+      "input": "\u001b[B",
+      "synchronizedFrame": 104
+    },
+    {
+      "input": "\u001b[B",
+      "synchronizedFrame": 105
+    },
+    {
+      "input": "\u001b2",
+      "synchronizedFrame": 106
+    },
+    {
+      "input": "\u001b1",
+      "synchronizedFrame": 108
+    },
+    {
+      "input": "\u001b[A",
+      "synchronizedFrame": 109
+    },
+    {
+      "input": "\u001b[A",
+      "synchronizedFrame": 110
+    },
+    {
+      "input": "\u001b[A",
+      "synchronizedFrame": 111
+    },
+    {
+      "input": "\u001b[A",
+      "synchronizedFrame": 112
+    },
+    {
+      "input": "\u001b[A",
+      "synchronizedFrame": 113
+    },
+    {
+      "input": "\u001b[A",
+      "synchronizedFrame": 114
+    },
+    {
+      "input": "\u001b[A",
+      "synchronizedFrame": 115
+    },
+    {
+      "input": "\u001b[A",
+      "synchronizedFrame": 116
+    },
+    {
+      "input": "\u001b[A",
+      "synchronizedFrame": 117
+    },
+    {
+      "input": "\u001b[A",
+      "synchronizedFrame": 118
+    },
+    {
+      "input": "\u001b[A",
+      "synchronizedFrame": 119
+    },
+    {
+      "input": "\u001b[A",
+      "synchronizedFrame": 120
+    },
+    {
+      "input": "\u001b[A",
+      "synchronizedFrame": 121
+    },
+    {
+      "input": "\u001b[1;3B",
+      "synchronizedFrame": 122
+    },
+    {
+      "input": "\u001b[1;3D",
+      "synchronizedFrame": 123
+    }
+  ],
+  "patch": "patch-13",
+  "places": {
+    "astar": {
+      "branch": "A*",
+      "branchId": "50abb37f-d8e9-41ae-b5d7-ef0caabbd17e",
+      "workspaceId": "7a802c3d-8b05-4439-b4e3-6684943cee23",
+      "turn": 6,
+      "turnId": "f3116eaca4dd4519e1c05e11fa653567a38b1096de05662c94f378655ff495a3",
+      "prompt": "Profile the warehouse route.",
+      "offset": 0,
+      "viewportSha256": "a9b57ce419e50e6f948a01ab3b38257a929fe1855c9b319df93b14901d497c82"
+    },
+    "dijkstra": {
+      "branch": "Dijkstra",
+      "branchId": "614513d7-ddc8-472b-be1a-f0339de215ae",
+      "workspaceId": "7a802c3d-8b05-4439-b4e3-6684943cee23",
+      "turn": 6,
+      "turnId": "503d810c6c331f2790eea243e09259b371213b7561473f9047edb724bbd582db",
+      "prompt": "Profile the warehouse route.",
+      "offset": 0,
+      "viewportSha256": "debeb29938bdabaf3706cbddd26c50cca9f177b1eaa3e8804a02ad13aeb15d58"
+    },
+    "policy": {
+      "branch": "A*",
+      "branchId": "50abb37f-d8e9-41ae-b5d7-ef0caabbd17e",
+      "workspaceId": "7a802c3d-8b05-4439-b4e3-6684943cee23",
+      "turn": 5,
+      "turnId": "28427d4e7af90e88da90046f354fef311ab0f6fce2e8d84ba21603a47b73c955",
+      "prompt": "Use A* for a single destination.",
+      "offset": 0,
+      "viewportSha256": "67db49468171b323e38e0013e74a87c1a3fdc459851bfee0e4564634c2641512"
+    },
+    "patch-1": {
+      "branch": "A*",
+      "branchId": "50abb37f-d8e9-41ae-b5d7-ef0caabbd17e",
+      "workspaceId": "7a802c3d-8b05-4439-b4e3-6684943cee23",
+      "turn": 5,
+      "turnId": "28427d4e7af90e88da90046f354fef311ab0f6fce2e8d84ba21603a47b73c955",
+      "prompt": "Use A* for a single destination.",
+      "offset": 1,
+      "viewportSha256": "896876dc1110fe0b6ad27c872ad1f1135d2cb72756612e54317aedb57a055e44"
+    },
+    "patch-2": {
+      "branch": "A*",
+      "branchId": "50abb37f-d8e9-41ae-b5d7-ef0caabbd17e",
+      "workspaceId": "7a802c3d-8b05-4439-b4e3-6684943cee23",
+      "turn": 5,
+      "turnId": "28427d4e7af90e88da90046f354fef311ab0f6fce2e8d84ba21603a47b73c955",
+      "prompt": "Use A* for a single destination.",
+      "offset": 2,
+      "viewportSha256": "529c258eeb3b2139286108304e3bfcb33f91036e2fe859dc8b39a78835103339"
+    },
+    "patch-3": {
+      "branch": "A*",
+      "branchId": "50abb37f-d8e9-41ae-b5d7-ef0caabbd17e",
+      "workspaceId": "7a802c3d-8b05-4439-b4e3-6684943cee23",
+      "turn": 5,
+      "turnId": "28427d4e7af90e88da90046f354fef311ab0f6fce2e8d84ba21603a47b73c955",
+      "prompt": "Use A* for a single destination.",
+      "offset": 3,
+      "viewportSha256": "886987961a02a780e191d73e8e59e52824924eacc632c63658889c41648b0811"
+    },
+    "patch-4": {
+      "branch": "A*",
+      "branchId": "50abb37f-d8e9-41ae-b5d7-ef0caabbd17e",
+      "workspaceId": "7a802c3d-8b05-4439-b4e3-6684943cee23",
+      "turn": 5,
+      "turnId": "28427d4e7af90e88da90046f354fef311ab0f6fce2e8d84ba21603a47b73c955",
+      "prompt": "Use A* for a single destination.",
+      "offset": 4,
+      "viewportSha256": "e3fd3842e0d02c69d42dc57e7b3f5eeee2e73b83ff981efb29338508cc60bb44"
+    },
+    "patch-5": {
+      "branch": "A*",
+      "branchId": "50abb37f-d8e9-41ae-b5d7-ef0caabbd17e",
+      "workspaceId": "7a802c3d-8b05-4439-b4e3-6684943cee23",
+      "turn": 5,
+      "turnId": "28427d4e7af90e88da90046f354fef311ab0f6fce2e8d84ba21603a47b73c955",
+      "prompt": "Use A* for a single destination.",
+      "offset": 5,
+      "viewportSha256": "6679d5b7033f355bceeb92f9d0b2a2aad39c6ae6ed7fed45ea72e020c1544e39"
+    },
+    "patch-6": {
+      "branch": "A*",
+      "branchId": "50abb37f-d8e9-41ae-b5d7-ef0caabbd17e",
+      "workspaceId": "7a802c3d-8b05-4439-b4e3-6684943cee23",
+      "turn": 5,
+      "turnId": "28427d4e7af90e88da90046f354fef311ab0f6fce2e8d84ba21603a47b73c955",
+      "prompt": "Use A* for a single destination.",
+      "offset": 6,
+      "viewportSha256": "87530609b826558addcec16abdc3521bc7f629f71c48ac610012c6a3aa84402e"
+    },
+    "patch-7": {
+      "branch": "A*",
+      "branchId": "50abb37f-d8e9-41ae-b5d7-ef0caabbd17e",
+      "workspaceId": "7a802c3d-8b05-4439-b4e3-6684943cee23",
+      "turn": 5,
+      "turnId": "28427d4e7af90e88da90046f354fef311ab0f6fce2e8d84ba21603a47b73c955",
+      "prompt": "Use A* for a single destination.",
+      "offset": 7,
+      "viewportSha256": "f09b768bdcbe29280bb552e266deae7a930a81aaf29d5c847d7d427da46defb2"
+    },
+    "patch-8": {
+      "branch": "A*",
+      "branchId": "50abb37f-d8e9-41ae-b5d7-ef0caabbd17e",
+      "workspaceId": "7a802c3d-8b05-4439-b4e3-6684943cee23",
+      "turn": 5,
+      "turnId": "28427d4e7af90e88da90046f354fef311ab0f6fce2e8d84ba21603a47b73c955",
+      "prompt": "Use A* for a single destination.",
+      "offset": 8,
+      "viewportSha256": "58870413efea5fc6a049890c3d56943840d22892c2c1afd204c0e9b8bb2e548c"
+    },
+    "patch-9": {
+      "branch": "A*",
+      "branchId": "50abb37f-d8e9-41ae-b5d7-ef0caabbd17e",
+      "workspaceId": "7a802c3d-8b05-4439-b4e3-6684943cee23",
+      "turn": 5,
+      "turnId": "28427d4e7af90e88da90046f354fef311ab0f6fce2e8d84ba21603a47b73c955",
+      "prompt": "Use A* for a single destination.",
+      "offset": 9,
+      "viewportSha256": "8217ed5cc8274bbdd2fa6aaba823418950ce966e5f4fa3834c131e2098a83d2d"
+    },
+    "patch-10": {
+      "branch": "A*",
+      "branchId": "50abb37f-d8e9-41ae-b5d7-ef0caabbd17e",
+      "workspaceId": "7a802c3d-8b05-4439-b4e3-6684943cee23",
+      "turn": 5,
+      "turnId": "28427d4e7af90e88da90046f354fef311ab0f6fce2e8d84ba21603a47b73c955",
+      "prompt": "Use A* for a single destination.",
+      "offset": 10,
+      "viewportSha256": "90fbccc387617eaa0de69cb9c689a5ed4c71359893d96335716942e6c9e0ca15"
+    },
+    "patch-11": {
+      "branch": "A*",
+      "branchId": "50abb37f-d8e9-41ae-b5d7-ef0caabbd17e",
+      "workspaceId": "7a802c3d-8b05-4439-b4e3-6684943cee23",
+      "turn": 5,
+      "turnId": "28427d4e7af90e88da90046f354fef311ab0f6fce2e8d84ba21603a47b73c955",
+      "prompt": "Use A* for a single destination.",
+      "offset": 11,
+      "viewportSha256": "dddb5b976158124d51b52c1fa600e1e8538e9f5ca88f85221d78640f218cb128"
+    },
+    "patch-12": {
+      "branch": "A*",
+      "branchId": "50abb37f-d8e9-41ae-b5d7-ef0caabbd17e",
+      "workspaceId": "7a802c3d-8b05-4439-b4e3-6684943cee23",
+      "turn": 5,
+      "turnId": "28427d4e7af90e88da90046f354fef311ab0f6fce2e8d84ba21603a47b73c955",
+      "prompt": "Use A* for a single destination.",
+      "offset": 12,
+      "viewportSha256": "be8593d70c1c2326d87febc94f4f79653fe50ff28f748e11d3debeabe82e16ef"
+    },
+    "patch-13": {
+      "branch": "A*",
+      "branchId": "50abb37f-d8e9-41ae-b5d7-ef0caabbd17e",
+      "workspaceId": "7a802c3d-8b05-4439-b4e3-6684943cee23",
+      "turn": 5,
+      "turnId": "28427d4e7af90e88da90046f354fef311ab0f6fce2e8d84ba21603a47b73c955",
+      "prompt": "Use A* for a single destination.",
+      "offset": 13,
+      "viewportSha256": "c5975ee6318747ffadbc9514ab4a6c3f8e3a3d3be25027ed89916c8d1bc8c13b"
+    }
+  },
+  "checkpoints": {
+    "fork": {
+      "id": "75e9b61051e6c955ba3aef35bdf6a7028b24d4e71ecc58778e1cdf2f60995993",
+      "tree": "343b8d1fac936287ec1937849461de3c074ff42d"
+    },
+    "dijkstra": {
+      "id": "503d810c6c331f2790eea243e09259b371213b7561473f9047edb724bbd582db",
+      "tree": "343b8d1fac936287ec1937849461de3c074ff42d"
+    },
+    "astar": {
+      "id": "f3116eaca4dd4519e1c05e11fa653567a38b1096de05662c94f378655ff495a3",
+      "tree": "aa2197552920a2dc6a0a1a28ea341b2bddb32e20"
+    }
+  },
+  "terminalSequenceSha256": "4771cb65be48e90def3c4a8570d40baf240b4d1d8577c4645483c11a469f6aad",
+  "width": 1280,
+  "height": 704,
+  "seconds": 20.2,
+  "terminalBounds": [
+    10,
+    72,
+    1270,
+    644
+  ],
+  "diffVisits": [
+    177,
+    286
+  ],
+  "restoredTerminalSha256": "3e484bb1e587d7cc2343926b3451ddac2c30b0fd876939182c75ae08b33f9c15",
+  "captions": [
+    {
+      "frame": 0,
+      "axis": "X",
+      "text": "Compare branches on the same map."
+    },
+    {
+      "frame": 31,
+      "axis": "X",
+      "text": "Same path. 652 \u2192 96 cells visited."
+    },
+    {
+      "frame": 103,
+      "axis": "Z",
+      "text": "Jump back to the implementation."
+    },
+    {
+      "frame": 153,
+      "axis": "Y",
+      "text": "Scroll from the reply into the diff."
+    },
+    {
+      "frame": 224,
+      "axis": "W",
+      "text": "Check the running suite in another repo."
+    },
+    {
+      "frame": 286,
+      "axis": "W",
+      "text": "Pick up the diff at the same line."
+    },
+    {
+      "frame": 347,
+      "axis": "Z",
+      "text": "Back to the benchmark result."
+    },
+    {
+      "frame": 374,
+      "axis": "X",
+      "text": "Compare branches on the same map."
+    }
+  ],
+  "exports": {
+    "splay-workflow.gif": {
+      "bytes": 858905,
+      "sha256": "363a70af91232808c2efe5e31f9d41889f9e775acfb50829605546026ed8b5b8"
+    },
+    "splay-workflow.mp4": {
+      "bytes": 995699,
+      "sha256": "21dc73cb1c0e29af05e33435cbba9d86b0105c2da1ac06cdac33302f623d3641"
+    },
+    "splay-workflow-preview.png": {
+      "bytes": 251627,
+      "sha256": "992a9c7f6233cd01016944a19d5af3dd1b93be8229e9c67706095e7f26674455"
+    }
+  }
+}
